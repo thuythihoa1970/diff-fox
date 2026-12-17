@@ -76,6 +76,7 @@ function validateApproval(approved, reportNode, side, sourceVersion, span = null
 function validateMergedContextItem(ctx, report, approvedContexts, { baseSha, headSha }) {
   const reportNode = report.nodes.find((n) => n.id === ctx.nodeId);
   if (!reportNode) return { ok: false, reason: 'missing_source', detail: 'not_in_report_nodes' };
+  if (ctx.path !== reportNode.path) return { ok: false, reason: 'path_mismatch' };
   if (reportNode.rewired === true || ctx.rewired === true) {
     return { ok: false, reason: 'merge_disallowed_rewired' };
   }
@@ -108,7 +109,7 @@ function validateMergedContextItem(ctx, report, approvedContexts, { baseSha, hea
     if (ref.snippetId !== expectedId) return { ok: false, reason: 'span_mismatch', side };
     if (ref.sourceVersion !== expectedVersion) return { ok: false, reason: 'version_mismatch', side };
     if (ref.contentHash !== src.contentHash) return { ok: false, reason: 'hash_mismatch', side };
-    const approved = approvedContexts.find((a) => a.nodeId === reportNode.id && a.side === side);
+    const approved = approvedContexts.find((a) => a.id === expectedId && a.side === side);
     const check = validateApproval(approved, reportNode, side, expectedVersion, ctx.span);
     if (!check.ok) return check;
   }
@@ -858,6 +859,17 @@ test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fix
   });
   assert.ok(rewiredPresence.missingSnippets.direct.some((s) => s.id === rew.callerId));
 
+  // (g) Wrong ctx.path on merged packet item -> rejected even if approvals match reportNode.path.
+  const wrongPathMerged = structuredClone(validMergedRounded.context[0]);
+  wrongPathMerged.path = 'other.ts';
+  assert.equal(
+    validateMergedContextItem(wrongPathMerged, rp.rounded, bothRoundedApprovals, {
+      baseSha,
+      headSha,
+    }).reason,
+    'path_mismatch',
+  );
+
   const crossVariantCheck = compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
     packetsA: [ex2B02.directPacket],
     packetsB: [ex2B02.directPacket],
@@ -925,6 +937,68 @@ test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fix
     omittedByReason: { not_approved: 1 },
     blockedByReason: {},
   });
+
+  // (h) Order-independent multi-span merge approvals: L3-4 first vs reversed vs missing old L5-7.
+  const span34Old = extractSpanSource(msNode, 'old', sla.multiSpanNode.approvedSpan);
+  const span34Cur = extractSpanSource(msNode, 'current', sla.multiSpanNode.approvedSpan);
+  const span57Old = extractSpanSource(msNode, 'old', sla.multiSpanNode.omittedSpan);
+  const span57Cur = extractSpanSource(msNode, 'current', sla.multiSpanNode.omittedSpan);
+  const mkApproval = (src, side, version, span) => ({
+    id: `${msNode.id}#${side}:L${src.line}-L${src.endLine}`,
+    nodeId: msNode.id,
+    path: msNode.path,
+    side,
+    span,
+    sourceVersion: version,
+    contentHash: src.contentHash,
+  });
+  const old34 = mkApproval(span34Old, 'old', baseSha, sla.multiSpanNode.approvedSpan);
+  const cur34 = mkApproval(span34Cur, 'current', headSha, sla.multiSpanNode.approvedSpan);
+  const old57 = mkApproval(span57Old, 'old', baseSha, sla.multiSpanNode.omittedSpan);
+  const cur57 = mkApproval(span57Cur, 'current', headSha, sla.multiSpanNode.omittedSpan);
+  const merged57Ctx = {
+    id: `${msNode.id}#both:L${span57Cur.line}-L${span57Cur.endLine}`,
+    nodeId: msNode.id,
+    path: msNode.path,
+    side: 'both',
+    span: sla.multiSpanNode.omittedSpan,
+    sourceRefs: [
+      {
+        snippetId: old57.id,
+        side: 'old',
+        sourceVersion: baseSha,
+        contentHash: span57Old.contentHash,
+      },
+      {
+        snippetId: cur57.id,
+        side: 'current',
+        sourceVersion: headSha,
+        contentHash: span57Cur.contentHash,
+      },
+    ],
+    lines: span57Cur.lines,
+  };
+  assert.deepEqual(
+    validateMergedContextItem(merged57Ctx, sla.multiSpanNode.report, [old34, cur34, old57, cur57], {
+      baseSha,
+      headSha,
+    }),
+    { ok: true },
+  );
+  assert.deepEqual(
+    validateMergedContextItem(merged57Ctx, sla.multiSpanNode.report, [cur57, old57, cur34, old34], {
+      baseSha,
+      headSha,
+    }),
+    { ok: true },
+  );
+  assert.equal(
+    validateMergedContextItem(merged57Ctx, sla.multiSpanNode.report, [old34, cur34, cur57], {
+      baseSha,
+      headSha,
+    }).reason,
+    'not_approved',
+  );
 
   // Cross-check Example 6 (B08 blocked state).
   assert.ok(PLAN_STATUSES.has(ex6B08.planStatus));
