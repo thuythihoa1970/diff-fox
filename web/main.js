@@ -1,3 +1,11 @@
+import {
+  sessionKeys,
+  portable,
+  localReview,
+  preserveIssues,
+  restoreIssues,
+  restoreNotes,
+} from '../src/session.mjs';
 import { dashboard, showEvidence, evidenceCode } from './evidence.js';
 import { changeTask } from '../src/decisions.mjs';
 import { validateEvidence, requirements, attachEvidence } from '../src/evidence.mjs';
@@ -55,23 +63,23 @@ function newReview() {
     task: meta.task || '',
     results: {},
     links: {},
-    notes: [],
+    notes: restoreNotes(model.sharedNotes),
+    ...restoreIssues(model.openIssues),
     viewed: [],
     summary: '',
     confirm: false,
   };
 }
+function updateTask(text) {
+  if (review.task === text) return;
+  const blocked = recommendation()
+    .items.filter((f) => f.tier === 'block' && f.row && f.row.startsWith('task:'))
+    .map((f) => f.title);
+  preserveIssues(review, blocked);
+  changeTask(review, text, rows);
+}
 function refreshRows() {
   rows = checklist(model, review.task, review.links);
-}
-function fingerprint(data) {
-  let a = 2166136261,
-    b = 5381;
-  for (let i = 0; i < data.length; i++) {
-    a = Math.imul(a ^ data.charCodeAt(i), 16777619);
-    b = Math.imul(b, 33) ^ data.charCodeAt(i);
-  }
-  return (a >>> 0).toString(36) + (b >>> 0).toString(36);
 }
 function load(input, fixture = input === initial && !!initial.metadata.demo) {
   if (
@@ -83,7 +91,7 @@ function load(input, fixture = input === initial && !!initial.metadata.demo) {
     !Array.isArray(input.edges) ||
     !Array.isArray(input.stats?.diagnostics)
   )
-    throw new Error('Chọn báo cáo JSON được tạo bởi DiffFox 0.1 đến 0.3.');
+    throw new Error('Chọn báo cáo JSON được tạo bởi DiffFox 0.1 đến 0.4.');
   const dict = new Map(input.nodes.map((n) => [n.id, n]));
   if (
     input.nodes.some(
@@ -126,21 +134,28 @@ function load(input, fixture = input === initial && !!initial.metadata.demo) {
   requirements(input.metadata.task || '');
   if (input.evidence) input.evidence = validateEvidence(input.evidence, input);
   if (input.ai) input.ai = importReview(input.ai, input, input.metadata.task || '');
+  restoreNotes(input.sharedNotes);
+  restoreIssues(input.openIssues);
+  if (
+    input.observations != null &&
+    (!Array.isArray(input.observations) ||
+      input.observations.some((o) => !o || typeof o.key !== 'string' || typeof o.reference !== 'string'))
+  )
+    throw new Error('Biên bản cũ không hợp lệ.');
   const computed = findings(input);
   signals = computed;
   model = input;
   meta = input.metadata;
   nodes = dict;
-  key = 'difffox:v1:' + fingerprint(JSON.stringify(input));
+  const keys = sessionKeys(input);
+  key = keys.active;
   review = newReview();
   try {
-    const prev = localStorage.getItem(key);
-    if (prev) {
-      const saved = JSON.parse(prev);
-      if (saved.ai) saved.ai = importReview(saved.ai, input, saved.task);
-      review = { ...review, ...saved };
-    }
-  } catch {}
+    review = localReview(input, review, localStorage, keys);
+  } catch {
+    message('Không thể đọc tiến độ cũ. Bản lưu trước chưa bị thay đổi.');
+    temporary = true;
+  }
   review.fixture = fixture;
   showAllCases = false;
   foldCases = false;
@@ -565,7 +580,11 @@ async function run(kind, button) {
       const report = JSON.parse(await file.text());
       if (report?.schema === 2 && report.scenarios) {
         if (!dialog.open || !button.isConnected) return;
+        const blocked = recommendation()
+          .items.filter((f) => f.rule === 'behavior')
+          .map((f) => f.title);
         attachEvidence(model, review, report);
+        preserveIssues(review, blocked);
         save();
         close();
         refresh();
@@ -763,6 +782,7 @@ function exportReview() {
     <label class="tick"><input type="checkbox" id="test-fail" ${review.testsFailed ? 'checked' : ''}>Tôi phát hiện test thất bại trên phiên bản này.</label>
     <label class="tick"><input type="checkbox" id="confirm" ${review.confirm ? 'checked' : ''}>Tôi đã kiểm tra kết quả test và các tác động ngoài sơ đồ.</label>
     <label>Kết luận của bạn<select id="decision"><option value="comment">Bình luận</option><option value="changes">Yêu cầu thay đổi</option><option id="approve" value="approve" disabled>Đồng ý merge</option></select></label>
+    <label class="tick"><input type="checkbox" id="share-notes">Kèm ghi chú riêng và lý do của reviewer trong Markdown</label>
     <label>Nhận xét chung<textarea id="summary" rows="3" placeholder="Điều kiện cần đáp ứng trước khi merge…">${h(review.summary)}</textarea></label>
     <details><summary>Xem bản Markdown</summary><pre id="preview"></pre></details>
     <p>Bản nháp chỉ được sao chép hoặc tải về. Không gửi bình luận, duyệt hoặc merge trên GitHub.</p>`,
@@ -782,7 +802,14 @@ function exportReview() {
     $('#approve').disabled = result.status !== 'ready';
     if ($('#approve').disabled && $('#decision').value === 'approve')
       $('#decision').value = result.status === 'changes' ? 'changes' : 'comment';
-    $('#preview').textContent = markdown(model, rows, review, $('#decision').value, review.summary, signals);
+    $('#preview').textContent = markdown(
+      model,
+      rows,
+      { ...review, shareNotes: $('#share-notes').checked },
+      $('#decision').value,
+      review.summary,
+      signals,
+    );
   };
   if (recommendation().status === 'changes') $('#decision').value = 'changes';
   for (const el of dialog.querySelectorAll('input,textarea,select')) el.oninput = update;
@@ -870,7 +897,7 @@ document.addEventListener('click', async (e) => {
         modal,
         apply: (ai) => {
           requirements(ai.task);
-          changeTask(review, ai.task, rows);
+          updateTask(ai.task);
           replaceAI(review, ai, model);
           refreshRows();
           panel = null;
@@ -964,11 +991,19 @@ document.addEventListener('click', async (e) => {
       load(initial);
       break;
     case 'json-out':
+      modal(
+        'Xuất báo cáo JSON',
+        `<p>Tệp chứa mã nguồn, task, dữ liệu CI, thông tin biên bản và vấn đề chưa đóng. Người nhận cần tự xác minh lại. Chỉ chia sẻ với người có quyền xem.</p><label class="tick"><input id="share-json" type="checkbox">Kèm ghi chú riêng và các bước tái hiện của reviewer</label>`,
+        btn('dismiss', 'Huỷ', '', 'outline') + btn('download-json', 'Lưu JSON', 'Download', 'primary'),
+      );
+      break;
+    case 'download-json':
       saveAs(
-        JSON.stringify({ ...model, ai: review.ai || undefined, metadata: { ...meta, task: review.task } }),
+        JSON.stringify(portable(model, review, recommendation(), $('#share-json').checked)),
         'difffox-report.json',
         'application/json',
       );
+      close();
       break;
     case 'help':
       help();
@@ -1005,7 +1040,7 @@ document.addEventListener('click', async (e) => {
         replaceAI(review, null, model);
         message('Đã thay đổi task. Hãy chạy lại AI review. Các lỗi đã xác nhận được giữ lại.');
       }
-      changeTask(review, $('#task').value, rows);
+      updateTask($('#task').value);
       review.confirm = false;
       refreshRows();
       save();
@@ -1065,6 +1100,12 @@ document.addEventListener('click', async (e) => {
       const ids = new Set(r.ids);
       if (ids.has(n.id)) ids.delete(n.id);
       else ids.add(n.id);
+      preserveIssues(
+        review,
+        recommendation()
+          .items.filter((f) => f.rule === 'behavior' && f.row === r.key)
+          .map((f) => f.title),
+      );
       review.links[r.key] = [...ids];
       review.confirm = false;
       if (review.results[r.key]) delete review.results[r.key].status;

@@ -1,4 +1,5 @@
 import { assess, tiers } from './advice.mjs';
+import { revisionOf } from './evidence.mjs';
 import { requirements } from './evidence.mjs';
 
 export const locationOf = (node) =>
@@ -61,6 +62,43 @@ export function markdown(model, rows, review, decision, summary = '', signals) {
   ];
   if (summary.trim()) out.push(summary.trim(), '');
   out.push('### Khuyến nghị của DiffFox · ' + advice.label, '');
+  out.push(clean(advice.reason), '', '### Đối chiếu hành vi', '', clean(revisionOf(model)), '');
+  for (const c of advice.cases) {
+    const status = { pass: 'Đạt', fail: 'Vi phạm', unknown: 'Chưa đủ bằng chứng' }[c.state];
+    out.push(
+      '- **' + status + '** · ' + clean(c.row.requirementId) + ' · ' + clean(c.row.text),
+      '  - Trước ' +
+        clean(c.before ?? '—') +
+        ' · Sau ' +
+        clean(c.actual ?? '—') +
+        ' · Kỳ vọng ' +
+        clean(c.expected ?? '—'),
+      '  - ' + clean(c.reason),
+    );
+    if (c.scenario)
+      out.push(
+        '  - ' +
+          clean(c.scenario.testId) +
+          ' · ' +
+          clean(c.scenario.base?.runId ?? '—') +
+          ' / ' +
+          clean(c.scenario.head?.runId ?? '—') +
+          (c.scenario.path ? ' · ' + clean(c.scenario.path) + ':' + c.scenario.line : ''),
+      );
+    if (c.proof)
+      out.push(
+        '  - ' +
+          c.source +
+          ' · ' +
+          clean(c.proof.author) +
+          ' · ' +
+          clean(c.proof.reference) +
+          ' · ' +
+          clean(c.proof.date || ''),
+      );
+    else out.push('  - Cần đối chiếu nguồn và ghi nhận kết quả.');
+  }
+  out.push('');
   if (review.ai) {
     const ai = review.ai;
     out.push(
@@ -88,10 +126,16 @@ export function markdown(model, rows, review, decision, summary = '', signals) {
         (item.location ? ' · ' + clean(item.location) : ''),
     );
     if (item.prior) out.push('  - Vấn đề từ lượt trước được reviewer giữ lại.');
-    if (item.quote) out.push('  - Trích dẫn · ' + clean(item.quote));
+    if (item.quote)
+      out.push(
+        '  - Trích dẫn · ' +
+          clean(item.quote) +
+          ' · ' +
+          (item.reasoning === 'unverified' ? 'Chưa xác minh nội dung' : 'Reviewer đã đánh giá'),
+      );
     out.push('  - ' + clean(item.detail));
     if (item.tier !== 'accepted') out.push('  - ' + clean(item.action));
-    if (item.note) out.push('  - Reviewer · ' + clean(item.note));
+    if (review.shareNotes && item.note) out.push('  - Reviewer · ' + clean(item.note));
   }
   if (advice.pending.length) out.push('', advice.pending.join(' '));
   if (model.metadata.checks?.length)
@@ -119,11 +163,11 @@ export function markdown(model, rows, review, decision, summary = '', signals) {
             );
       }
       if (r.ids.length) out.push('  - ' + r.ids.map((id) => clean(locationOf(nodes.get(id)))).join(', '));
-      if (result.note?.trim()) out.push('  - ' + clean(result.note));
+      if (review.shareNotes && result.note?.trim()) out.push('  - ' + clean(result.note));
     }
     out.push('');
   }
-  if (review.notes.length) {
+  if (review.shareNotes && review.notes.length) {
     out.push('### Nhận xét theo dòng', '');
     for (const note of review.notes) out.push('- **' + clean(note.location) + '** · ' + clean(note.text));
     out.push('');

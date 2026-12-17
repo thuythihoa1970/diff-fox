@@ -89,6 +89,55 @@ test('Git CLI uses merge base, skips non-JS changes and never runs the PR', (t) 
   assert.equal(ai.model, 'chosen-id');
   assert.equal(ai.provider, 'openai');
   assert.equal(ai.summaries[0].summary, 'Review </script><simulated>');
+  const observedPath = join(cwd, 'evidence.json');
+  const measured = {
+    schema: 2,
+    repository: 'example/demo',
+    baseSha: snap.baseSha,
+    headSha: snap.headSha,
+    scenarios: [
+      {
+        id: 'scenario-1',
+        requirementId: 'REQ-01',
+        input: {},
+        testId: 'checkout',
+        testRevision: '1',
+        environment: 'local',
+        head: { status: 'passed', runId: 'CI-1', observed: 'ok' },
+      },
+    ],
+  };
+  writeFileSync(observedPath, JSON.stringify(measured));
+  const withEvidence = [
+    cli,
+    '--task',
+    taskFile,
+    '--repository',
+    'example/demo',
+    '--evidence',
+    observedPath,
+    '--out',
+    'ci.html',
+  ];
+  const printed = execFileSync(process.execPath, withEvidence, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  assert.match(printed, /Đối chiếu nguồn/);
+  const embedded = JSON.parse(
+    readFileSync(join(cwd, 'ci.html'), 'utf8').match(
+      /<script id="model" type="application\/json">([\s\S]*?)<\/script>/,
+    )[1],
+  );
+  assert.equal(embedded.evidence.scenarios[0].head.runId, 'CI-1');
+  measured.headSha = snap.baseSha;
+  writeFileSync(observedPath, JSON.stringify(measured));
+  assert.throws(
+    () => execFileSync(process.execPath, [...withEvidence, '--force'], { cwd, stdio: 'pipe' }),
+    /SHA/,
+  );
+  assert.match(readFileSync(join(cwd, 'ci.html'), 'utf8'), /CI-1/);
   const checkFile = join(cwd, 'checks.json');
   const checks = [{ name: 'Checkout regression', status: 'failed', detail: 'Amount differs' }];
   writeFileSync(checkFile, JSON.stringify({ headSha: snap.headSha, checks }));

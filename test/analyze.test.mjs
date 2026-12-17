@@ -127,6 +127,7 @@ test('text matching only suggests evidence and never approves', () => {
   assert.ok(!canApprove({ ...sample, metadata: { skipped: ['migrate.sql'] } }, rows, review));
   review.results[rows[0].key] = { status: 'fail', note: 'Verify a boundary' };
   assert.ok(!canApprove(sample, rows, review));
+  review.shareNotes = true;
   const draft = markdown(sample, rows, review, 'approve');
   assert.ok(!draft.includes('Đồng ý merge'));
   assert.ok(draft.includes('Verify a boundary') && draft.includes('pricing.ts:10'));

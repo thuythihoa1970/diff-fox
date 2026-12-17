@@ -93,8 +93,9 @@ export function evidenceCode(c, model) {
 }
 
 export function showEvidence(c, i, model, modal, apply) {
+  const imported = model.observations?.find((o) => o.key === c.key && o.criterion === c.row.text);
   const s = c.scenario,
-    p = c.proof || {},
+    p = c.proof || (imported ? { ...imported, author: '', reference: '' } : {}),
     design = c.row.design;
   const field = (id, label, placeholder = '', type = 'input') =>
     `<label>${label}${type === 'input' ? `<input name="${id}" maxlength="2000" value="${h(p[id])}" placeholder="${h(placeholder)}">` : `<textarea rows="2" name="${id}" maxlength="2000" placeholder="${h(placeholder)}">${h(p[id])}</textarea>`}</label>`;
@@ -140,7 +141,7 @@ export function showEvidence(c, i, model, modal, apply) {
  ]
    .map(([k, v]) => `<div><small>${k}</small><b>${money(c, v)}</b></div>`)
    .join('')}</div>
- ${source}<small>Phiên bản · ${h(revisionOf(model))}</small>
+ ${source}${imported && !c.proof ? '<p>Biên bản đã nhập · ' + h(imported.author) + ' · ' + h(imported.reference) + ' · ' + h(imported.date) + '. Cần kiểm tra lại trước khi xác nhận.</p>' : ''}<small>Phiên bản · ${h(revisionOf(model))}</small>
  ${p.author ? `<p>${h(p.author)} · ${h(p.reference)} ${p.date ? ' · ' + h(new Date(p.date).toLocaleString('vi-VN')) : ''}</p>` : ''}
  ${c.demo ? '<p>Các giá trị được đo bằng mã mẫu của DiffFox trong quá trình build. Không thực thi mã PR của bạn.</p>' : fields}</div>`,
     (locationFor(model, c) ? act('evidence-code', 'Xem mã', i, 'CodeXml') : '') +

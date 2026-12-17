@@ -11,7 +11,7 @@ import { resolve, basename } from 'node:path';
 import { analyze } from '../src/analyze.mjs';
 import { snapshots } from '../src/git.mjs';
 
-const usage = `DiffFox 0.3 · local Git review for TypeScript and JavaScript
+const usage = `DiffFox 0.4 · local Git review for TypeScript and JavaScript
 difffox --repo ./project --base main --head HEAD --task task.md --out review.html
   --repo PATH       repository root (default .)
   --base REF        target branch (default main)
@@ -129,8 +129,21 @@ try {
       );
       const advice = assess(model, checklist(model, task), { viewed: [], results: {}, ai: model.ai });
       console.log(advice.label + ' · ' + advice.reason);
+      for (const c of advice.cases)
+        console.log(
+          '  ' +
+            c.row.requirementId +
+            ' · ' +
+            (c.scenario?.testId || c.row.text) +
+            ' · ' +
+            (c.before ?? '—') +
+            ' → ' +
+            (c.actual ?? '—') +
+            ' · ' +
+            c.reason,
+        );
       for (const item of advice.items.slice(0, 5))
-        console.log('  ' + item.location + ' · ' + item.title + ' · ' + item.action);
+        console.log('  ' + (item.location || '') + ' · ' + item.title + ' · ' + item.action);
       if (snap.skipped.length) console.warn('Outside analysis:', snap.skipped.slice(0, 10).join(', '));
       if (!model.files.length) console.warn('No supported changes. Check refs, scope and committed files.');
     }

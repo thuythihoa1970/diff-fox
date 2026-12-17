@@ -289,7 +289,14 @@ export function findings(model) {
 export function assess(model, rows, review, signals = findings(model)) {
   const cases = evaluate(model, rows, review),
     tasks = rows.filter((r) => r.kind === 'task');
-  const items = [...signals, ...reviewSignals(model, review)].map((f) => {
+  const previous = (review.carried || []).map((f) => ({
+    ...f,
+    rule: 'carried',
+    kind: 'check',
+    detail: 'Vấn đề được giữ từ lần kiểm tra trước. Cần reviewer đánh giá lại.',
+    action: 'Đối chiếu bằng chứng mới trước khi đóng vấn đề này.',
+  }));
+  const items = [...signals, ...reviewSignals(model, review), ...previous].map((f) => {
     const choice = review.findings?.[f.id];
     const status = (f.kind === 'check' || f.rule === 'ai') && f.rule !== 'test' ? choice?.status : '';
     const tier = status === 'pass' && choice.note?.trim() ? 'accepted' : status === 'fail' ? 'block' : f.kind;
