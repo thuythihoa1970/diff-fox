@@ -1,0 +1,11 @@
+node_modules/
+.DS_Store
+.env*
+!.env.example
+coverage/
+*.log
+difffox-*.json
+difffox-*.md
+release/
+review.html
+review.json

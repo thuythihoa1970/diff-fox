@@ -1,0 +1,3 @@
+- Giảm 10% với mã SAVE10 cho đơn từ 50 USD. [applyCoupon]
+- Tính thuế trên số tiền sau giảm giá. [calculateTotal]
+- Giữ cách làm tròn đến hai chữ số khi không có mã. [roundMoney]

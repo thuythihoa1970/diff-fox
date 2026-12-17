@@ -1,0 +1,586 @@
+{
+  "schema": 1,
+  "metadata": {
+    "demo": true,
+    "repo": "northstar/storefront",
+    "pr": "248",
+    "title": "Áp dụng mã giảm giá khi thanh toán",
+    "base": "main",
+    "head": "feat/checkout-coupon",
+    "task": "- Giảm 10% với mã SAVE10 cho đơn từ 50 USD. [applyCoupon]\n- Tính thuế trên số tiền sau giảm giá. [calculateTotal]\n- Giữ cách làm tròn đến hai chữ số khi không có mã. [roundMoney]",
+    "skipped": [],
+    "examples": {
+      "renewPlan": {
+        "call": "renewPlan(19.99)",
+        "before": 21.59,
+        "after": 21.5892
+      },
+      "previewCart": {
+        "call": "previewCart([10.01,9.98])",
+        "before": 21.59,
+        "after": 21.5892
+      }
+    },
+    "checks": [
+      {
+        "name": "Giữ cách làm tròn khi không dùng mã",
+        "status": "failed",
+        "detail": "renewPlan(19.99) trả về 21.5892 thay vì 21.59. previewCart([10.01,9.98]) trả về 21.5892 thay vì 21.59.",
+        "path": "pricing.ts",
+        "line": 6,
+        "symbol": "pricing.ts::calculateTotal",
+        "suggestion": "Khôi phục bước làm tròn tổng sau thuế trong calculateTotal. Thử lại cả hai luồng với đơn 19.99 USD không dùng mã, kết quả mong đợi là 21.59 USD."
+      }
+    ]
+  },
+  "files": [
+    {
+      "path": "checkout.ts",
+      "added": 2,
+      "removed": 2,
+      "old": "import { calculateTotal } from './pricing';\n\nexport function submitOrder(amount: number) {\n  return { total: calculateTotal(amount) };\n}\n",
+      "current": "import { calculateTotal } from './pricing';\n\nexport function submitOrder(amount: number, coupon?: string) {\n  return { total: calculateTotal(amount, coupon) };\n}\n",
+      "test": false,
+      "source": true
+    },
+    {
+      "path": "coupon.ts",
+      "added": 6,
+      "removed": 0,
+      "current": "export function applyCoupon(amount: number, code: string) {\n  if (code === 'SAVE10' && amount >= 50) {\n    return amount * 0.9;\n  }\n  return amount;\n}\n",
+      "test": false,
+      "source": true
+    },
+    {
+      "path": "pricing.ts",
+      "added": 6,
+      "removed": 7,
+      "old": "export function calculateTotal(subtotal: number) {\n  const tax = calculateTax(subtotal);\n  return roundMoney(subtotal + tax);\n}\n\nfunction calculateTax(amount: number) {\n  return amount * 0.08;\n}\n\nfunction roundMoney(amount: number) {\n  return Math.round(amount * 100) / 100;\n}\n",
+      "current": "import { applyCoupon } from './coupon';\n\nexport function calculateTotal(subtotal: number, code?: string) {\n  const net = code ? applyCoupon(subtotal, code) : subtotal;\n  const tax = calculateTax(net);\n  return net + tax;\n}\n\nfunction calculateTax(amount: number) {\n  return amount * 0.08;\n}\n",
+      "test": false,
+      "source": true
+    }
+  ],
+  "nodes": [
+    {
+      "id": "pricing.ts::calculateTotal",
+      "name": "calculateTotal",
+      "path": "pricing.ts",
+      "kind": "function",
+      "test": false,
+      "old": {
+        "id": "pricing.ts::calculateTotal",
+        "name": "calculateTotal",
+        "path": "pricing.ts",
+        "kind": "function",
+        "line": 1,
+        "code": "export function calculateTotal(subtotal: number) {\n  const tax = calculateTax(subtotal);\n  return roundMoney(subtotal + tax);\n}",
+        "test": false,
+        "unresolved": 0,
+        "examples": [],
+        "steps": [
+          {
+            "kind": "step",
+            "line": 2,
+            "text": "const tax = calculateTax(subtotal);",
+            "guard": ""
+          },
+          {
+            "kind": "return",
+            "line": 3,
+            "text": "return roundMoney(subtotal + tax);",
+            "guard": ""
+          }
+        ]
+      },
+      "current": {
+        "id": "pricing.ts::calculateTotal",
+        "name": "calculateTotal",
+        "path": "pricing.ts",
+        "kind": "function",
+        "line": 3,
+        "code": "export function calculateTotal(subtotal: number, code?: string) {\n  const net = code ? applyCoupon(subtotal, code) : subtotal;\n  const tax = calculateTax(net);\n  return net + tax;\n}",
+        "test": false,
+        "unresolved": 0,
+        "examples": [],
+        "steps": [
+          {
+            "kind": "step",
+            "line": 4,
+            "text": "const net = code ? applyCoupon(subtotal, code) : subtotal;",
+            "guard": ""
+          },
+          {
+            "kind": "branch",
+            "line": 4,
+            "text": "code",
+            "guard": ""
+          },
+          {
+            "kind": "step",
+            "line": 5,
+            "text": "const tax = calculateTax(net);",
+            "guard": ""
+          },
+          {
+            "kind": "return",
+            "line": 6,
+            "text": "return net + tax;",
+            "guard": ""
+          }
+        ]
+      },
+      "state": "modified"
+    },
+    {
+      "id": "pricing.ts::roundMoney",
+      "name": "roundMoney",
+      "path": "pricing.ts",
+      "kind": "function",
+      "test": false,
+      "old": {
+        "id": "pricing.ts::roundMoney",
+        "name": "roundMoney",
+        "path": "pricing.ts",
+        "kind": "function",
+        "line": 10,
+        "code": "function roundMoney(amount: number) {\n  return Math.round(amount * 100) / 100;\n}",
+        "test": false,
+        "unresolved": 1,
+        "examples": [
+          {
+            "line": 11,
+            "name": "Math.round"
+          }
+        ],
+        "steps": [
+          {
+            "kind": "return",
+            "line": 11,
+            "text": "return Math.round(amount * 100) / 100;",
+            "guard": ""
+          }
+        ]
+      },
+      "state": "removed"
+    },
+    {
+      "id": "checkout.ts::submitOrder",
+      "name": "submitOrder",
+      "path": "checkout.ts",
+      "kind": "function",
+      "test": false,
+      "old": {
+        "id": "checkout.ts::submitOrder",
+        "name": "submitOrder",
+        "path": "checkout.ts",
+        "kind": "function",
+        "line": 3,
+        "code": "export function submitOrder(amount: number) {\n  return { total: calculateTotal(amount) };\n}",
+        "test": false,
+        "unresolved": 0,
+        "examples": [],
+        "steps": [
+          {
+            "kind": "return",
+            "line": 4,
+            "text": "return { total: calculateTotal(amount) };",
+            "guard": ""
+          }
+        ]
+      },
+      "current": {
+        "id": "checkout.ts::submitOrder",
+        "name": "submitOrder",
+        "path": "checkout.ts",
+        "kind": "function",
+        "line": 3,
+        "code": "export function submitOrder(amount: number, coupon?: string) {\n  return { total: calculateTotal(amount, coupon) };\n}",
+        "test": false,
+        "unresolved": 0,
+        "examples": [],
+        "steps": [
+          {
+            "kind": "return",
+            "line": 4,
+            "text": "return { total: calculateTotal(amount, coupon) };",
+            "guard": ""
+          }
+        ]
+      },
+      "state": "modified"
+    },
+    {
+      "id": "coupon.ts::applyCoupon",
+      "name": "applyCoupon",
+      "path": "coupon.ts",
+      "kind": "function",
+      "test": false,
+      "current": {
+        "id": "coupon.ts::applyCoupon",
+        "name": "applyCoupon",
+        "path": "coupon.ts",
+        "kind": "function",
+        "line": 1,
+        "code": "export function applyCoupon(amount: number, code: string) {\n  if (code === 'SAVE10' && amount >= 50) {\n    return amount * 0.9;\n  }\n  return amount;\n}",
+        "test": false,
+        "unresolved": 0,
+        "examples": [],
+        "steps": [
+          {
+            "kind": "branch",
+            "line": 2,
+            "text": "code === 'SAVE10' && amount >= 50",
+            "guard": ""
+          },
+          {
+            "kind": "return",
+            "line": 3,
+            "text": "return amount * 0.9;",
+            "guard": "code === 'SAVE10' && amount >= 50"
+          },
+          {
+            "kind": "return",
+            "line": 5,
+            "text": "return amount;",
+            "guard": ""
+          }
+        ]
+      },
+      "state": "added"
+    },
+    {
+      "id": "billing.ts::renewPlan",
+      "name": "renewPlan",
+      "path": "billing.ts",
+      "kind": "function",
+      "test": false,
+      "old": {
+        "id": "billing.ts::renewPlan",
+        "name": "renewPlan",
+        "path": "billing.ts",
+        "kind": "function",
+        "line": 3,
+        "code": "export function renewPlan(monthlyPrice: number) {\n  return calculateTotal(monthlyPrice);\n}",
+        "test": false,
+        "unresolved": 0,
+        "examples": [],
+        "steps": [
+          {
+            "kind": "return",
+            "line": 4,
+            "text": "return calculateTotal(monthlyPrice);",
+            "guard": ""
+          }
+        ]
+      },
+      "current": {
+        "id": "billing.ts::renewPlan",
+        "name": "renewPlan",
+        "path": "billing.ts",
+        "kind": "function",
+        "line": 3,
+        "code": "export function renewPlan(monthlyPrice: number) {\n  return calculateTotal(monthlyPrice);\n}",
+        "test": false,
+        "unresolved": 0,
+        "examples": [],
+        "steps": [
+          {
+            "kind": "return",
+            "line": 4,
+            "text": "return calculateTotal(monthlyPrice);",
+            "guard": ""
+          }
+        ]
+      },
+      "state": "same"
+    },
+    {
+      "id": "cart.ts::previewCart",
+      "name": "previewCart",
+      "path": "cart.ts",
+      "kind": "function",
+      "test": false,
+      "old": {
+        "id": "cart.ts::previewCart",
+        "name": "previewCart",
+        "path": "cart.ts",
+        "kind": "function",
+        "line": 3,
+        "code": "export function previewCart(items: number[]) {\n  const subtotal = items.reduce((sum, cost) => sum + cost, 0);\n  return calculateTotal(subtotal);\n}",
+        "test": false,
+        "unresolved": 1,
+        "examples": [
+          {
+            "line": 4,
+            "name": "items.reduce"
+          }
+        ],
+        "steps": [
+          {
+            "kind": "step",
+            "line": 4,
+            "text": "const subtotal = items.reduce((sum, cost) => sum + cost, 0);",
+            "guard": ""
+          },
+          {
+            "kind": "step",
+            "line": 4,
+            "text": "sum + cost",
+            "guard": ""
+          },
+          {
+            "kind": "return",
+            "line": 5,
+            "text": "return calculateTotal(subtotal);",
+            "guard": ""
+          }
+        ]
+      },
+      "current": {
+        "id": "cart.ts::previewCart",
+        "name": "previewCart",
+        "path": "cart.ts",
+        "kind": "function",
+        "line": 3,
+        "code": "export function previewCart(items: number[]) {\n  const subtotal = items.reduce((sum, cost) => sum + cost, 0);\n  return calculateTotal(subtotal);\n}",
+        "test": false,
+        "unresolved": 1,
+        "examples": [
+          {
+            "line": 4,
+            "name": "items.reduce"
+          }
+        ],
+        "steps": [
+          {
+            "kind": "step",
+            "line": 4,
+            "text": "const subtotal = items.reduce((sum, cost) => sum + cost, 0);",
+            "guard": ""
+          },
+          {
+            "kind": "step",
+            "line": 4,
+            "text": "sum + cost",
+            "guard": ""
+          },
+          {
+            "kind": "return",
+            "line": 5,
+            "text": "return calculateTotal(subtotal);",
+            "guard": ""
+          }
+        ]
+      },
+      "state": "same"
+    },
+    {
+      "id": "pricing.ts::calculateTax",
+      "name": "calculateTax",
+      "path": "pricing.ts",
+      "kind": "function",
+      "test": false,
+      "old": {
+        "id": "pricing.ts::calculateTax",
+        "name": "calculateTax",
+        "path": "pricing.ts",
+        "kind": "function",
+        "line": 6,
+        "code": "function calculateTax(amount: number) {\n  return amount * 0.08;\n}",
+        "test": false,
+        "unresolved": 0,
+        "examples": [],
+        "steps": [
+          {
+            "kind": "return",
+            "line": 7,
+            "text": "return amount * 0.08;",
+            "guard": ""
+          }
+        ]
+      },
+      "current": {
+        "id": "pricing.ts::calculateTax",
+        "name": "calculateTax",
+        "path": "pricing.ts",
+        "kind": "function",
+        "line": 9,
+        "code": "function calculateTax(amount: number) {\n  return amount * 0.08;\n}",
+        "test": false,
+        "unresolved": 0,
+        "examples": [],
+        "steps": [
+          {
+            "kind": "return",
+            "line": 10,
+            "text": "return amount * 0.08;",
+            "guard": ""
+          }
+        ]
+      },
+      "state": "same"
+    }
+  ],
+  "edges": [
+    {
+      "from": "pricing.ts::calculateTotal",
+      "to": "pricing.ts::calculateTax",
+      "kind": "call",
+      "state": "modified",
+      "old": [
+        {
+          "line": 2,
+          "invocation": "calculateTax(subtotal)",
+          "awaited": false,
+          "guard": "",
+          "expr": "calculateTax"
+        }
+      ],
+      "current": [
+        {
+          "line": 5,
+          "invocation": "calculateTax(net)",
+          "awaited": false,
+          "guard": "",
+          "expr": "calculateTax"
+        }
+      ]
+    },
+    {
+      "from": "pricing.ts::calculateTotal",
+      "to": "pricing.ts::roundMoney",
+      "kind": "call",
+      "state": "removed",
+      "old": [
+        {
+          "line": 3,
+          "invocation": "roundMoney(subtotal + tax)",
+          "awaited": false,
+          "guard": "",
+          "expr": "roundMoney"
+        }
+      ]
+    },
+    {
+      "from": "billing.ts::renewPlan",
+      "to": "pricing.ts::calculateTotal",
+      "kind": "call",
+      "state": "same",
+      "old": [
+        {
+          "line": 4,
+          "invocation": "calculateTotal(monthlyPrice)",
+          "awaited": false,
+          "guard": "",
+          "expr": "calculateTotal"
+        }
+      ],
+      "current": [
+        {
+          "line": 4,
+          "invocation": "calculateTotal(monthlyPrice)",
+          "awaited": false,
+          "guard": "",
+          "expr": "calculateTotal"
+        }
+      ]
+    },
+    {
+      "from": "cart.ts::previewCart",
+      "to": "pricing.ts::calculateTotal",
+      "kind": "call",
+      "state": "same",
+      "old": [
+        {
+          "line": 5,
+          "invocation": "calculateTotal(subtotal)",
+          "awaited": false,
+          "guard": "",
+          "expr": "calculateTotal"
+        }
+      ],
+      "current": [
+        {
+          "line": 5,
+          "invocation": "calculateTotal(subtotal)",
+          "awaited": false,
+          "guard": "",
+          "expr": "calculateTotal"
+        }
+      ]
+    },
+    {
+      "from": "checkout.ts::submitOrder",
+      "to": "pricing.ts::calculateTotal",
+      "kind": "call",
+      "state": "modified",
+      "old": [
+        {
+          "line": 4,
+          "invocation": "calculateTotal(amount)",
+          "awaited": false,
+          "guard": "",
+          "expr": "calculateTotal"
+        }
+      ],
+      "current": [
+        {
+          "line": 4,
+          "invocation": "calculateTotal(amount, coupon)",
+          "awaited": false,
+          "guard": "",
+          "expr": "calculateTotal"
+        }
+      ]
+    },
+    {
+      "from": "pricing.ts::calculateTotal",
+      "to": "coupon.ts::applyCoupon",
+      "kind": "call",
+      "state": "added",
+      "current": [
+        {
+          "line": 4,
+          "invocation": "applyCoupon(subtotal, code)",
+          "awaited": false,
+          "guard": "code",
+          "expr": "applyCoupon"
+        }
+      ]
+    }
+  ],
+  "impacts": [
+    {
+      "id": "billing.ts::renewPlan",
+      "test": false,
+      "old": [
+        "billing.ts::renewPlan",
+        "pricing.ts::calculateTotal"
+      ],
+      "current": [
+        "billing.ts::renewPlan",
+        "pricing.ts::calculateTotal"
+      ]
+    },
+    {
+      "id": "cart.ts::previewCart",
+      "test": false,
+      "old": [
+        "cart.ts::previewCart",
+        "pricing.ts::calculateTotal"
+      ],
+      "current": [
+        "cart.ts::previewCart",
+        "pricing.ts::calculateTotal"
+      ]
+    }
+  ],
+  "stats": {
+    "contracts": [],
+    "baseFiles": 4,
+    "headFiles": 5,
+    "total": 6,
+    "diagnostics": []
+  }
+}

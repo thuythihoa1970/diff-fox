@@ -1,0 +1,14 @@
+{
+  "headSha": "REPLACE_WITH_FULL_COMMIT_SHA_UNDER_TEST",
+  "checks": [
+    {
+      "name": "Unchanged renewals keep cent rounding",
+      "status": "failed",
+      "detail": "Expected 21.59 for renewPlan(19.99), received 21.5892.",
+      "suggestion": "Restore rounding after tax, then rerun this case.",
+      "path": "pricing.ts",
+      "line": 6,
+      "symbol": "pricing.ts::calculateTotal"
+    }
+  ]
+}

@@ -1,0 +1,1086 @@
+import { configureAI, cancelAI } from './ai.js';
+import { replaceAI, importReview } from '../src/ai.mjs';
+import { banner, board } from './advice.js';
+import { assess, findings, commentFor } from '../src/advice.mjs';
+import { coverage } from '../src/coverage.mjs';
+import { esc as h, $, ico, btn, ib, basename, states, logo } from './ui.js';
+import { draw, bindStage, fit, zoom } from './graph.js';
+import { checklist, locationOf, markdown } from '../src/review.mjs';
+import { fileDiff } from '../src/shared.mjs';
+
+const initial = JSON.parse($('#model').textContent);
+let model, meta, nodes, review, rows, key, mode, tab, panel, worker, toastTimer, temporary, observer;
+let noteDraft = null,
+  lastDialog = null;
+const at = (i) => 'data-i="' + i + '"';
+const total = (field) => model.files.reduce((n, f) => n + f[field], 0);
+const byId = (id) => nodes.get(id);
+const indexOf = (id) => model.nodes.indexOf(byId(id));
+const resolved = (r) => ['pass', 'fail'].includes(review.results[r.key]?.status);
+const taskRows = () => rows.filter((r) => r.kind === 'task');
+const colorCount = (f) => `<span class="counts"><b>+${f.added}</b><b>−${f.removed}</b></span>`;
+const flags = () => model.stats.diagnostics.length + (meta.skipped || []).length;
+const complete = () => rows.filter(resolved).length;
+const stateLabel = (n) =>
+  `<span class="badge ${n.state}">${n.rewired ? 'Đổi liên kết' : states[n.state]}</span>`;
+const buttons = (items, selected, action) =>
+  `<div class="switch">${items.map(([k, v]) => btn(action, v, '', k === selected ? 'active' : '', `data-val="${k}" aria-pressed="${k === selected}"`)).join('')}</div>`;
+function message(text) {
+  clearTimeout(toastTimer);
+  $('#toast').textContent = text;
+  $('#toast').hidden = false;
+  toastTimer = setTimeout(() => ($('#toast').hidden = true), 3400);
+}
+function save() {
+  try {
+    localStorage.setItem(key, JSON.stringify(review));
+  } catch {
+    if (!temporary) message('Trình duyệt chặn lưu. Hãy xuất review trước khi đóng.');
+    temporary = true;
+  }
+}
+function newReview() {
+  return {
+    findings: {},
+    ai: model.ai || null,
+    retainedAI: [],
+    testsFailed: false,
+    task: meta.task || '',
+    results: {},
+    links: {},
+    notes: [],
+    viewed: [],
+    summary: '',
+    confirm: false,
+  };
+}
+function refreshRows() {
+  rows = checklist(model, review.task, review.links);
+}
+function fingerprint(data) {
+  let a = 2166136261,
+    b = 5381;
+  for (let i = 0; i < data.length; i++) {
+    a = Math.imul(a ^ data.charCodeAt(i), 16777619);
+    b = Math.imul(b, 33) ^ data.charCodeAt(i);
+  }
+  return (a >>> 0).toString(36) + (b >>> 0).toString(36);
+}
+function load(input) {
+  if (
+    input?.schema !== 1 ||
+    !input.metadata ||
+    !Array.isArray(input.nodes) ||
+    !Array.isArray(input.files) ||
+    !Array.isArray(input.impacts) ||
+    !Array.isArray(input.edges) ||
+    !Array.isArray(input.stats?.diagnostics)
+  )
+    throw new Error('Chọn báo cáo JSON được tạo bởi DiffFox 0.1 đến 0.3.');
+  const dict = new Map(input.nodes.map((n) => [n.id, n]));
+  if (
+    input.nodes.some(
+      (n) =>
+        !Object.hasOwn(states, n.state) ||
+        typeof n.name !== 'string' ||
+        typeof n.path !== 'string' ||
+        !(n.current || n.old),
+    ) ||
+    input.edges.some((e) => !Object.hasOwn(states, e.state) || !dict.has(e.from) || !dict.has(e.to)) ||
+    input.impacts.some(
+      (i) => !dict.has(i.id) || [...(i.old || []), ...(i.current || [])].some((id) => !dict.has(id)),
+    )
+  )
+    throw new Error('Đồ thị không hợp lệ.');
+  if (
+    input.files.some(
+      (f) => typeof f.path !== 'string' || !Number.isInteger(f.added) || !Number.isInteger(f.removed),
+    ) ||
+    input.nodes.some((n) =>
+      [n.old, n.current].some(
+        (v) => v && (!Number.isSafeInteger(v.line) || typeof v.code !== 'string' || !Array.isArray(v.steps)),
+      ),
+    ) ||
+    input.edges.some((e) => [e.current, e.old].some((v) => v && !Array.isArray(v))) ||
+    typeof (input.metadata.task ?? '') !== 'string' ||
+    !Array.isArray(input.metadata.skipped || [])
+  )
+    throw new Error('Định dạng báo cáo không được hỗ trợ.');
+  if (
+    input.metadata.checks != null &&
+    (!Array.isArray(input.metadata.checks) ||
+      input.metadata.checks.some(
+        (c) => !c || typeof c.name !== 'string' || !['passed', 'failed', 'pending'].includes(c.status),
+      ))
+  )
+    throw new Error('Dữ liệu test không hợp lệ.');
+  if (input.stats.contracts != null && !Array.isArray(input.stats.contracts))
+    throw new Error('Dữ liệu phân tích không hợp lệ.');
+  if (input.ai) input.ai = importReview(input.ai, input, input.metadata.task || '');
+  const computed = findings(input);
+  signals = computed;
+  model = input;
+  meta = input.metadata;
+  nodes = dict;
+  key = 'difffox:v1:' + fingerprint(JSON.stringify(input));
+  review = newReview();
+  try {
+    const prev = localStorage.getItem(key);
+    if (prev) {
+      const saved = JSON.parse(prev);
+      if (saved.ai) saved.ai = importReview(saved.ai, input, saved.task);
+      review = { ...review, ...saved };
+    }
+  } catch {}
+  refreshRows();
+  mode = 'both';
+  tab = 'checks';
+  panel = null;
+  document.title = meta.title + ' · DiffFox';
+  render();
+}
+
+function render() {
+  observer?.disconnect();
+  $('#app').innerHTML = `<header><div class="top">
+    <div class="brand">${logo}DiffFox</div><div class="sep"></div>
+    <div class="repo">${ico('Github', 20)}<span>${h(meta.repo)}</span>
+    ${meta.pr ? `<span class="pr">${ico('GitPullRequest', 14)} #${h(meta.pr)}</span>` : ''}</div>
+    <div class="grow"></div>
+    ${meta.demo ? `<span class="demo">${ico('FlaskConical', 15)} PR mẫu</span>` : ''}
+    ${ib('help', 'Hướng dẫn và phạm vi phân tích', 'CircleHelp')}
+    ${btn('ai-review', '<span>AI review</span>', 'Sparkles', 'ai-launch', 'aria-label="AI review" title="AI review"')}
+    ${btn('open', 'Mở PR', 'FolderOpen', 'outline openbtn')}</div></header>
+    <main><section class="intro"><div class="intro-text"><h1>${h(meta.title)}</h1>
+      <div class="meta"><span class="refs" title="${h((meta.baseSha || '') + ' / ' + (meta.headSha || ''))}">
+        ${ico('GitBranch', 16)}<code>${h(meta.head)}</code> <span>vào</span> <code>${h(meta.base)}</code></span>
+        <i></i><button class="filecount" data-action="files">${ico('Files', 16)} ${model.files.length} tệp thay đổi</button>
+        ${colorCount({ added: total('added'), removed: total('removed') })}
+        ${flags() ? btn('help', flags() + ' cảnh báo', 'TriangleAlert', 'warning tiny') : ''}
+      </div></div><div class="intro-actions"><div id="progress"></div>
+      ${btn('export', 'Tổng kết review', 'ClipboardCheck', 'primary')}</div></section>
+    <div id="verdict" aria-live="polite"></div>
+    <div class="workspace">
+      <section class="canvas card"><div class="bar">
+        <h2>${ico('Workflow', 20)} Sơ đồ luồng</h2>
+        <div id="modes"></div>
+        <div class="actions">${ib('search', 'Tìm hàm hoặc tệp (/)', 'Search')}${ib('expand', 'Phóng to sơ đồ', 'Expand')}</div>
+      </div>
+      <div class="field"><div id="stage"></div><span id="scope"></span>
+        <div class="zoom">${ib('minus', 'Thu nhỏ', 'Minus')}<button id="percent" data-action="fit" title="Thu gọn vừa khung">100%</button>${ib('plus', 'Phóng to', 'Plus')}<div class="sep"></div>${ib('fit', 'Vừa khung', 'Scan')}</div>
+      </div>
+      <footer>${['modified', 'added', 'removed', 'same'].map((state) => `<span class="${state}"><i></i>${states[state]}</span>`).join('')}
+      <div class="grow"></div>${ib('help', 'Cách đọc sơ đồ', 'Info')}</footer></section>
+      <aside class="card" id="side"></aside></div>
+    </main>`;
+  bindStage();
+  refresh();
+  observer = new ResizeObserver(fit);
+  observer.observe($('#stage'));
+}
+function refresh() {
+  $('#modes').innerHTML = buttons(
+    [
+      ['old', 'Trước PR'],
+      ['current', 'Sau PR'],
+      ['both', 'So sánh'],
+    ],
+    mode,
+    'mode',
+  );
+  const k = complete(),
+    n = rows.length;
+  $('#progress').innerHTML =
+    `<span class="ring" style="--p:${n ? (360 * k) / n : 0}deg"></span><span><b>${k}/${n}</b> đã kiểm tra</span>`;
+  draw(model, mode, panel?.node || '', panel?.row != null ? rows[panel.row].ids : []);
+  side();
+}
+function side() {
+  refreshAdvice();
+  const area = $('#side');
+  if (panel) area.innerHTML = inspector();
+  else {
+    area.innerHTML = `<nav>${[
+      ['checks', 'Kiểm tra', 'ListChecks'],
+      ['files', 'Tệp', 'Files'],
+      ['notes', 'Ghi chú', 'MessageSquare'],
+    ]
+      .map(([id, title, icon]) =>
+        btn(
+          'tab',
+          title + (id === 'notes' && review.notes.length ? ' (' + review.notes.length + ')' : ''),
+          icon,
+          tab === id ? 'selected' : '',
+          `data-val="${id}"`,
+        ),
+      )
+      .join('')}</nav>
+      <div class="scroll">${tab === 'checks' ? checks() : tab === 'files' ? files() : notes()}</div>`;
+  }
+  if ($('#result-note'))
+    $('#result-note').oninput = (e) => {
+      const r = rows[panel.row];
+      (review.results[r.key] ??= {}).note = e.target.value;
+      save();
+    };
+  if ($('#file-search'))
+    $('#file-search').oninput = (e) => ($('#file-list').innerHTML = fileList(e.target.value));
+}
+function rowButton(r) {
+  const state = review.results[r.key]?.status;
+  const lead = r.kind === 'impact' ? ico('Network', 17) : '<i class="empty-circle"></i>';
+  const first = byId(r.ids[0]);
+  return `<button data-action="row" ${at(rows.indexOf(r))} class="taskrow ${r.kind} ${state || ''}">
+    <span class="lead">${state === 'pass' ? ico('CircleCheck', 19) : state === 'fail' ? ico('CircleAlert', 19) : lead}</span>
+    <span class="rbody">${r.kind === 'task' ? h(r.text) : `<strong>${h(r.text)}</strong>`}
+    ${
+      r.kind === 'impact'
+        ? `<small>${h(first.path)} · ${h(byId(r.ids.at(-1)).name)}()</small>`
+        : `<small>${first ? `<code>${h(first.name)}${first.kind === 'function' ? '()' : ''}</code>${r.ids.length > 1 ? ' +' + (r.ids.length - 1) : ''}` : 'Chưa liên kết mã'}</small>`
+    }
+    </span>${ico('ChevronRight', 16)}</button>`;
+}
+function checks() {
+  const tasks = taskRows(),
+    risks = rows.filter((r) => r.kind === 'impact');
+  const tests = model.impacts.filter((i) => i.test);
+  return `<section class="group"><div class="group-head"><span class="purple">${ico('Target', 19)}</span>
+    <h3>Yêu cầu task</h3><span class="num">${tasks.length}</span><div class="grow"></div>${ib('edit', 'Sửa yêu cầu', 'Pencil')}</div>
+    ${tasks.length ? tasks.map(rowButton).join('') : btn('edit', 'Nhập yêu cầu task', 'Plus', 'outline wide')}</section>
+    <section class="group"><div class="group-head"><span class="orange">${ico('Network', 19)}</span>
+    <h3>Luồng có thể bị ảnh hưởng</h3><span class="num">${risks.length}</span></div>
+    ${risks.length ? risks.map(rowButton).join('') : '<p>Chưa tìm được luồng gọi từ điểm vào không đổi. Vẫn cần kiểm tra thủ công.</p>'}</section>
+    ${tests.length ? `<section class="group"><h3>Kiểm thử có đường gọi</h3>${tests.map((t) => btn('node', h(byId(t.id).path), 'FlaskConical', 'link', at(indexOf(t.id)))).join('')}</section>` : ''}
+    <button class="limits" data-action="help">${ico('Info', 16)}<span>Phân tích tĩnh · ${h(model.stats.headFiles)} tệp JS/TS sau PR</span>${ico('ChevronRight', 14)}</button>`;
+}
+function fileList(q = '') {
+  const paths = model.files.filter((f) => f.path.toLowerCase().includes(q.toLowerCase()));
+  return (
+    paths
+      .map(
+        (f) => `<button data-action="file" ${at(model.files.indexOf(f))} class="file-row">
+    ${ico(review.viewed.includes(f.path) ? 'CircleCheck' : 'FileDiff')}<span>${h(f.path)}</span>${colorCount(f)}</button>`,
+      )
+      .join('') || '<p>Không có tệp phù hợp.</p>'
+  );
+}
+function extraChecks() {
+  const { changed, unlinked, conditions, removed } = coverage(model, rows);
+  const item = (n) =>
+    btn('node', h(n.name) + ' · ' + h(locationOf(n)), 'SquareFunction', 'link tiny', at(indexOf(n.id)));
+  const edge = (e) =>
+    btn('edge', h(byId(e.from).name) + ' → ' + h(byId(e.to).name), 'Route', 'link tiny', at(indexOf(e.from)));
+  const group = (title, data, render) =>
+    data.length
+      ? `<details><summary>${title} (${data.length})</summary>
+      ${data.map(render).join('')}</details>`
+      : '';
+  return `<section class="group"><h3>Đối chiếu phạm vi</h3>
+    <p>${changed.length - unlinked.length}/${changed.length} khai báo thay đổi đã được liên kết trực tiếp với yêu cầu. Kiểm tra phần còn lại để tìm thay đổi ngoài dự kiến.</p>
+    ${group('Chưa liên kết với task', unlinked, item)}
+    ${group('Lời gọi đã mất', removed, edge)}
+    ${group('Thay đổi điều kiện gọi', conditions, edge)}</section>`;
+}
+function files() {
+  return `<section class="group"><h3>Đã xem ${review.viewed.length}/${model.files.length} tệp</h3>
+    <input id="file-search" type="search" placeholder="Tìm theo đường dẫn" aria-label="Tìm theo đường dẫn">
+    <div id="file-list">${fileList()}</div>
+    <p>${model.files.filter((f) => f.test).length} tệp kiểm thử thay đổi. Kiểm tra cả phần ngoài sơ đồ như cấu hình, import và biến toàn cục.</p>
+    ${btn('help', 'Phạm vi phân tích', 'Info', 'link')}</section>${extraChecks()}`;
+}
+function notes() {
+  const inline = review.notes.map(
+    (n, i) => `<article><div class="row"><b>${h(n.location)}</b><div class="grow"></div>
+    ${ib('edit-note', 'Sửa ghi chú', 'Pencil', at(i))}${ib('remove-note', 'Xoá ghi chú', 'Trash2', at(i))}</div><p>${h(n.text)}</p></article>`,
+  );
+  const feedback = rows
+    .filter((r) => review.results[r.key]?.note)
+    .map(
+      (r) => `<article>
+    ${btn('row', h(r.text), 'MessageSquare', 'link', at(rows.indexOf(r)))}<p>${h(review.results[r.key].note)}</p></article>`,
+    );
+  return `<section class="group"><h3>Nhận xét của bạn</h3>${
+    [...inline, ...feedback].join('') ||
+    '<p>Mở một hàm hoặc tệp rồi chọn dòng code để ghi chú. Nhận xét sẽ được đưa vào bản tổng kết.</p>'
+  }
+    ${btn('note', 'Thêm ghi chú chung', 'Plus', 'outline wide')}</section>`;
+}
+
+function sourceLines(before = '', after = '', a = 1, b = 1, path = '', full = false, citation) {
+  const { chunks } = fileDiff(before, after);
+  let text = '',
+    count = 0;
+  for (const c of chunks) {
+    const lines = c.value.split('\n');
+    if (lines.at(-1) === '') lines.pop();
+    const start = citation?.side === 'old' ? a : b;
+    const citedChunk = citation && citation.line >= start && citation.line < start + lines.length;
+    const skip = full && !citedChunk && !c.added && !c.removed && lines.length > 16;
+    for (let i = 0; i < lines.length; i++) {
+      if (skip && i === 5) {
+        const size = lines.length - 10;
+        text += `<span class="gap">… ${size} dòng không đổi …</span>`;
+        a += size;
+        b += size;
+        i += size - 1;
+        continue;
+      }
+      if (++count > 2800) return text + '<span class="gap">Đã rút gọn. Xem tiếp trong IDE.</span>';
+      const old = c.added ? '' : a++,
+        current = c.removed ? '' : b++;
+      const highlighted = citation && citation.line === (citation.side === 'old' ? old : current);
+      const oldSide = c.removed || (highlighted && citation.side === 'old');
+      const location = path + ':' + (oldSide ? old : current) + (oldSide ? ' (trước PR)' : '');
+      text += `<button class="line ${highlighted ? 'cited ' : ''}${c.added ? 'ins' : c.removed ? 'del' : ''}" data-action="line" data-loc="${h(location)}" title="Thêm nhận xét tại ${h(location)}"><i>${old}</i><i>${current}</i><em>${c.added ? '+' : c.removed ? '−' : ' '}</em><code>${h(lines[i]) || ' '}</code></button>`;
+    }
+  }
+  return text;
+}
+function citationHeader(f) {
+  if (!f) return '';
+  return `<div class="ai-citation"><b>${ico('Sparkles', 15)} ${h(f.title)}</b>
+    <code>${h(f.location)} · ${h(f.quote)}</code>
+    ${btn('filter-advice', 'Trở lại nhận xét AI', 'ChevronRight', 'link tiny', 'data-val="ai"')}</div>`;
+}
+function diff(n) {
+  const a = n.old,
+    b = n.current;
+  if (n.kind === 'module') return '<p>Xem toàn tệp để xác định dòng thực thi ở cấp mô-đun.</p>';
+  return `<div class="codebox">${sourceLines(a?.code, b?.code, a?.line, b?.line, n.path, false, panel.citation)}</div>`;
+}
+function logic(n) {
+  return (
+    ['old', 'current']
+      .filter((side) => n[side])
+      .map((side) => {
+        const v = n[side];
+        return `<h4>${side === 'old' ? 'Trước PR' : 'Sau PR'}</h4><div class="steps">${v.steps.map((s) => `<div><i>${ico(s.kind === 'branch' ? 'Split' : s.kind === 'return' ? 'Undo2' : 'CodeXml', 14)}</i><div><small>Dòng ${h(s.line)}${s.guard ? ' · ' + h(s.guard) : ''}</small><code>${h(s.text)}</code></div></div>`).join('') || '<p>Xem khai báo trong diff.</p>'}</div>`;
+      })
+      .join('') + '<p>Các câu lệnh theo vị trí trong mã. Nhánh điều kiện có thể bỏ qua các bước.</p>'
+  );
+}
+function pathView(p) {
+  return ['old', 'current']
+    .map(
+      (side) =>
+        `<div class="path"><small>${side === 'old' ? 'Trước PR' : 'Sau PR'}</small>${p[side]?.map((id) => btn('related', h(byId(id).name), '', 'chip', at(indexOf(id)))).join(ico('ChevronRight', 13)) || 'Không tìm thấy đường gọi'}</div>`,
+    )
+    .join('');
+}
+function connections(n) {
+  const edges = model.edges.filter((e) => e.from === n.id || e.to === n.id);
+  return (
+    edges
+      .map((e) => {
+        const outgoing = e.from === n.id,
+          target = outgoing ? e.to : e.from;
+        const label =
+          e.kind === 'ref' ? (outgoing ? 'Tham chiếu' : 'Được dùng bởi') : outgoing ? 'Gọi' : 'Được gọi bởi';
+        return `<div class="connection"><small>${label} · ${states[e.state]}</small>
+      ${btn('related', h(byId(target).name), 'Route', 'link', at(indexOf(target)))}
+      ${['old', 'current']
+        .filter((side) => e[side] && (side === 'current' || e.state !== 'same'))
+        .map((side) =>
+          e[side]
+            .map(
+              (s) =>
+                `<code>${side === 'old' ? 'Trước' : 'Sau'} L${h(s.line)} · ${s.guard ? 'Nếu ' + h(s.guard) + ' · ' : ''}${h(s.invocation)}</code>`,
+            )
+            .join(''),
+        )
+        .join('')}</div>`;
+      })
+      .join('') || '<p>Không có liên kết khác trong phạm vi.</p>'
+  );
+}
+function inspector() {
+  const r = rows[panel.row],
+    n = byId(panel.node),
+    result = review.results[r?.key] || {};
+  const file = n ? model.files.findIndex((f) => f.path === n.path) : -1;
+  const current = n?.current || n?.old;
+  const proof = model === initial && meta.demo && r?.impact && meta.examples?.[r.text];
+  return `<div class="ins-title">${ico(r ? (r.impact ? 'Network' : 'Target') : 'SquareFunction', 18)}
+    <b>${r ? (r.impact ? 'Ảnh hưởng tiềm ẩn' : 'Kiểm tra yêu cầu') : 'Chi tiết mã'}</b><div class="grow"></div>${ib('close-ins', 'Đóng chi tiết', 'X')}</div>
+    <div class="scroll detail">${citationHeader(panel.citation)}
+    ${
+      r
+        ? `<h3>${h(r.text)}</h3>
+      ${
+        r.impact
+          ? pathView(r.impact)
+          : `<div class="row wrap">
+        ${r.ids.map((id) => btn('related', h(byId(id).name), '', 'chip ' + (panel.node === id ? 'chosen' : ''), at(indexOf(id)))).join('')}
+        ${btn('link', 'Liên kết mã', 'Plus', 'link tiny')}</div>
+        <p>${r.manual ? 'Liên kết do bạn chọn.' : r.ids.length ? 'Khớp tên trong task. Cần xác minh hành vi.' : 'Chưa khớp tên hàm. Chọn mã liên quan để đối chiếu.'}</p>`
+      }
+      ${proof ? `<div class="evidence"><b>Ví dụ đã chạy trên PR mẫu</b><code>${h(proof.call)}</code>Trước ${h(proof.before)} · Sau ${h(proof.after)}</div>` : ''}`
+        : ''
+    }
+    ${
+      n
+        ? `<div class="detail-head"><h3>${h(n.name)}</h3>${stateLabel(n)}</div>
+    <div class="row wrap"><small>${h(locationOf(n))}</small><div class="grow"></div>
+    ${file >= 0 ? ib('file', 'Xem diff toàn tệp', 'FileDiff', at(file)) : ''}${ib('node-note', 'Ghi chú hàm', 'MessageSquarePlus')}</div>
+    ${buttons(
+      [
+        ['diff', 'Diff'],
+        ['logic', 'Logic'],
+        ['calls', 'Liên kết'],
+      ],
+      panel.view,
+      'view',
+    )}
+    ${panel.view === 'diff' ? diff(n) : panel.view === 'logic' ? logic(n) : connections(n)}
+    ${current.unresolved ? `<p>${h(current.unresolved)} lời gọi chưa truy ra đích · ${current.examples.map((e) => h(e.name) + ' L' + h(e.line)).join(', ')}</p>` : ''}
+    ${
+      !r
+        ? `<h4>Liên quan</h4>${
+            rows
+              .filter((row) => row.ids.includes(n.id))
+              .map(rowButton)
+              .join('') || '<p>Chưa gắn với mục nào.</p>'
+          }`
+        : ''
+    }`
+        : ''
+    }
+    ${r ? `<label>Nhận xét<textarea id="result-note" rows="3" placeholder="Bằng chứng, ca kiểm thử hoặc vấn đề cần sửa…">${h(result.note)}</textarea></label>` : ''}
+    </div>${r ? `<div class="verify">${result.status ? ib('reset-row', 'Bỏ kết quả', 'RotateCcw') : ''}${btn('fail', 'Có vấn đề', 'CircleAlert', 'danger ' + (result.status === 'fail' ? 'on' : ''))}${btn('pass', 'Đã xác nhận', 'Check', 'primary')}</div>` : ''}`;
+}
+
+const dialog = $('#dialog');
+function modal(title, body, actions = '', wide = false) {
+  if (dialog.classList.contains('ai-dialog')) dialog.onclick = null;
+  dialog.className = wide ? 'wide-dialog' : '';
+  dialog.innerHTML = `<div class="modal-top"><h2 id="modal-title">${title}</h2>${ib('dismiss', 'Đóng', 'X')}</div>
+    <div class="modal-body">${body}</div>${actions ? `<div class="modal-foot">${actions}</div>` : ''}`;
+  if (!dialog.open) dialog.showModal();
+}
+function close() {
+  cancelAI();
+  dialog.onclick = null;
+  dialog.close();
+  worker?.terminate();
+  worker = null;
+}
+dialog.oncancel = () => close();
+const editTask = () =>
+  modal(
+    'Yêu cầu của task',
+    `<p>Mỗi dòng là một tiêu chí. Có thể ghi tên hàm cuối dòng, ví dụ <code>[calculateTotal]</code>. Kết quả chỉ được giữ cho tiêu chí giữ nguyên nội dung và vị trí.</p>
+  <textarea rows="9" id="task" aria-label="Yêu cầu">${h(review.task)}</textarea>`,
+    btn('save-task', 'Lưu yêu cầu', 'Check', 'primary'),
+  );
+const smallReport = location.protocol === 'file:' && !$('#offline-engine');
+function openPR(kind = smallReport ? 'json' : 'paste') {
+  const options = [
+    ['paste', 'Dán code'],
+    ['folders', 'Hai thư mục'],
+    ['json', 'JSON'],
+    ['cli', 'Git CLI'],
+  ];
+  const browser = kind === 'folders' || kind === 'paste';
+  const content = browser
+    ? `<label>Tiêu đề PR<input id="title" placeholder="Review thay đổi" maxlength="180"></label>
+    <label>Yêu cầu task · mỗi dòng một tiêu chí<textarea id="requirements" rows="3" placeholder="Ví dụ: Giữ quy tắc làm tròn [calculateTotal]"></textarea></label>
+    <div class="pair">${['before', 'after']
+      .map(
+        (id, i) =>
+          `<label>${i ? 'Sau PR' : 'Trước PR'}${
+            kind === 'paste'
+              ? `<textarea spellcheck="false" id="${id}" rows="9" placeholder="JavaScript hoặc TypeScript"></textarea>`
+              : `<input type="file" webkitdirectory multiple id="${id}">`
+          }</label>`,
+      )
+      .join('')}</div>
+    <p>${kind === 'paste' ? 'Dán hai phiên bản của cùng một tệp. Với PR nhiều tệp, dùng hai thư mục hoặc CLI.' : 'Chọn hai thư mục gốc tương ứng. Chỉ đọc JS, TS và tsconfig.json. Không đối chiếu tệp ngoài phạm vi như CSS, SQL hay tài nguyên.'} Phân tích tĩnh trên máy. Chỉ gửi mã cho nhà cung cấp khi bạn chủ động chạy AI review.</p>`
+    : kind === 'json'
+      ? `<label>Báo cáo DiffFox (.json)<input type="file" accept=".json" id="json"></label>
+      <p>Mở báo cáo từ CLI hoặc bản JSON đã tải xuống. Kết quả review gắn với trình duyệt và phiên bản mã.</p>`
+      : `<p>Từ thư mục DiffFox đã giải nén, chạy các lệnh sau. Thay đường dẫn repo, nhánh và tệp yêu cầu cho phù hợp.</p>
+      <pre>npm ci
+node bin/difffox.mjs --repo ../project \\
+  --base main --head HEAD \\
+  --task task.md --out review.html</pre>
+      <p>Mở báo cáo HTML để review offline, hoặc đổi đuôi thành .json và mở ở thẻ JSON. Mặc định so sánh từ merge base. Chỉ đọc commit, không chạy code của PR.</p>`;
+  modal(
+    'Mở thay đổi',
+    buttons(
+      options.filter(([k]) => !smallReport || ['json', 'cli'].includes(k)),
+      kind,
+      'open-mode',
+    ) +
+      content +
+      '<div class="error" id="error" role="alert"></div>',
+    (initial.metadata.demo ? btn('demo', 'PR mẫu', 'FlaskConical', 'link') : '') +
+      btn('json-out', 'Lưu JSON hiện tại', 'Download', 'outline') +
+      (kind !== 'cli'
+        ? btn(
+            'analyze',
+            browser ? 'Phân tích' : 'Mở báo cáo',
+            'Workflow',
+            'primary',
+            'data-val="' + kind + '"',
+          )
+        : ''),
+    kind === 'paste',
+  );
+}
+async function run(kind, button) {
+  const error = $('#error');
+  error.textContent = '';
+  const fail = (text) => {
+    error.textContent = text;
+    button.disabled = false;
+    button.textContent = 'Thử lại';
+    worker?.terminate();
+    worker = null;
+  };
+  const finish = (result) => {
+    if (!result.files?.length && !result.metadata?.skipped?.length)
+      throw new Error('Không tìm thấy thay đổi trong tệp hỗ trợ.');
+    load(result);
+    close();
+  };
+  try {
+    if (kind === 'json') {
+      const file = $('#json').files[0];
+      if (!file) throw new Error('Chọn một báo cáo JSON.');
+      const report = JSON.parse(await file.text());
+      if (dialog.open && button.isConnected) finish(report);
+      return;
+    }
+    const paste = kind === 'paste';
+    const get = (id) => (paste ? $(id).value : Array.from($(id).files));
+    const before = get('#before'),
+      after = get('#after');
+    if (paste ? !(before.trim() || after.trim()) : !(before.length && after.length))
+      throw new Error('Hãy cung cấp mã nguồn để so sánh.');
+    if (before.length + after.length > 300000 && paste)
+      throw new Error('Với tệp lớn hãy dùng CLI hoặc hai thư mục.');
+    button.disabled = true;
+    button.textContent = 'Đang phân tích…';
+    const embedded = $('#offline-engine');
+    if (embedded) {
+      const data = Uint8Array.from(atob(embedded.textContent), (c) => c.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([data], { type: 'text/javascript' }));
+      worker = new Worker(url);
+      URL.revokeObjectURL(url);
+    } else worker = new Worker('./analyzer.js');
+    worker.onerror = () => fail('Không khởi động được bộ phân tích. Hãy dùng Git CLI.');
+    worker.onmessage = ({ data }) => {
+      try {
+        if (data.error) fail(data.error);
+        else finish(data.result);
+      } catch (e) {
+        fail(e.message);
+      }
+    };
+    worker.postMessage({
+      before,
+      after,
+      paste,
+      metadata: {
+        title: $('#title').value.trim() || 'Review thay đổi',
+        base: 'base',
+        head: 'head',
+        repo: paste ? 'review.tsx' : after[0].webkitRelativePath.split('/')[0],
+        task: $('#requirements').value,
+        scope: paste ? 'paste' : 'folders',
+      },
+    });
+  } catch (e) {
+    fail(e.message);
+  }
+}
+function help() {
+  const s = model.stats,
+    skipped = meta.skipped || [];
+  modal(
+    'Cách đọc báo cáo',
+    `<h3>1. Bắt đầu từ yêu cầu</h3>
+    <p>Chọn một tiêu chí để đối chiếu với mã, xem điều kiện và thêm ghi chú. Chỉ xác nhận sau khi kiểm tra. Bấm vào hàm để xem các nơi sử dụng.</p>
+    <h3>2. Theo đường gọi</h3>
+    <p>Đường nối đi từ bên gọi đến nơi được gọi. Dấu cộng là liên kết mới, nét đứt có dấu trừ là liên kết đã mất. Nét chấm là tham chiếu, có thể không thực thi. Màu tím biểu thị thay đổi. Chế độ So sánh chồng hai phiên bản, hãy chọn từng phiên bản để theo luồng thực tế.</p>
+    <p>Kéo nền để di chuyển, dùng Ctrl/⌘ và con lăn để thu phóng. Nhấn / để tìm hàm, Esc để quay lại. Với đồ thị lớn, chọn kết quả tìm kiếm để đổi vùng 35 nút.</p>
+    <h3>3. Xem cả các luồng cũ</h3>
+    <p>Đường ngắn nhất từ một điểm vào không đổi đến mã thay đổi là gợi ý cần xem lại. Đây là phân tích tĩnh, có thể bỏ sót callback, kiểu động, thư viện, dữ liệu, đường dẫn đặc biệt và tác động ngoài JS/TS. DiffFox không tự chạy kiểm thử hoặc thao tác GitHub.</p>
+    <h3>4. Đối chiếu cùng AI nếu cần</h3>
+    <p>Chọn AI review, chọn nhà cung cấp, model và tệp. Xem trước task, mã trước và sau PR cùng tên các hàm liên quan. Bấm chạy mới gửi dữ liệu. Bạn có thể sao chép prompt và nhập JSON thủ công. Mở từng trích dẫn để kiểm tra lập luận của model. Chỉ reviewer quyết định việc merge.</p>
+    <h3>Phạm vi lần này</h3>
+    <p>${h(meta.dir || meta.repo)} · ${h(s.baseFiles)} tệp trước, ${h(s.headFiles)} tệp sau · ${h(s.total)} khai báo sau PR. ${model.nodes.reduce((a, n) => a + Number(n.current?.unresolved || 0), 0)} lời gọi chưa phân giải trong các nút sau PR, gồm cả hàm thư viện.</p>
+    ${meta.baseSha ? `<p>Base · ${h(meta.baseSha)}<br>Head · ${h(meta.headSha)}</p>` : ''}
+    ${meta.scope ? '<p>Chỉ phân tích đầu vào JS/TS đã chọn. Không có thông tin đầy đủ về thay đổi ngoài phạm vi.</p>' : ''}
+    ${s.diagnostics.map((d) => `<p class="error">${d.side === 'old' ? 'Trước' : 'Sau'} · ${h(d.path)}:${h(d.line)} · ${h(d.text)}</p>`).join('')}
+    ${skipped.length ? `<h4>Tệp thay đổi ngoài phân tích</h4><pre>${h(skipped.join('\n'))}</pre>` : ''}
+    <p>Nhận xét và tiến độ nằm trong bộ nhớ cục bộ của trình duyệt. Tệp HTML và JSON chứa mã nguồn. Chỉ chia sẻ với người có quyền xem mã.</p>`,
+    btn('reset', 'Xoá tiến độ báo cáo này', 'Trash2', 'danger') +
+      btn('dismiss', 'Đã hiểu', 'Check', 'primary'),
+  );
+}
+function search(link = false) {
+  modal(
+    link ? 'Gắn mã với yêu cầu' : 'Tìm hàm hoặc đường dẫn',
+    `<input type="search" id="query" placeholder="Tên hàm, lớp hoặc tệp…" aria-label="Tìm hàm"><div id="results"></div>`,
+  );
+  const update = () => {
+    const query = $('#query').value.trim().toLowerCase();
+    const list = model.nodes
+      .map((n, i) => ({ n, i }))
+      .filter(({ n }) => (n.path + ' ' + n.name).toLowerCase().includes(query));
+    const ids = link ? rows[panel.row].ids : [];
+    $('#results').innerHTML =
+      `<p>${list.length} kết quả${list.length > 80 ? ' · Hiển thị 80 mục đầu' : ''}</p>` +
+      list
+        .slice(0, 80)
+        .map(
+          ({ n, i }) => `<button class="file-row" data-action="${link ? 'toggle-link' : 'node'}" ${at(i)}>
+        ${ico(link ? (ids.includes(n.id) ? 'Check' : 'Plus') : 'SquareFunction')}<span>${h(n.name)}<small>${h(locationOf(n))}</small></span>${stateLabel(n)}</button>`,
+        )
+        .join('');
+  };
+  $('#query').focus();
+  $('#query').oninput = update;
+  update();
+}
+function showFile(i, citation) {
+  const f = model.files[i],
+    viewed = review.viewed.includes(f.path);
+  const code = sourceLines(f.old, f.current, 1, 1, f.path, true, citation);
+  modal(
+    h(f.path),
+    `<div class="row">${colorCount(f)}<small>Chọn dòng để ghi nhận xét</small></div>
+    ${citationHeader(citation)}<div class="codebox full">${code}</div>`,
+    (i > 0 ? btn('file', 'Tệp trước', '', 'outline', at(i - 1)) : '') +
+      (i < model.files.length - 1 ? btn('file', 'Tệp tiếp', '', 'outline', at(i + 1)) : '') +
+      btn('viewed', viewed ? 'Bỏ đánh dấu' : 'Đã xem tệp', viewed ? 'Undo2' : 'Check', 'primary', at(i)),
+    true,
+  );
+  if (citation) document.querySelector('#dialog .line.cited')?.scrollIntoView({ block: 'nearest' });
+}
+function note(location = 'Chung', i = -1) {
+  noteDraft = { location, i };
+  modal(
+    'Ghi chú review',
+    `<p>${h(location)}</p><textarea rows="5" id="note" aria-label="Ghi chú">${h(review.notes[i]?.text)}</textarea>`,
+    btn('save-note', 'Lưu ghi chú', 'Check', 'primary'),
+  );
+  $('#note').focus();
+}
+function saveAs(content, name, type) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+let signals = [],
+  activeAdvice = [],
+  adviceFilter = 'all';
+function recommendation() {
+  return assess(model, rows, review, signals);
+}
+function refreshAdvice() {
+  const result = recommendation();
+  $('#verdict').innerHTML = banner(result);
+  if ($('#export-advice')) $('#export-advice').innerHTML = banner(result, true);
+}
+function showAdvice(filter = 'all', page = 0) {
+  const result = recommendation();
+  activeAdvice = result.items;
+  adviceFilter = activeAdvice.some((f) => f.tier === filter || (filter === 'ai' && f.rule === 'ai'))
+    ? filter
+    : 'all';
+  modal(
+    'Đề xuất trước khi merge',
+    board(result, model, nodes, adviceFilter, page, review.ai),
+    btn('dismiss', 'Quay lại review', '', 'outline') +
+      btn('export', 'Tổng kết review', 'ClipboardCheck', 'primary'),
+  );
+  dialog.classList.add('advice-dialog');
+}
+function rateAdvice(i) {
+  const item = activeAdvice[i];
+  modal(
+    'Đánh giá phát hiện',
+    `<h3>${h(item.title)}</h3><p>${h(item.detail)}</p>
+    <div class="suggestion">${h(item.action)}</div>
+    <label>Lý do hoặc bằng chứng<textarea id="basis" rows="4" placeholder="Ví dụ, đã thử dữ liệu ở cả hai phía ngưỡng…">${h(item.note)}</textarea></label>
+    <p>Ghi lý do khi xác nhận thay đổi hợp lệ. Nếu phát hiện lỗi, chọn Cần sửa để đưa vào tổng kết.</p>
+    <div id="rate-error" class="error" role="alert"></div>`,
+    btn('advice', 'Trở lại', '', 'link') +
+      (item.tier !== 'check'
+        ? btn('resolve', 'Bỏ đánh giá', '', 'outline', at(i) + ' data-val="reset"')
+        : '') +
+      btn('resolve', 'Cần sửa', 'CircleAlert', 'danger', at(i) + ' data-val="fail"') +
+      btn('resolve', 'Đã xác minh', 'Check', 'primary', at(i) + ' data-val="pass"'),
+  );
+}
+
+function exportReview() {
+  const left = rows.length - complete();
+  modal(
+    'Tổng kết review',
+    `<div id="export-advice"></div><div class="totals">${complete()}/${rows.length} đã kiểm tra · <span id="block-count"></span> cần sửa · ${review.viewed.length}/${model.files.length} tệp đã xem</div>
+    <p>${!taskRows().length ? 'Chưa nhập yêu cầu. ' : ''}${left ? 'Còn ' + left + ' mục chưa xác nhận. ' : ''}${flags() ? 'Có tệp ngoài phân tích hoặc lỗi cú pháp. ' : ''}Để đồng ý merge, cần xử lý các đề xuất bắt buộc, xác nhận mọi mục, xem các tệp và kiểm tra phạm vi.</p>
+    ${
+      meta.skipped?.length
+        ? `<details><summary>${meta.skipped.length} tệp thay đổi ngoài phân tích</summary><pre>${h(meta.skipped.join('\n'))}</pre></details>
+      <label class="tick"><input type="checkbox" id="outside" ${review.outside ? 'checked' : ''}>Tôi đã tự xem các tệp bị bỏ qua ở trên.</label>`
+        : ''
+    }
+    <label class="tick"><input type="checkbox" id="test-fail" ${review.testsFailed ? 'checked' : ''}>Tôi phát hiện test thất bại trên phiên bản này.</label>
+    <label class="tick"><input type="checkbox" id="confirm" ${review.confirm ? 'checked' : ''}>Tôi đã kiểm tra kết quả test và các tác động ngoài sơ đồ.</label>
+    <label>Kết luận của bạn<select id="decision"><option value="comment">Bình luận</option><option value="changes">Yêu cầu thay đổi</option><option id="approve" value="approve" disabled>Đồng ý merge</option></select></label>
+    <label>Nhận xét chung<textarea id="summary" rows="3" placeholder="Điều kiện cần đáp ứng trước khi merge…">${h(review.summary)}</textarea></label>
+    <details><summary>Xem bản Markdown</summary><pre id="preview"></pre></details>
+    <p>Bản nháp chỉ được sao chép hoặc tải về. Không gửi bình luận, duyệt hoặc merge trên GitHub.</p>`,
+    btn('download', 'Tải .md', 'Download', 'outline') + btn('copy', 'Sao chép review', 'Copy', 'primary'),
+  );
+  const update = () => {
+    review.testsFailed = $('#test-fail').checked;
+    if (review.testsFailed) $('#confirm').checked = false;
+    $('#confirm').disabled = review.testsFailed;
+    review.outside = $('#outside')?.checked;
+    review.confirm = $('#confirm').checked;
+    review.summary = $('#summary').value;
+    save();
+    refreshAdvice();
+    const result = recommendation();
+    $('#block-count').textContent = result.counts.block;
+    $('#approve').disabled = result.status !== 'ready';
+    if ($('#approve').disabled && $('#decision').value === 'approve')
+      $('#decision').value = result.status === 'changes' ? 'changes' : 'comment';
+    $('#preview').textContent = markdown(model, rows, review, $('#decision').value, review.summary, signals);
+  };
+  if (recommendation().status === 'changes') $('#decision').value = 'changes';
+  for (const el of dialog.querySelectorAll('input,textarea,select')) el.oninput = update;
+  update();
+}
+function inspect(data) {
+  panel = { view: 'diff', ...data };
+  if (panel.node && !byId(panel.node)?.[mode] && mode !== 'both') mode = 'both';
+  if ($('.workspace').classList.contains('expanded')) expand();
+  refresh();
+  if (matchMedia('(max-width: 930px)').matches) $('#side').scrollIntoView({ block: 'start' });
+  if (panel.citation) document.querySelector('#side .line.cited')?.scrollIntoView({ block: 'nearest' });
+}
+function expand() {
+  const full = $('.workspace').classList.toggle('expanded');
+  $('[data-action="expand"]').innerHTML = ico(full ? 'Shrink' : 'Expand');
+  $('[data-action="expand"]').title = full ? 'Thu gọn' : 'Phóng to sơ đồ';
+  requestAnimationFrame(fit);
+}
+
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-action]');
+  if (!b) return;
+  const { action, val, loc } = b.dataset,
+    i = Number(b.dataset.i);
+  const r = rows[panel?.row],
+    n = model.nodes[i];
+  switch (action) {
+    case 'ai-review':
+      configureAI({
+        report: model,
+        task: review.task,
+        existing: review.ai,
+        modal,
+        apply: (ai) => {
+          replaceAI(review, ai, model);
+          review.task = ai.task;
+          refreshRows();
+          panel = null;
+          tab = 'checks';
+          save();
+          refresh();
+          showAdvice('ai');
+        },
+      });
+      break;
+    case 'advice':
+      showAdvice();
+      break;
+    case 'page-advice':
+      showAdvice(adviceFilter, i);
+      break;
+    case 'filter-advice':
+      showAdvice(val);
+      break;
+    case 'rate-advice':
+      rateAdvice(i);
+      break;
+    case 'inspect-advice': {
+      const item = activeAdvice[i],
+        row = rows.findIndex((r) => r.key === item.row);
+      const citation = item.rule === 'ai' && item.quote ? item : null;
+      const file = model.files.findIndex((f) =>
+        citation ? f.path === item.file : item.location?.startsWith(f.path + ':'),
+      );
+      if (row >= 0) {
+        close();
+        inspect({ row, node: rows[row].ids[0] });
+      } else if (nodes.has(item.node)) {
+        close();
+        inspect({
+          node: item.node,
+          citation,
+          view:
+            ['guard', 'await'].includes(item.rule) &&
+            model.edges.some((e) => e.from === item.node && e.state === 'modified')
+              ? 'calls'
+              : 'diff',
+        });
+      } else if (file >= 0) showFile(file, citation);
+      break;
+    }
+    case 'resolve': {
+      const item = activeAdvice[i],
+        note = $('#basis').value.trim();
+      if (val === 'pass' && !note) {
+        $('#rate-error').textContent = 'Thêm bằng chứng trước khi xác nhận.';
+        $('#basis').focus();
+        break;
+      }
+      if (val === 'reset') delete review.findings[item.id];
+      else review.findings[item.id] = { status: val, note };
+      review.confirm = false;
+      save();
+      refreshAdvice();
+      showAdvice(adviceFilter);
+      break;
+    }
+    case 'copy-advice': {
+      const text = commentFor(activeAdvice[i]);
+      try {
+        await navigator.clipboard.writeText(text);
+        b.textContent = 'Đã sao chép';
+      } catch {
+        modal(
+          'Sao chép nhận xét',
+          `<textarea id="draft" aria-label="Bản nháp" rows="7" readonly>${h(text)}</textarea><p>Nhấn Ctrl hoặc Cmd + C để sao chép.</p>`,
+          btn('advice', 'Trở lại', '', 'outline'),
+        );
+        $('#draft').select();
+      }
+      break;
+    }
+
+    case 'open':
+      openPR();
+      break;
+    case 'open-mode':
+      worker?.terminate();
+      openPR(val);
+      break;
+    case 'analyze':
+      await run(val, b);
+      break;
+    case 'demo':
+      close();
+      load(initial);
+      break;
+    case 'json-out':
+      saveAs(
+        JSON.stringify({ ...model, ai: review.ai || undefined, metadata: { ...meta, task: review.task } }),
+        'difffox-report.json',
+        'application/json',
+      );
+      break;
+    case 'help':
+      help();
+      break;
+    case 'reset':
+      modal(
+        'Xoá tiến độ?',
+        '<p>Xoá ghi chú, kết quả kiểm tra và liên kết bạn đã tạo cho báo cáo này.</p>',
+        btn('dismiss', 'Huỷ', '', 'outline') + btn('clear', 'Xoá tiến độ', 'Trash2', 'danger'),
+      );
+      break;
+    case 'clear':
+      review = newReview();
+      save();
+      close();
+      load(model);
+      break;
+    case 'dismiss':
+      close();
+      break;
+    case 'edit':
+      editTask();
+      break;
+    case 'save-task':
+      if (review.ai && review.task !== $('#task').value) {
+        replaceAI(review, null, model);
+        message('Đã thay đổi task. Hãy chạy lại AI review. Các lỗi đã xác nhận được giữ lại.');
+      }
+      review.task = $('#task').value;
+      review.confirm = false;
+      refreshRows();
+      save();
+      close();
+      refresh();
+      break;
+    case 'mode':
+      mode = val;
+      refresh();
+      break;
+    case 'tab':
+    case 'files':
+      tab = val || 'files';
+      panel = null;
+      refresh();
+      break;
+    case 'search':
+      search();
+      break;
+    case 'expand':
+      expand();
+      break;
+    case 'fit':
+      fit();
+      break;
+    case 'plus':
+      zoom(1.16);
+      break;
+    case 'minus':
+      zoom(1 / 1.16);
+      break;
+    case 'edge':
+      inspect({ node: n.id, view: 'calls' });
+      break;
+    case 'node':
+      close();
+      inspect({ node: n.id });
+      break;
+    case 'row':
+      inspect({ row: i, node: rows[i].ids[0] });
+      break;
+    case 'related':
+      inspect({ row: panel.row, node: n.id });
+      break;
+    case 'view':
+      panel.view = val;
+      side();
+      break;
+    case 'close-ins':
+      panel = null;
+      refresh();
+      break;
+    case 'link':
+      search(true);
+      break;
+    case 'toggle-link': {
+      const ids = new Set(r.ids);
+      if (ids.has(n.id)) ids.delete(n.id);
+      else ids.add(n.id);
+      review.links[r.key] = [...ids];
+      review.confirm = false;
+      if (review.results[r.key]) delete review.results[r.key].status;
+      refreshRows();
+      save();
+      close();
+      inspect({ row: panel.row, node: ids.has(n.id) ? n.id : [...ids][0] });
+      break;
+    }
+    case 'pass':
+    case 'fail':
+    case 'reset-row':
+      (review.results[r.key] ??= {}).status = action === 'reset-row' ? '' : action;
+      review.confirm = false;
+      save();
+      panel = null;
+      refresh();
+      message(action === 'pass' ? 'Đã xác nhận' : action === 'fail' ? 'Đã ghi nhận vấn đề' : 'Đã bỏ kết quả');
+      break;
+    case 'file':
+      showFile(i);
+      break;
+    case 'viewed': {
+      const path = model.files[i].path;
+      review.viewed = review.viewed.includes(path)
+        ? review.viewed.filter((p) => p !== path)
+        : [...review.viewed, path];
+      review.confirm = false;
+      save();
+      close();
+      side();
+      break;
+    }
+    case 'line':
+      lastDialog = dialog.open ? model.files.findIndex((f) => f.path === $('#modal-title').textContent) : -1;
+      note(loc);
+      break;
+    case 'node-note':
+      lastDialog = -1;
+      note(locationOf(byId(panel.node)));
+      break;
+    case 'note':
+      lastDialog = -1;
+      note();
+      break;
+    case 'edit-note':
+      lastDialog = -1;
+      note(review.notes[i].location, i);
+      break;
+    case 'save-note': {
+      const text = $('#note').value.trim();
+      if (!text) {
+        $('#note').focus();
+        return;
+      }
+      const entry = { location: noteDraft.location, text };
+      if (noteDraft.i < 0) review.notes.push(entry);
+      else review.notes[noteDraft.i] = entry;
+      review.confirm = false;
+      save();
+      side();
+      if (lastDialog >= 0) showFile(lastDialog);
+      else close();
+      message('Đã lưu ghi chú');
+      break;
+    }
+    case 'remove-note':
+      review.notes.splice(i, 1);
+      save();
+      side();
+      break;
+    case 'export':
+      exportReview();
+      break;
+    case 'download':
+      saveAs($('#preview').textContent, 'difffox-review.md', 'text/markdown');
+      break;
+    case 'copy':
+      try {
+        await navigator.clipboard.writeText($('#preview').textContent);
+        b.textContent = 'Đã sao chép';
+      } catch {
+        $('details').open = true;
+        const range = document.createRange();
+        range.selectNodeContents($('#preview'));
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        b.textContent = 'Nhấn Ctrl/Cmd + C';
+      }
+      break;
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (dialog.open || e.target.closest('input,textarea,select')) return;
+  if (e.key === '/') {
+    e.preventDefault();
+    search();
+  }
+  if (e.key === 'Escape') {
+    if ($('.expanded')) expand();
+    else if (panel) {
+      panel = null;
+      refresh();
+    }
+  }
+});
+load(initial);
