@@ -14,6 +14,16 @@ export const CANARIES = Object.freeze({
   pairingToken: 'CANARY_PAIRING_TOKEN_907',
 });
 
+// Closed MissingSourceDetail enum shared between docs/context-v1.md, fixtures, and tests.
+export const MISSING_SOURCE_DETAILS = Object.freeze([
+  'not_in_report_nodes',
+  'deleted_in_side',
+  'inseparable_same_line',
+  'skipped_by_analyzer',
+  'invalid_side',
+  'span_out_of_bounds',
+]);
+
 export function contentHash(text) {
   return 'sha256:' + createHash('sha256').update(String(text), 'utf8').digest('hex').slice(0, 16);
 }
@@ -99,6 +109,27 @@ function hasAllIndexedLines(linePairs, expectedLines) {
   return expectedLines.every(([lineNo, text]) => byLine.get(lineNo) === text);
 }
 
+// Enforce consistent side provenance and two-side merge preconditions per context-v1.md.
+function contextSideMatches(ctx, snippet, expectedHash) {
+  const refs = ctx.sourceRefs;
+  if (!Array.isArray(refs) || refs.length === 0) {
+    return ctx.side === snippet.side;
+  }
+  if (refs.length === 1) {
+    return ctx.side === snippet.side && refs[0]?.side === snippet.side;
+  }
+  if (refs.length === 2) {
+    if (ctx.rewired === true) return false;
+    if (ctx.side !== 'both' && ctx.side !== snippet.side) return false;
+    const refSides = new Set(refs.map((r) => r?.side));
+    if (refSides.size !== 2 || !refSides.has('old') || !refSides.has('current')) return false;
+    const hashA = refs[0]?.contentHash;
+    const hashB = refs[1]?.contentHash;
+    return Boolean(hashA && hashA === hashB && hashA === expectedHash);
+  }
+  return false;
+}
+
 // Verify whether a side-scoped snippet is genuinely present in packet context or file entries.
 export function snippetPresentInPackets(pkts, snippet) {
   if (!Array.isArray(pkts) || !snippet?.code || !Number.isSafeInteger(snippet.line)) return false;
@@ -107,20 +138,18 @@ export function snippetPresentInPackets(pkts, snippet) {
     .split('\n')
     .map((text, idx) => [snippet.line + idx, text]);
   const expectedEndLine = snippet.line + expectedLines.length - 1;
+  const expectedHash = contentHash(snippet.code);
   const snippetNodeId = snippet.nodeId || snippet.id;
 
-  // Match structured context items on exact nodeId, path, side, span, and all line pairs.
+  // Match structured context items on exact nodeId, path, consistent side, span, and all line pairs.
   for (const pkt of pkts) {
     for (const ctx of pkt.context || []) {
       const ctxNodeId = ctx.nodeId || ctx.id;
-      const sideMatches =
-        ctx.side === snippet.side ||
-        (Array.isArray(ctx.sourceRefs) && ctx.sourceRefs.some((r) => r.side === snippet.side));
       const spanMatches = ctx.span?.startLine === snippet.line && ctx.span?.endLine === expectedEndLine;
       if (
         ctxNodeId === snippetNodeId &&
         ctx.path === snippet.path &&
-        sideMatches &&
+        contextSideMatches(ctx, snippet, expectedHash) &&
         spanMatches &&
         Array.isArray(ctx.lines) &&
         hasAllIndexedLines(ctx.lines, expectedLines)

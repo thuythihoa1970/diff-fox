@@ -8,6 +8,7 @@ import { packets } from '../src/ai.mjs';
 import { compareBaseline040, measureBaseline, measureWideCallerCoverage } from '../scripts/baseline.mjs';
 import {
   CANARIES,
+  MISSING_SOURCE_DETAILS,
   callCycle,
   compareSourceVsPackets,
   contentHash,
@@ -35,12 +36,7 @@ const EXCLUSION_REASONS = new Set([
   'budget_exceeded',
   'outside_selection',
 ]);
-const MISSING_DETAILS = new Set([
-  'not_in_report_nodes',
-  'deleted_in_side',
-  'inseparable_same_line',
-  'skipped_by_analyzer',
-]);
+const MISSING_DETAILS = new Set(MISSING_SOURCE_DETAILS);
 const PLAN_STATUSES = new Set(['ready', 'blocked']);
 const SNIPPET_STATUSES = new Set(['planned', 'omitted', 'blocked']);
 const DELIVERY_STATUSES = new Set([
@@ -238,8 +234,26 @@ test('Group 2 · scripts/baseline.mjs runs offline and matches live packets() pa
 
   const wide = wideCallers100();
   const widePkts = packets(wide, wide.metadata.task);
+  const wideProductIds = new Set(wide.impacts.filter((i) => !i.test).map((i) => i.id));
+  const wideNamesByAllPackets = new Set();
+  for (const pkt of widePkts) {
+    for (const c of pkt.callers || []) {
+      const matched = wide.nodes.find((n) => !n.test && n.name === c.route?.[0]);
+      if (matched && wideProductIds.has(matched.id)) wideNamesByAllPackets.add(matched.id);
+    }
+    for (const ctx of pkt.context || []) {
+      const ctxId = ctx.entryId || ctx.nodeId || ctx.id;
+      if (ctxId && wideProductIds.has(ctxId)) wideNamesByAllPackets.add(ctxId);
+    }
+  }
+  const liveWideCoverage = measureWideCallerCoverage(wide, widePkts);
   assert.equal(live.routes, wide.impacts.length);
-  assert.equal(live.provided, new Set(widePkts[0].callers.map((c) => c.route[0])).size);
+  assert.equal(live.provided, wideNamesByAllPackets.size);
+  assert.equal(live.provided, liveWideCoverage.uniqueCallerNamesInPacket);
+  assert.equal(live.wide100.uniqueCallerNamesInPacket, liveWideCoverage.uniqueCallerNamesInPacket);
+  assert.equal(live.wide100.callerBodiesInPacket, liveWideCoverage.callerBodiesInPacket);
+  assert.equal(live.wide100.entriesMissingCallerName, liveWideCoverage.entriesMissingCallerName);
+  assert.equal(live.wide100.entriesMissingCallerBody, liveWideCoverage.entriesMissingCallerBody);
 
   const cmpRaw = execFileSync(process.execPath, ['scripts/baseline.mjs', '--compare-040'], {
     cwd: ROOT,
@@ -263,10 +277,19 @@ test('Group 2 · scripts/baseline.mjs runs offline and matches live packets() pa
   assert.ok(diffPaths.includes('roundingPair.identicalPackets'));
 });
 
-// P1-03: multi-packet caller name and body deduplication by unique entryId.
+// P1-03: multi-packet caller name and body deduplication with fixed synthetic packet 1 and reversed order.
 test('Group 2b · measureWideCallerCoverage deduplicates names and bodies across multiple packets', () => {
   const wide = wideCallers100();
-  const basePkt = packets(wide, wide.metadata.task)[0];
+  const fixedPkt1 = {
+    part: 1,
+    total: 3,
+    files: [],
+    callers: Array.from({ length: 8 }, (_, i) => ({
+      side: 'current',
+      route: [`renewPlan${i}`, 'calculateTotal'],
+    })),
+    context: [],
+  };
   const node0 = wide.nodes.find((n) => n.id === 'route0.ts::renewPlan0');
   const src0 = extractSpanSource(node0, 'current');
   const bodyCtx0 = {
@@ -292,12 +315,40 @@ test('Group 2b · measureWideCallerCoverage deduplicates names and bodies across
     context: [structuredClone(bodyCtx0)],
   };
 
-  const cov = measureWideCallerCoverage(wide, [basePkt, pkt2, pkt3]);
-  assert.equal(cov.discoveredProductEntries, 100);
-  assert.equal(cov.uniqueCallerNamesInPacket, 9);
-  assert.equal(cov.callerBodiesInPacket, 1);
-  assert.equal(cov.entriesMissingCallerName, 91);
-  assert.equal(cov.entriesMissingCallerBody, 99);
+  for (const sequence of [
+    [fixedPkt1, pkt2, pkt3],
+    [pkt3, pkt2, fixedPkt1],
+  ]) {
+    const cov = measureWideCallerCoverage(wide, sequence);
+    assert.equal(cov.discoveredProductEntries, 100);
+    assert.equal(cov.uniqueCallerNamesInPacket, 9);
+    assert.equal(cov.callerBodiesInPacket, 1);
+    assert.equal(cov.entriesMissingCallerName, 91);
+    assert.equal(cov.entriesMissingCallerBody, 99);
+  }
+
+  // Entry present only via context (not callers) must count toward both name and body coverage.
+  const node9 = wide.nodes.find((n) => n.id === 'route9.ts::renewPlan9');
+  const src9 = extractSpanSource(node9, 'current');
+  const pkt4ContextOnly = {
+    part: 4,
+    total: 4,
+    files: [],
+    callers: [],
+    context: [
+      {
+        id: 'route9.ts::renewPlan9#current:L1-L1',
+        nodeId: 'route9.ts::renewPlan9',
+        path: 'route9.ts',
+        side: 'current',
+        span: { startLine: src9.line, endLine: src9.endLine },
+        lines: src9.lines,
+      },
+    ],
+  };
+  const covWithContextOnly = measureWideCallerCoverage(wide, [fixedPkt1, pkt2, pkt3, pkt4ContextOnly]);
+  assert.equal(covWithContextOnly.uniqueCallerNamesInPacket, 10);
+  assert.equal(covWithContextOnly.callerBodiesInPacket, 2);
 });
 
 // Group 3: Permanent structural invariants for all 12 fixtures in fixtures/context.mjs.
@@ -369,9 +420,28 @@ test('Group 3 · all 12 v0.5 fixtures satisfy permanent structural and P1/P2 inv
   assert.ok(bonusNode);
   const missingOld = extractSideSource(bonusNode, 'old');
   assert.deepEqual(missingOld, { ok: false, reason: 'missing_source', missingDetail: 'deleted_in_side' });
+  assert.ok(MISSING_DETAILS.has(missingOld.missingDetail));
+
+  // Direct tests for invalid_side and span_out_of_bounds against closed MissingSourceDetail enum.
+  const invalidSideRes = extractSideSource(getterNode, 'invalid');
+  assert.deepEqual(invalidSideRes, { ok: false, reason: 'missing_source', missingDetail: 'invalid_side' });
+  assert.ok(MISSING_DETAILS.has(invalidSideRes.missingDetail));
 
   // P2-01 multi-span on same (nodeId, side): approve ONLY lines 3-4, evaluate 3-4 vs 5-7 dynamically.
   const msNode = sla.multiSpanNode.report.nodes.find((n) => n.id === sla.multiSpanNode.nodeId);
+  const outOfRangeSpan = extractSpanSource(msNode, 'current', { startLine: 1, endLine: 99 });
+  const invertedSpan = extractSpanSource(msNode, 'current', { startLine: 6, endLine: 4 });
+  assert.deepEqual(outOfRangeSpan, {
+    ok: false,
+    reason: 'missing_source',
+    missingDetail: 'span_out_of_bounds',
+  });
+  assert.deepEqual(invertedSpan, {
+    ok: false,
+    reason: 'missing_source',
+    missingDetail: 'span_out_of_bounds',
+  });
+  assert.ok(MISSING_DETAILS.has(outOfRangeSpan.missingDetail));
   const span34Src = extractSpanSource(msNode, 'current', sla.multiSpanNode.approvedSpan);
   const span57Src = extractSpanSource(msNode, 'current', sla.multiSpanNode.omittedSpan);
   assert.equal(span34Src.ok, true);
@@ -559,6 +629,73 @@ test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fix
   assert.equal(swappedCheck.missingSnippets.direct.length, 0);
   assert.equal(swappedCheck.missingSnippets.rounded.length, 1);
 
+  // Single-field side contradiction tests: changing ONLY context.side OR ONLY sourceRefs[0].side must fail.
+  const onlyContextSideWrong = structuredClone(ex2B02.roundedPacket);
+  onlyContextSideWrong.context[0].side = 'old';
+  assert.equal(
+    compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
+      packetsA: [ex2B02.directPacket],
+      packetsB: [onlyContextSideWrong],
+    }).missingSnippets.rounded.length,
+    1,
+  );
+
+  const onlyRefSideWrong = structuredClone(ex2B02.roundedPacket);
+  onlyRefSideWrong.context[0].sourceRefs[0].side = 'old';
+  assert.equal(
+    compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
+      packetsA: [ex2B02.directPacket],
+      packetsB: [onlyRefSideWrong],
+    }).missingSnippets.rounded.length,
+    1,
+  );
+
+  // Two-side merge check per docs/context-v1.md#L48: valid merge passes; mismatched hash or rewired fails.
+  const validMergedRounded = structuredClone(ex2B02.roundedPacket);
+  validMergedRounded.context[0].side = 'both';
+  validMergedRounded.context[0].rewired = false;
+  validMergedRounded.context[0].sourceRefs = [
+    {
+      snippetId: 'billing.ts::renewPlan#old:L2-L5',
+      side: 'old',
+      sourceVersion: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      contentHash: roundedBilling.contentHash,
+    },
+    {
+      snippetId: 'billing.ts::renewPlan#current:L2-L5',
+      side: 'current',
+      sourceVersion: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      contentHash: roundedBilling.contentHash,
+    },
+  ];
+  assert.equal(
+    compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
+      packetsA: [ex2B02.directPacket],
+      packetsB: [validMergedRounded],
+    }).missingSnippets.rounded.length,
+    0,
+  );
+
+  const mismatchedHashMerged = structuredClone(validMergedRounded);
+  mismatchedHashMerged.context[0].sourceRefs[0].contentHash = 'sha256:0000000000000000';
+  assert.equal(
+    compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
+      packetsA: [ex2B02.directPacket],
+      packetsB: [mismatchedHashMerged],
+    }).missingSnippets.rounded.length,
+    1,
+  );
+
+  const rewiredMerged = structuredClone(validMergedRounded);
+  rewiredMerged.context[0].rewired = true;
+  assert.equal(
+    compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
+      packetsA: [ex2B02.directPacket],
+      packetsB: [rewiredMerged],
+    }).missingSnippets.rounded.length,
+    1,
+  );
+
   const crossVariantCheck = compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
     packetsA: [ex2B02.directPacket],
     packetsB: [ex2B02.directPacket],
@@ -652,7 +789,11 @@ test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fix
   poisonedB08.summary.snippets.blockedByReason = { budget_exceeded: 6, not_approved: 2 };
   assert.throws(() => validateB08Summary(poisonedB08), /cannot be reclassified as blocked/);
 
-  // Sanity check unused closed-dictionary constant coverage.
-  assert.equal(MISSING_DETAILS.size, 4);
+  // Verify closed MissingSourceDetail dictionary in docs/context-v1.md matches MISSING_DETAILS exactly.
+  const missingMatch = md.match(/\*\*`MissingSourceDetail`\*\*[^\n]*\n\s*-\s*([^\n]+)/);
+  assert.ok(missingMatch, 'MissingSourceDetail section not found in docs/context-v1.md');
+  const docMissingDetails = new Set([...missingMatch[1].matchAll(/`([^`]+)`/g)].map((m) => m[1]));
+  assert.deepEqual(docMissingDetails, MISSING_DETAILS);
+  assert.equal(MISSING_DETAILS.size, 6);
   assert.equal(contentHash('x').startsWith('sha256:'), true);
 });

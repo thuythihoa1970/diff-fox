@@ -90,7 +90,7 @@ Khi tổng hợp `summary.entries` từ danh sách đoạn của từng `entryId
   - `budget_exceeded` (chỉ áp dụng khi qua Pha 1 nhưng bị chặn ở Pha 2)
   - `outside_selection` (nằm ngoài phạm vi `changedPaths`/luồng đang xem xét)
 - **`MissingSourceDetail`** (bắt buộc khi `reason === "missing_source"`):
-  - `not_in_report_nodes` | `deleted_in_side` | `inseparable_same_line` | `skipped_by_analyzer`
+  - `not_in_report_nodes` | `deleted_in_side` | `inseparable_same_line` | `skipped_by_analyzer` | `invalid_side` | `span_out_of_bounds`
 - **`PlanStatus`**: `ready` | `blocked`
 - **`SnippetPlanStatus`**: `planned` | `omitted` | `blocked`
 - **`DeliveryStatus`**:
