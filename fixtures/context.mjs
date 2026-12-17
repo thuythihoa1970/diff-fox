@@ -110,19 +110,32 @@ function hasAllIndexedLines(linePairs, expectedLines) {
 }
 
 // Enforce consistent side provenance and two-side merge preconditions per context-v1.md.
-function contextSideMatches(ctx, snippet, expectedHash) {
+function contextSideMatches(ctx, snippet, expectedHash, expectedEndLine) {
+  const snippetNodeId = snippet.nodeId || snippet.id;
   const refs = ctx.sourceRefs;
   if (!Array.isArray(refs) || refs.length === 0) {
     return ctx.side === snippet.side;
   }
   if (refs.length === 1) {
-    return ctx.side === snippet.side && refs[0]?.side === snippet.side;
+    const ref = refs[0];
+    if (ctx.side !== snippet.side || ref?.side !== snippet.side) return false;
+    if (
+      ref.snippetId &&
+      ref.snippetId !== `${snippetNodeId}#${snippet.side}:L${snippet.line}-L${expectedEndLine}`
+    ) {
+      return false;
+    }
+    return true;
   }
   if (refs.length === 2) {
-    if (ctx.rewired === true) return false;
+    if (snippet.rewired === true || ctx.rewired === true) return false;
     if (ctx.side !== 'both' && ctx.side !== snippet.side) return false;
     const refSides = new Set(refs.map((r) => r?.side));
     if (refSides.size !== 2 || !refSides.has('old') || !refSides.has('current')) return false;
+    for (const ref of refs) {
+      const expectedRefId = `${snippetNodeId}#${ref.side}:L${snippet.line}-L${expectedEndLine}`;
+      if (ref.snippetId !== expectedRefId) return false;
+    }
     const hashA = refs[0]?.contentHash;
     const hashB = refs[1]?.contentHash;
     return Boolean(hashA && hashA === hashB && hashA === expectedHash);
@@ -149,7 +162,7 @@ export function snippetPresentInPackets(pkts, snippet) {
       if (
         ctxNodeId === snippetNodeId &&
         ctx.path === snippet.path &&
-        contextSideMatches(ctx, snippet, expectedHash) &&
+        contextSideMatches(ctx, snippet, expectedHash, expectedEndLine) &&
         spanMatches &&
         Array.isArray(ctx.lines) &&
         hasAllIndexedLines(ctx.lines, expectedLines)
@@ -199,7 +212,9 @@ export function compareSourceVsPackets(
         };
         return {
           ...snippet,
-          presentInPackets: cur.ok ? snippetPresentInPackets(pkts, snippet) : false,
+          presentInPackets: cur.ok
+            ? snippetPresentInPackets(pkts, { ...snippet, rewired: Boolean(n.rewired) })
+            : false,
         };
       });
   const missingInDirect = callerSnippets(reportA, pktsA).filter((s) => s.code && !s.presentInPackets);

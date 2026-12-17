@@ -72,6 +72,49 @@ function validateApproval(approved, reportNode, side, sourceVersion, span = null
   return { ok: true, extracted };
 }
 
+// Independent two-side merge contract validator per docs/context-v1.md#L43-48.
+function validateMergedContextItem(ctx, report, approvedContexts, { baseSha, headSha }) {
+  const reportNode = report.nodes.find((n) => n.id === ctx.nodeId);
+  if (!reportNode) return { ok: false, reason: 'missing_source', detail: 'not_in_report_nodes' };
+  if (reportNode.rewired === true || ctx.rewired === true) {
+    return { ok: false, reason: 'merge_disallowed_rewired' };
+  }
+  if (ctx.side !== 'both' || !Array.isArray(ctx.sourceRefs) || ctx.sourceRefs.length !== 2) {
+    return { ok: false, reason: 'invalid_merge_shape' };
+  }
+
+  const oldSrc = extractSpanSource(reportNode, 'old', ctx.span);
+  const curSrc = extractSpanSource(reportNode, 'current', ctx.span);
+  if (!oldSrc.ok) return oldSrc;
+  if (!curSrc.ok) return curSrc;
+  if (
+    oldSrc.line !== curSrc.line ||
+    oldSrc.endLine !== curSrc.endLine ||
+    oldSrc.contentHash !== curSrc.contentHash
+  ) {
+    return { ok: false, reason: 'merge_sources_differ' };
+  }
+  if (JSON.stringify(ctx.lines) !== JSON.stringify(curSrc.lines)) {
+    return { ok: false, reason: 'lines_mismatch' };
+  }
+
+  for (const [side, src, expectedVersion] of [
+    ['old', oldSrc, baseSha],
+    ['current', curSrc, headSha],
+  ]) {
+    const ref = ctx.sourceRefs.find((r) => r?.side === side);
+    if (!ref) return { ok: false, reason: 'missing_side_ref', side };
+    const expectedId = `${reportNode.id}#${side}:L${src.line}-L${src.endLine}`;
+    if (ref.snippetId !== expectedId) return { ok: false, reason: 'span_mismatch', side };
+    if (ref.sourceVersion !== expectedVersion) return { ok: false, reason: 'version_mismatch', side };
+    if (ref.contentHash !== src.contentHash) return { ok: false, reason: 'hash_mismatch', side };
+    const approved = approvedContexts.find((a) => a.nodeId === reportNode.id && a.side === side);
+    const check = validateApproval(approved, reportNode, side, expectedVersion, ctx.span);
+    if (!check.ok) return check;
+  }
+  return { ok: true };
+}
+
 // Entry-level aggregator reflecting PLAN v2.1 P2 rules.
 function aggregateEntries(items, planStatus = 'ready') {
   const byEntry = new Map();
@@ -650,7 +693,9 @@ test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fix
     1,
   );
 
-  // Two-side merge check per docs/context-v1.md#L48: valid merge passes; mismatched hash or rewired fails.
+  // Presence check on valid merged packet vs invalid old span in snippetId.
+  const baseSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const headSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
   const validMergedRounded = structuredClone(ex2B02.roundedPacket);
   validMergedRounded.context[0].side = 'both';
   validMergedRounded.context[0].rewired = false;
@@ -658,13 +703,13 @@ test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fix
     {
       snippetId: 'billing.ts::renewPlan#old:L2-L5',
       side: 'old',
-      sourceVersion: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      sourceVersion: baseSha,
       contentHash: roundedBilling.contentHash,
     },
     {
       snippetId: 'billing.ts::renewPlan#current:L2-L5',
       side: 'current',
-      sourceVersion: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      sourceVersion: headSha,
       contentHash: roundedBilling.contentHash,
     },
   ];
@@ -676,25 +721,142 @@ test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fix
     0,
   );
 
-  const mismatchedHashMerged = structuredClone(validMergedRounded);
-  mismatchedHashMerged.context[0].sourceRefs[0].contentHash = 'sha256:0000000000000000';
+  const wrongSpanMergedPresence = structuredClone(validMergedRounded);
+  wrongSpanMergedPresence.context[0].sourceRefs[0].snippetId = 'billing.ts::renewPlan#old:L2-L4';
   assert.equal(
     compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
       packetsA: [ex2B02.directPacket],
-      packetsB: [mismatchedHashMerged],
+      packetsB: [wrongSpanMergedPresence],
     }).missingSnippets.rounded.length,
     1,
   );
 
-  const rewiredMerged = structuredClone(validMergedRounded);
-  rewiredMerged.context[0].rewired = true;
-  assert.equal(
-    compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
-      packetsA: [ex2B02.directPacket],
-      packetsB: [rewiredMerged],
-    }).missingSnippets.rounded.length,
-    1,
+  // Independent two-side merge contract checks against report and per-side approvals (docs/context-v1.md#L43-48).
+  const bothRoundedApprovals = [
+    {
+      id: 'billing.ts::renewPlan#old:L2-L5',
+      nodeId: 'billing.ts::renewPlan',
+      path: 'billing.ts',
+      side: 'old',
+      span: { startLine: 2, endLine: 5 },
+      sourceVersion: baseSha,
+      contentHash: roundedBilling.contentHash,
+    },
+    {
+      id: 'billing.ts::renewPlan#current:L2-L5',
+      nodeId: 'billing.ts::renewPlan',
+      path: 'billing.ts',
+      side: 'current',
+      span: { startLine: 2, endLine: 5 },
+      sourceVersion: headSha,
+      contentHash: roundedBilling.contentHash,
+    },
+  ];
+
+  // (a) Both sides validly approved, identical span/hash, not rewired -> passes.
+  assert.deepEqual(
+    validateMergedContextItem(validMergedRounded.context[0], rp.rounded, bothRoundedApprovals, {
+      baseSha,
+      headSha,
+    }),
+    { ok: true },
   );
+
+  // (b) Only current approved (old approval missing) -> rejected.
+  assert.equal(
+    validateMergedContextItem(validMergedRounded.context[0], rp.rounded, [bothRoundedApprovals[1]], {
+      baseSha,
+      headSha,
+    }).reason,
+    'not_approved',
+  );
+
+  // (c) Wrong span in old snippetId -> rejected.
+  assert.equal(
+    validateMergedContextItem(wrongSpanMergedPresence.context[0], rp.rounded, bothRoundedApprovals, {
+      baseSha,
+      headSha,
+    }).reason,
+    'span_mismatch',
+  );
+
+  // (d) Wrong old sourceVersion -> rejected.
+  const wrongVersionMerged = structuredClone(validMergedRounded);
+  wrongVersionMerged.context[0].sourceRefs[0].sourceVersion = 'cccccccccccccccccccccccccccccccccccccccc';
+  assert.equal(
+    validateMergedContextItem(wrongVersionMerged.context[0], rp.rounded, bothRoundedApprovals, {
+      baseSha,
+      headSha,
+    }).reason,
+    'version_mismatch',
+  );
+
+  // (e) Mutated old contentHash -> rejected.
+  const mismatchedHashMerged = structuredClone(validMergedRounded);
+  mismatchedHashMerged.context[0].sourceRefs[0].contentHash = 'sha256:0000000000000000';
+  assert.equal(
+    validateMergedContextItem(mismatchedHashMerged.context[0], rp.rounded, bothRoundedApprovals, {
+      baseSha,
+      headSha,
+    }).reason,
+    'hash_mismatch',
+  );
+
+  // (f) rewiredTarget() with BOTH sides validly approved, identical code, and ctx.rewired omitted -> rejected from report.
+  const rew = rewiredTarget();
+  const rewNode = rew.report.nodes.find((n) => n.id === rew.callerId);
+  const rewCur = extractSpanSource(rewNode, 'current');
+  const rewMergedCtx = {
+    id: `${rew.callerId}#both:L${rewCur.line}-L${rewCur.endLine}`,
+    nodeId: rew.callerId,
+    path: rewNode.path,
+    side: 'both',
+    span: { startLine: rewCur.line, endLine: rewCur.endLine },
+    sourceRefs: [
+      {
+        snippetId: `${rew.callerId}#old:L${rewCur.line}-L${rewCur.endLine}`,
+        side: 'old',
+        sourceVersion: baseSha,
+        contentHash: rewCur.contentHash,
+      },
+      {
+        snippetId: `${rew.callerId}#current:L${rewCur.line}-L${rewCur.endLine}`,
+        side: 'current',
+        sourceVersion: headSha,
+        contentHash: rewCur.contentHash,
+      },
+    ],
+    lines: rewCur.lines,
+  };
+  const rewApprovals = [
+    {
+      id: `${rew.callerId}#old:L${rewCur.line}-L${rewCur.endLine}`,
+      nodeId: rew.callerId,
+      path: rewNode.path,
+      side: 'old',
+      span: { startLine: rewCur.line, endLine: rewCur.endLine },
+      sourceVersion: baseSha,
+      contentHash: rewCur.contentHash,
+    },
+    {
+      id: `${rew.callerId}#current:L${rewCur.line}-L${rewCur.endLine}`,
+      nodeId: rew.callerId,
+      path: rewNode.path,
+      side: 'current',
+      span: { startLine: rewCur.line, endLine: rewCur.endLine },
+      sourceVersion: headSha,
+      contentHash: rewCur.contentHash,
+    },
+  ];
+  assert.equal(
+    validateMergedContextItem(rewMergedCtx, rew.report, rewApprovals, { baseSha, headSha }).reason,
+    'merge_disallowed_rewired',
+  );
+  const rewiredPresence = compareSourceVsPackets(rew.report, rew.report, rew.task, {
+    packetsA: [{ ...ex2B02.directPacket, context: [rewMergedCtx] }],
+    packetsB: [{ ...ex2B02.directPacket, context: [rewMergedCtx] }],
+  });
+  assert.ok(rewiredPresence.missingSnippets.direct.some((s) => s.id === rew.callerId));
 
   const crossVariantCheck = compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
     packetsA: [ex2B02.directPacket],
