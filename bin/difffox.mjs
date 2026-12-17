@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {validateEvidence} from '../src/evidence.mjs';
 import { generate, listModels } from '../src/providers.mjs';
 import { providerName, modelName } from '../src/models.mjs';
 import { packets, instructions, parseReview, combine } from '../src/ai.mjs';
@@ -17,6 +18,8 @@ difffox --repo ./project --base main --head HEAD --task task.md --out review.htm
   --head REF        proposed commit (default HEAD)
   --direct          compare tips directly instead of using the merge base
   --dir PATH        limit both revisions to one subdirectory
+  --repository ID   canonical repository ID, defaults to the clone directory name
+  --evidence PATH   schema 2 observations for both commits, requires source review
   --checks PATH     JSON test results stamped with the full proposed commit SHA
   --task PATH       one acceptance criterion per line, optional [functionName]
   --title TITLE     pull request title
@@ -37,7 +40,7 @@ try {
       'base',
       'head',
       'task',
-      'checks',
+      'checks','evidence','repository',
       'repo',
       'dir',
       'title',
@@ -80,7 +83,7 @@ try {
     const snap = snapshots(repo, base, head, v.dir, v.direct);
     const model = analyze(snap.base, snap.head, {
       title: v.title || 'Review ' + head,
-      repo: basename(repo),
+      repo: v.repository||basename(repo),
       pr: v.pr,
       task,
       base,
@@ -91,6 +94,7 @@ try {
       skipped: snap.skipped,
       checks: v.checks ? validateChecks(JSON.parse(readFileSync(v.checks, 'utf8')), snap.headSha) : [],
     });
+    if(v.evidence)model.evidence=validateEvidence(JSON.parse(readFileSync(v.evidence,'utf8')),model);
     if (provider) {
       const plan = packets(model, task);
       if (v['preview-ai']) {

@@ -1,3 +1,4 @@
+import {validateEvidence,requirements,attachEvidence} from '../src/evidence.mjs';
 import { configureAI, cancelAI } from './ai.js';
 import { replaceAI, importReview } from '../src/ai.mjs';
 import { banner, board } from './advice.js';
@@ -43,7 +44,7 @@ function newReview() {
   return {
     findings: {},
     ai: model.ai || null,
-    retainedAI: [],
+    retainedAI: [],evidence:model.evidence||null,proofs:{},
     testsFailed: false,
     task: meta.task || '',
     results: {},
@@ -116,6 +117,8 @@ function load(input) {
     throw new Error('Dữ liệu test không hợp lệ.');
   if (input.stats.contracts != null && !Array.isArray(input.stats.contracts))
     throw new Error('Dữ liệu phân tích không hợp lệ.');
+  requirements(input.metadata.task||'');
+  if(input.evidence)input.evidence=validateEvidence(input.evidence,input);
   if (input.ai) input.ai = importReview(input.ai, input, input.metadata.task || '');
   const computed = findings(input);
   signals = computed;
@@ -496,8 +499,8 @@ function openPR(kind = smallReport ? 'json' : 'paste') {
       .join('')}</div>
     <p>${kind === 'paste' ? 'Dán hai phiên bản của cùng một tệp. Với PR nhiều tệp, dùng hai thư mục hoặc CLI.' : 'Chọn hai thư mục gốc tương ứng. Chỉ đọc JS, TS và tsconfig.json. Không đối chiếu tệp ngoài phạm vi như CSS, SQL hay tài nguyên.'} Phân tích tĩnh trên máy. Chỉ gửi mã cho nhà cung cấp khi bạn chủ động chạy AI review.</p>`
     : kind === 'json'
-      ? `<label>Báo cáo DiffFox (.json)<input type="file" accept=".json" id="json"></label>
-      <p>Mở báo cáo từ CLI hoặc bản JSON đã tải xuống. Kết quả review gắn với trình duyệt và phiên bản mã.</p>`
+      ? `<label>Báo cáo DiffFox hoặc bằng chứng CI (.json)<input type="file" accept=".json" id="json"></label>
+      <p>Mở báo cáo hoặc nhập kết quả CI v2 cho đúng phiên bản đang xem. Kết quả review gắn với trình duyệt và phiên bản mã.</p>`
       : `<p>Từ thư mục DiffFox đã giải nén, chạy các lệnh sau. Thay đường dẫn repo, nhánh và tệp yêu cầu cho phù hợp.</p>
       <pre>npm ci
 node bin/difffox.mjs --repo ../project \\
@@ -548,6 +551,10 @@ async function run(kind, button) {
       const file = $('#json').files[0];
       if (!file) throw new Error('Chọn một báo cáo JSON.');
       const report = JSON.parse(await file.text());
+      if(report?.schema===2&&report.scenarios){
+        if(!dialog.open||!button.isConnected)return;
+        attachEvidence(model,review,report);save();close();refresh();message('Đã nhập kết quả. Hãy kiểm tra nguồn từng lượt chạy.');return;
+      }
       if (dialog.open && button.isConnected) finish(report);
       return;
     }
