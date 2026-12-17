@@ -1,6 +1,6 @@
 # DiffFox · Kế hoạch nâng cấp v0.3.0 → v1.0
 
-**Trạng thái** · Đề xuất cho maintainer và contributor, chưa triển khai.  
+**Trạng thái** · Đây là kế hoạch ban đầu. Xem [kết quả kiểm tra v0.4](RELEASE-0.4.vi.md) để biết phần đã triển khai và giới hạn còn lại.
 **Mục tiêu** · Rút ngắn thời gian để reviewer tìm đúng thay đổi cần đọc, phát hiện hành vi sai và đưa ra quyết định có căn cứ. Quyết định đăng bình luận, yêu cầu sửa hay chấp thuận luôn thuộc về con người.
 
 ## 1. Trải nghiệm cần đạt

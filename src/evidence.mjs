@@ -7,6 +7,15 @@ export function requirements(task) {
     const explicit = raw.match(/^\[(REQ-[A-Z0-9_-]+)\]\s+/i);
     const id = explicit?.[1].toUpperCase() || 'REQ-' + String(i + 1).padStart(2, '0');
     if (ids.has(id)) throw new Error('Trùng mã yêu cầu ' + id);
+    if (
+      /^\[REQ-[A-Z0-9_-]+\]$/i.test(raw) ||
+      !raw
+        .slice(explicit?.[0].length || 0)
+        .replace(/^\[design\]\s*/i, '')
+        .replace(/\[[^\]]+\]\s*$/, '')
+        .trim()
+    )
+      throw new Error(id + ' · Cần mô tả yêu cầu.');
     ids.add(id);
     return { id, raw, text: raw.slice(explicit?.[0].length || 0) };
   });
@@ -79,7 +88,11 @@ export function validateEvidence(data, report, task = report.metadata.task || ''
     JSON.stringify(data).length > 2000000
   )
     throw new Error('Cần 1–2.000 kịch bản, tối đa 2 triệu ký tự.');
-  const reqs = new Set(requirements(task).map((x) => x.id)),
+  const reqs = new Set(
+      requirements(task)
+        .filter((x) => !/^\[design\]\s+/i.test(x.text))
+        .map((x) => x.id),
+    ),
     seen = new Set();
   const scenarios = data.scenarios.map((s) => {
     const id = str(s?.id, 'ID kịch bản');
@@ -97,8 +110,16 @@ export function validateEvidence(data, report, task = report.metadata.task || ''
       head: run(s.head, 'head'),
     };
     if (!v.base && !v.head) throw new Error(id + ' · Chưa có lần chạy.');
+    if (s.path == null && s.line != null) throw new Error(id + ' · Cần đường dẫn cho dòng mã.');
     if (s.path != null) {
-      if (!report.files.some((f) => f.path === s.path) || !Number.isSafeInteger(s.line) || s.line < 1)
+      const file = report.files.find((f) => f.path === s.path);
+      const source = file?.current || file?.old || '';
+      if (
+        !source ||
+        !Number.isSafeInteger(s.line) ||
+        s.line < 1 ||
+        s.line > source.split('\n').length - Number(source.endsWith('\n'))
+      )
         throw new Error(id + ' · Vị trí mã không hợp lệ.');
       v.path = s.path;
       v.line = s.line;
@@ -117,6 +138,16 @@ export function validateEvidence(data, report, task = report.metadata.task || ''
 }
 export function attachEvidence(report, review, data) {
   const evidence = validateEvidence(data, report, review.task);
+  for (const old of review.evidence?.scenarios || []) {
+    if (
+      !evidence.scenarios.some(
+        (s) => s.id === old.id && s.requirementId === old.requirementId && s.testId === old.testId,
+      )
+    )
+      throw new Error(
+        'Bộ CI mới thiếu kịch bản đang xét · ' + old.id + '. Nhập bộ đầy đủ hoặc mở báo cáo mới.',
+      );
+  }
   review.evidence = evidence;
   review.confirm = false;
   return evidence;

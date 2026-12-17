@@ -103,3 +103,70 @@ test('A10 / A11 · a matching quote cannot prove the math or erase a human block
   replaceAI(review, simulate([]), m);
   assert.equal(assess(m, rows, review).status, 'changes');
 });
+
+test('All scenarios for one criterion must be verified and retained across imports', () => {
+  const m = price('0.90'),
+    { rows, review } = reviewed(m),
+    data = observations('90'),
+    more = observations('80').scenarios[0];
+  more.id = 'discount-repeat';
+  more.input = { total: 100, repeat: true };
+  data.scenarios.push(more);
+  const bundle = attachEvidence(m, review, data),
+    [a, b] = bundle.scenarios;
+  const set = (s) => (review.proofs[proofKey(rows[0], s)] = recordProof(m, rows[0], s, author));
+  review.proofs = {};
+  review.confirm = true;
+  set(a);
+  assert.equal(assess(m, rows, review).status, 'review');
+  set(b);
+  assert.equal(assess(m, rows, review).status, 'changes');
+  assert.throws(() => attachEvidence(m, review, observations('90')), /thiếu kịch bản/);
+  assert.equal(review.evidence, bundle);
+  assert.equal(assess(m, rows, review).status, 'changes');
+  const next = structuredClone(data);
+  next.scenarios[1].head = { status: 'passed', runId: 'rerun', observedUSD: '90' };
+  const changed = attachEvidence(m, review, next);
+  review.confirm = true;
+  assert.deepEqual(
+    assess(m, rows, review).cases.map((c) => c.state),
+    ['pass', 'unknown'],
+  );
+  set(changed.scenarios[1]);
+  assert.equal(assess(m, rows, review).status, 'ready');
+  review.evidence.repository = 'a/second-project';
+  assert.equal(assess(m, rows, review).status, 'review');
+});
+test('Design criteria require a separate reason and a human verdict', () => {
+  const m = price('0.90');
+  m.metadata.task = '[REQ-01] [design] Keep pricing in a separate module [price]';
+  const { rows, review } = reviewed(m),
+    r = rows[0];
+  assert.equal(r.design, true);
+  assert.throws(() => attachEvidence(m, review, observations('90')));
+  const values = {
+    ...author,
+    mode: 'design',
+    reference: 'ADR 12',
+    actual: 'Separate pricing module',
+    expected: 'Module boundary',
+    outcome: 'pass',
+  };
+  assert.throws(() => recordProof(m, r, null, values));
+  const add = (outcome) =>
+    (review.proofs = {
+      [proofKey(r)]: recordProof(m, r, null, { ...values, steps: 'Compared imports with ADR', outcome }),
+    });
+  assert.throws(() => add(''));
+  add('fail');
+  assert.equal(assess(m, rows, review).status, 'changes');
+  add('pass');
+  assert.equal(assess(m, rows, review).status, 'ready');
+});
+test('Manual records reject truncation and cannot verify preservation without a baseline', () => {
+  const m = price(),
+    { rows } = reviewed(m);
+  const values = { ...author, mode: 'preserve', steps: 'run checkout', actual: '90' };
+  assert.throws(() => recordProof(m, rows[0], null, values));
+  assert.throws(() => recordProof(m, rows[0], null, { ...values, before: '90', expected: '0'.repeat(2001) }));
+});

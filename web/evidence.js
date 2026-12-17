@@ -18,7 +18,12 @@ const version = (m) =>
     : revisionOf(m);
 const locationFor = (m, c) => {
   const s = c.scenario;
-  if (s?.path) return { path: s.path, line: s.line };
+  if (s?.path)
+    return {
+      path: s.path,
+      line: s.line,
+      side: m.files.find((f) => f.path === s.path)?.current ? 'current' : 'old',
+    };
   const n = m.nodes.find((n) => c.row.ids.includes(n.id) && m.files.some((f) => f.path === n.path));
   if (n) return { path: n.path, line: (n.current || n.old).line, side: n.current ? 'current' : 'old' };
 };
@@ -93,7 +98,9 @@ export function evidenceCode(c, model) {
 }
 
 export function showEvidence(c, i, model, modal, apply) {
-  const imported = model.observations?.find((o) => o.key === c.key && o.criterion === c.row.text);
+  const imported = model.observations?.find(
+    (o) => o.key === c.key && o.criterion === c.row.text && o.requirementId === c.row.requirementId,
+  );
   const s = c.scenario,
     p = c.proof || (imported ? { ...imported, author: '', reference: '' } : {}),
     design = c.row.design;
@@ -109,7 +116,7 @@ export function showEvidence(c, i, model, modal, apply) {
    .join('')}
  ${['base', 'head'].some((k) => s[k] && ['testId', 'environment', 'input', 'testRevision'].some((f) => f in s[k])) ? '<details><summary>Điều kiện riêng từng lần chạy</summary><pre>' + h(JSON.stringify({ base: s.base, head: s.head }, null, 2)) + '</pre></details>' : ''}</div>`
     : '';
-  const fields = `<form id="observation-form" class="ev-form">
+  const fields = `<form id="observation-form" class="ev-form" autocomplete="off">
  ${s ? '<p>Đối chiếu nguồn CI và kỳ vọng từ task độc lập với dữ liệu đo. Kết quả tự khai báo trong tệp chưa được xác thực.</p>' : ''}
  <div class="ev-pair">${field('author', 'Người kiểm tra', 'Tên reviewer')}${field('reference', s ? 'Nguồn đã đối chiếu' : 'Tham chiếu', 'Test, tài liệu hoặc đường dẫn')}</div>
  ${
@@ -126,7 +133,7 @@ export function showEvidence(c, i, model, modal, apply) {
  <div class="ev-pair">${field('expected', 'Kỳ vọng từ task', s?.head?.observedUSD ? 'Ví dụ 21.59' : 'Giá trị cần đạt')}
  ${!s ? field('actual', design ? 'Thiết kế quan sát được' : 'Kết quả sau PR', 'Giá trị quan sát') : ''}</div>
  ${!s && !design ? field('before', 'Kết quả trước PR · bắt buộc nếu giữ nguyên') : ''}
- ${design ? `<label>Đánh giá thiết kế<select name="outcome"><option value="">Chọn kết luận</option><option value="pass">Đạt</option><option value="fail">Vi phạm</option></select></label>` : ''}
+ ${design ? `<label>Đánh giá thiết kế<select name="outcome"><option value="">Chọn kết luận</option><option value="pass" ${p.outcome === 'pass' ? 'selected' : ''}>Đạt</option><option value="fail" ${p.outcome === 'fail' ? 'selected' : ''}>Vi phạm</option></select></label>` : ''}
  <label class="tick"><input name="attested" type="checkbox">Tôi đã đối chiếu phiên bản, nguồn và tiêu chí này.</label>
  <div class="error" role="alert" id="proof-error"></div></form>`;
   modal(

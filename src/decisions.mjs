@@ -11,7 +11,11 @@ const binding = (model, row, s) =>
     row.ids,
     s ? fingerprint(JSON.stringify(s)) : null,
   ]);
-const field = (v) => (typeof v === 'string' ? v.trim().slice(0, 2000) : '');
+const field = (v) => {
+  if (typeof v !== 'string') return '';
+  if (v.length > 2000) throw new Error('Mỗi trường chỉ nhận tối đa 2.000 ký tự.');
+  return v.trim();
+};
 
 // Created by a reviewer action, never by a model response or an observations file.
 export function recordProof(model, row, s, values) {
@@ -48,6 +52,13 @@ function manual(p) {
 
 export function evaluate(model, rows, review) {
   const evidence = review.evidence === undefined ? model.evidence : review.evidence;
+  const m = model.metadata;
+  const wrongScope =
+    evidence &&
+    (evidence.repository !== m.repo ||
+      evidence.baseSha !== m.baseSha ||
+      evidence.headSha !== m.headSha ||
+      (evidence.dir || '') !== (m.dir || ''));
   const byId = new Map();
   const demo =
     review.fixture === true &&
@@ -65,10 +76,9 @@ export function evaluate(model, rows, review) {
       const key = proofKey(row, scenario),
         p = review.proofs?.[key];
       let proof = null;
-      if (p?.binding === binding(model, row, scenario) && !isNaN(Date.parse(p.date))) {
+      if (!wrongScope && p?.binding === binding(model, row, scenario) && !isNaN(Date.parse(p.date))) {
         try {
-          recordProof(model, row, scenario, p);
-          proof = p;
+          proof = { ...recordProof(model, row, scenario, p), date: p.date };
         } catch {}
       }
       if (demo)
@@ -84,13 +94,15 @@ export function evaluate(model, rows, review) {
           : manual(proof)
         : {
             state: 'unknown',
-            reason: p
-              ? 'Bằng chứng đã cũ. Cần xác minh lại.'
-              : scenario
-                ? 'Đối chiếu nguồn và nhập kỳ vọng.'
-                : row.design
-                  ? 'Cần biên bản đánh giá thiết kế.'
-                  : 'Chưa có bằng chứng hành vi.',
+            reason: wrongScope
+              ? 'Sai phạm vi hoặc phiên bản. Hãy nhập lại kết quả CI.'
+              : p
+                ? 'Bằng chứng đã cũ. Cần xác minh lại.'
+                : scenario
+                  ? 'Đối chiếu nguồn và nhập kỳ vọng.'
+                  : row.design
+                    ? 'Cần biên bản đánh giá thiết kế.'
+                    : 'Chưa có bằng chứng hành vi.',
           };
       cases.push({
         ...detail,

@@ -1,5 +1,7 @@
 # DiffFox v0.4 · Backlog triển khai và kiểm thử
 
+> Tài liệu này lưu kế hoạch ban đầu. Xem [kết quả DF-401 đến DF-408](RELEASE-0.4.vi.md) cho từng ca chấp nhận.
+
 **Mục tiêu phát hành** · Mở một PR, chọn một yêu cầu, xem hành vi trước và sau, biết bằng chứng còn thiếu rồi tạo nhận xét có căn cứ. Reviewer có thể hoàn thành quy trình này khi tắt AI.
 
 **Phạm vi** · CLI, báo cáo JSON, web, HTML độc lập và Markdown. Tiếp tục dùng Node.js, JavaScript, TypeScript và các adapter AI hiện có. Tận dụng kết quả từ CI do maintainer kiểm soát. Chưa chạy mã PR tự động, chưa đăng lên GitHub và chưa cần máy chủ lưu trữ chung.

@@ -329,7 +329,7 @@ function notes() {
     );
   return `<section class="group"><h3>Nhận xét của bạn</h3>${
     [...inline, ...feedback].join('') ||
-    '<p>Mở một hàm hoặc tệp rồi chọn dòng code để ghi chú. Nhận xét sẽ được đưa vào bản tổng kết.</p>'
+    '<p>Mở một hàm hoặc tệp rồi chọn dòng code để ghi chú. Bạn có thể chọn kèm ghi chú khi xuất báo cáo.</p>'
   }
     ${btn('note', 'Thêm ghi chú chung', 'Plus', 'outline wide')}</section>`;
 }
@@ -486,6 +486,7 @@ function modal(title, body, actions = '', wide = false) {
   dialog.innerHTML = `<div class="modal-top"><h2 id="modal-title">${title}</h2>${ib('dismiss', 'Đóng', 'X')}</div>
     <div class="modal-body">${body}</div>${actions ? `<div class="modal-foot">${actions}</div>` : ''}`;
   if (!dialog.open) dialog.showModal();
+  else if (!dialog.contains(document.activeElement)) dialog.querySelector('button')?.focus();
 }
 function close() {
   cancelAI();
@@ -533,7 +534,7 @@ function openPR(kind = smallReport ? 'json' : 'paste') {
 node bin/difffox.mjs --repo ../project \\
   --base main --head HEAD \\
   --task task.md --out review.html</pre>
-      <p>Mở báo cáo HTML để review offline, hoặc đổi đuôi thành .json và mở ở thẻ JSON. Mặc định so sánh từ merge base. Chỉ đọc commit, không chạy code của PR.</p>`;
+      <p>Mở báo cáo HTML để review offline, hoặc đổi đuôi thành .json và mở ở thẻ JSON. Mặc định so sánh từ merge base. Thêm <code>--repository owner/repo --evidence evidence.json</code> để đối chiếu lần chạy CI theo từng tiêu chí. Chỉ đọc commit, không chạy code của PR.</p>`;
   modal(
     'Mở thay đổi',
     buttons(
@@ -728,7 +729,11 @@ function recommendation() {
 function refreshAdvice() {
   const result = recommendation();
   $('#verdict').innerHTML = banner(result);
-  if (!$('#export-advice')) $('#cases').innerHTML = dashboard(result, model, review, showAllCases, foldCases);
+  if (!$('#export-advice')) {
+    const prevOffset = $('#cases .ev-grid')?.scrollTop;
+    $('#cases').innerHTML = dashboard(result, model, review, showAllCases, foldCases);
+    if (prevOffset && $('#cases .ev-grid')) $('#cases .ev-grid').scrollTop = prevOffset;
+  }
   if ($('#export-advice')) $('#export-advice').innerHTML = banner(result, true);
 }
 function showAdvice(filter = 'all', page = 0) {
@@ -1015,12 +1020,14 @@ document.addEventListener('click', async (e) => {
         btn('dismiss', 'Huỷ', '', 'outline') + btn('clear', 'Xoá tiến độ', 'Trash2', 'danger'),
       );
       break;
-    case 'clear':
+    case 'clear': {
+      const wasFixture = review.fixture;
       review = newReview();
       save();
       close();
-      load(model);
+      load(model, wasFixture);
       break;
+    }
     case 'dismiss':
       close();
       break;

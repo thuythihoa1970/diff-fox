@@ -47,7 +47,8 @@ export function compare(s, mode, expected) {
   if (mismatch) return unknown('Điều kiện chạy khác nhau. Đối chiếu input, môi trường và phiên bản test.');
   const x = observed(a),
     y = observed(b);
-  if (present(x) && present(y) && (typeof x !== typeof y || 'observedUSD' in a !== 'observedUSD' in b))
+  const differentUnits = Boolean(a && Object.hasOwn(a, 'observedUSD')) !== Object.hasOwn(b, 'observedUSD');
+  if (present(x) && present(y) && (typeof x !== typeof y || differentUnits))
     return unknown('Khác kiểu dữ liệu hoặc đơn vị đo.');
   if (b.status === 'failed') {
     if (a?.status === 'failed') return fail('Test đã lỗi trước PR và vẫn lỗi trên HEAD.');

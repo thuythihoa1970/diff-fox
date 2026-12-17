@@ -1,6 +1,5 @@
 import { assess, tiers } from './advice.mjs';
-import { revisionOf } from './evidence.mjs';
-import { requirements } from './evidence.mjs';
+import { revisionOf, requirements } from './evidence.mjs';
 
 export const locationOf = (node) =>
   node.path + ':' + (node.current || node.old).line + (node.current ? '' : ' (trước PR)');

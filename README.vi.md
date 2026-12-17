@@ -2,6 +2,8 @@
 
 Khi AI tạo nhiều code trong một PR, hãy bắt đầu với điều người dùng cần và những hành vi cũ phải giữ. DiffFox giúp bạn tìm nơi cần đọc, đường gọi hàm và bằng chứng để viết nhận xét. Người review tự quyết định.
 
+[Kho mã GitHub](https://github.com/thuythihoa1970/diff-fox) · [Kết quả kiểm tra bản 0.4](docs/RELEASE-0.4.vi.md) · MIT
+
 ## Thử trong 2 phút
 
 Nếu có bản HTML độc lập, tải xuống rồi mở trên trình duyệt. Với mã nguồn, dùng Node.js 20 trở lên và chạy trong thư mục DiffFox.
@@ -13,10 +15,12 @@ npm start
 
 Mở [bản chạy cục bộ](http://127.0.0.1:4173). PR mẫu thêm mã giảm giá cho bước thanh toán.
 
-1. Vào **Luồng có thể bị ảnh hưởng** và chọn **renewPlan**. Giá 19,99 USD cho kết quả 21,59 trước PR và 21,5892 sau PR. Đây là kết quả đã chạy trên hai phiên bản mẫu.
-2. Chọn **calculateTotal** ngay trong đường gọi. Ở **Diff**, dòng cũ gọi `roundMoney` và dòng mới trả thẳng `net + tax`. Chuyển giữa **Trước PR** và **Sau PR** để xem lời gọi bị mất.
-3. Nhấn vào dòng bị xoá, viết nhận xét và chọn **Có vấn đề**. Ví dụ, đề nghị giữ cách làm tròn cho đơn không có mã, bổ sung test gia hạn với số tiền lẻ, rồi kiểm tra lại quy tắc làm tròn với chủ sản phẩm.
+1. Trong **Đối chiếu hành vi**, tìm **renewPlan** và chọn **Xem test**. Giá 19,99 USD cho kết quả 21,59 trước PR và 21,5892 sau PR. Đây là kết quả đã chạy trên hai phiên bản mẫu.
+2. Chọn **Xem mã** để đến dòng 6 của `pricing.ts` trong **calculateTotal**. Ở **Diff**, dòng cũ gọi `roundMoney` và dòng mới trả thẳng `net + tax`. Chuyển giữa **Trước PR** và **Sau PR** để xem lời gọi bị mất.
+3. Chọn **Thử khi thiếu test**. Khi thiếu số đo, kết luận chuyển sang **Cần kiểm tra thêm**. Chọn **Khôi phục test** và ghi nhận xét ở dòng mã liên quan. Ví dụ, đề nghị giữ cách làm tròn cho đơn không có mã, bổ sung test gia hạn với số tiền lẻ, rồi kiểm tra lại quy tắc làm tròn với chủ sản phẩm.
 4. Chọn **Tổng kết review**, chọn **Yêu cầu thay đổi**, kiểm tra bản Markdown rồi sao chép để tự đăng lên PR.
+
+Chạy `npm run demo:review` để xem thêm ca đủ bằng chứng, AI suy luận sai và mở lại vấn đề từ JSON. Toàn bộ xác nhận trong lệnh này được mô phỏng.
 
 ## Dùng với dự án của bạn
 
@@ -40,7 +44,40 @@ node bin/difffox.mjs --repo ../project --base main --head HEAD \
 
 Mở báo cáo bằng trình duyệt. Mặc định CLI so sánh từ commit chung gần nhất đến HEAD. Dùng `--direct` để đối chiếu thẳng hai phiên bản đã chỉ định. Có thể chọn `--dir packages/shop` để giới hạn một phần repo. Các thay đổi chưa commit không được đọc.
 
-## Chọn AI và model trong bản 0.3
+## Đối chiếu từng tiêu chí trong bản 0.4
+
+Mỗi dòng là một tiêu chí bắt buộc. Nên đặt mã cố định để CI liên kết đúng tiêu chí. Nếu không đặt mã, DiffFox đánh số theo thứ tự dòng từ `REQ-01`. Đổi nội dung task sẽ yêu cầu xác minh lại toàn bộ bằng chứng và phạm vi.
+
+```text
+[REQ-01] Giảm đơn 100 USD còn 90 USD khi mã hợp lệ. [price]
+[REQ-02] Giữ số tiền gia hạn ở mức 21,59 USD. [renewPlan]
+[REQ-03] [design] Tách quy tắc tính giá khỏi lớp HTTP.
+```
+
+### Khi có CI
+
+Dùng [evidence.example.json](evidence.example.json) làm mẫu. Thay SHA giả lập, đầu vào, số đo, thông tin lần chạy và vị trí mã bằng dữ liệu thật. Có thể bỏ cả `path` và `line`. Ví dụ chỉ có một kịch bản cho REQ-01.
+
+```sh
+node bin/difffox.mjs --repo ../project --base main --head HEAD \
+  --repository example/storefront --task task.md \
+  --evidence evidence.json --out review.html
+```
+
+1. Đối chiếu `repository`, `baseSha` và `headSha` đầy đủ. Mặc định tên repo là tên thư mục clone. `baseSha` là kết quả `git merge-base main HEAD` nếu không dùng `--direct`. Khi dùng `--dir`, cần khai báo cùng `dir` trong JSON.
+2. Ghi ID duy nhất của kịch bản, mã yêu cầu, tên và phiên bản test, môi trường, đầu vào, cùng `runId` và `status` cho mỗi lần chạy. Trạng thái nhận `passed`, `failed` hoặc `pending`. Dùng `observed` cho chuỗi, số, giá trị đúng/sai hoặc `observedUSD` cho chuỗi thập phân như `"21.5892"`. Giữ nguyên độ chính xác khi đo. Khác điều kiện chạy hoặc khác đơn vị thì chưa thể so sánh.
+3. Trong báo cáo Git, chọn **Nhập kết quả CI** nếu chưa dùng `--evidence`. Chọn **Xác minh**, kiểm tra lần chạy trên hệ thống CI tin cậy, ghi tên người kiểm tra, nguồn tham chiếu và kỳ vọng từ task. Với USD, nhập dấu chấm thập phân. Chọn đúng mục tiêu giữ nguyên, đổi có chủ đích hoặc hành vi mới. Chỉ hành vi mới được phép thiếu số đo gốc khi xác minh bằng CI.
+4. Xác minh từng kịch bản. Khi cập nhật, nhập bộ đầy đủ. Nếu cả hai lần chạy đều thất bại, DiffFox chặn đề xuất đồng ý và báo lỗi có sẵn. `--checks` chỉ mô tả HEAD. Lint đạt hay một trích dẫn AI đúng dòng đều chưa chứng minh giá sau giảm là 90.
+
+### Khi chưa có CI
+
+Chọn **Ghi bằng chứng** ở tiêu chí chưa có test đính kèm. Ghi người kiểm tra, tham chiếu, đầu vào và cách tái hiện, kỳ vọng, giá trị sau PR và giá trị trước PR nếu cần giữ nguyên hành vi. Giá trị thủ công được đối chiếu theo văn bản sau khi bỏ khoảng trắng ở hai đầu. Với `[design]`, ghi lý do, tài liệu hoặc vị trí mã, mô tả thiết kế rồi tự đánh giá. Mã dán hoặc thư mục thiếu SHA chỉ dùng được biên bản thủ công.
+
+### Chuyển cho reviewer khác
+
+Chọn **Mở PR → Lưu JSON hiện tại**. Tệp chứa mã, task, dữ liệu CI, người kiểm tra, tham chiếu và vấn đề còn mở. Chỉ chọn kèm ghi chú riêng và bước tái hiện khi được phép chia sẻ. Markdown có lựa chọn ghi chú riêng biệt. Khi nhập lại, người nhận cần đối chiếu nguồn. Khi chuyển tiến độ v0.3 trong cùng trình duyệt, DiffFox giữ bản gốc làm bản sao lưu.
+
+## Chọn AI và model
 
 Phân tích tĩnh vẫn chạy trên máy dù bạn chưa cấu hình AI. Nếu muốn gọi AI, cách đơn giản nhất là chạy DiffFox từ thư mục mã nguồn tin cậy và mở [giao diện cục bộ](http://127.0.0.1:4173).
 
@@ -74,7 +111,7 @@ node bin/difffox.mjs --repo ../project --base main --head HEAD \
 
 **Dữ liệu cần kiểm tra** gồm task, đường dẫn, mã trước và sau của các tệp đã chọn cùng tên một số hàm gọi liên quan, kể cả tên hàm ngoài các tệp đã chọn. DiffFox không tự xóa bí mật trong code hoặc task. Hãy xác nhận bạn được phép chia sẻ trước khi gửi. Nếu cần giữ dữ liệu trên máy, kiểm tra model Ollama có chạy hoàn toàn cục bộ hay không. Báo cáo, nội dung sao chép, phần xem trước trên terminal và bộ nhớ trình duyệt có thể chứa mã và kết quả AI.
 
-DiffFox chia PR lớn theo số dòng và độ dài gần đúng, mỗi phần được phân tích riêng. Model có thể bỏ sót liên hệ giữa các phần hay hiểu sai dòng đã di chuyển. DiffFox đối chiếu trích dẫn với đúng tệp, phiên bản, số dòng và nội dung đã gửi. Nhận xét sai vị trí bị loại và được báo cho reviewer. Trích dẫn đúng vẫn có thể đi kèm kết luận sai. Hãy kiểm tra tóm tắt, tác động, hướng sửa và test đề xuất trước khi đăng.
+DiffFox chia PR lớn theo số dòng và độ dài gần đúng, mỗi phần được phân tích riêng. Model có thể bỏ sót liên hệ giữa các phần hay hiểu sai dòng đã di chuyển. DiffFox đối chiếu trích dẫn với đúng tệp, phiên bản, số dòng và nội dung đã gửi. Nhận xét sai vị trí bị loại và được báo cho reviewer. Nhãn **Khớp dòng mã · Chưa xác minh nội dung** nhắc bạn kiểm tra lập luận dù trích dẫn đúng. Hãy kiểm tra tóm tắt, tác động, hướng sửa và test đề xuất trước khi đăng.
 
 ## Đọc PR dài
 
@@ -82,7 +119,7 @@ DiffFox chia PR lớn theo số dòng và độ dài gần đúng, mỗi phần 
 - **Sơ đồ luồng** hiển thị tối đa 35 nút quanh vùng đang xem. Nhấn `/` để tìm hàm khác, kéo nền để di chuyển, dùng Ctrl hoặc Cmd và con lăn để phóng to. Màu tím chỉ thay đổi, xanh chỉ phần thêm và đỏ chỉ phần xoá. Nét chấm là tham chiếu.
 - **Logic** hiển thị câu lệnh theo vị trí trong mã. **Liên kết** chỉ ra điều kiện gọi, dòng gọi và hàm dùng chung. Hãy xem riêng từng phiên bản khi kiểm tra một đường gọi cụ thể.
 - **Tệp** chứa diff của tệp đã thay đổi và phần đối chiếu phạm vi. Các khai báo chưa gắn với task có thể là thay đổi hỗ trợ hợp lệ. Kiểm tra lý do của từng thay đổi trước khi kết luận.
-- **Tổng kết review** chỉ mở lựa chọn đồng ý khi có tiêu chí, mọi mục đều đạt, các tệp đã xem, không còn lỗi cú pháp mới hay cảnh báo chưa xử lý và bạn xác nhận đã kiểm tra test cùng các thay đổi ngoài phân tích. DiffFox không gửi bình luận hoặc merge.
+- **Tổng kết review** chỉ mở lựa chọn đồng ý khi có tiêu chí, đủ bằng chứng cho từng yêu cầu, mọi mục đều đạt, các tệp đã xem, không còn lỗi cú pháp mới hay cảnh báo chưa xử lý và bạn xác nhận đã kiểm tra test cùng các thay đổi ngoài phân tích. DiffFox không gửi bình luận hoặc merge.
 
 ## Giới hạn
 
@@ -98,9 +135,9 @@ Chọn **Xem đề xuất** ngay dưới tiêu đề PR. Có thể lọc theo m�
 
 | Trạng thái | Điều kiện |
 | --- | --- |
-| Nên yêu cầu sửa | Có test lỗi, lỗi cú pháp mới hoặc reviewer xác nhận có vấn đề. |
+| Nên yêu cầu sửa | Có kết quả đã xác minh trái kỳ vọng, test lỗi, lỗi cú pháp mới hoặc reviewer xác nhận có vấn đề. |
 | Cần kiểm tra thêm | Còn cảnh báo, test đang chờ, yêu cầu chưa đối chiếu, tệp chưa xem hoặc chưa xác nhận kết quả test. |
-| Có thể merge | Có task và thay đổi trong phạm vi, các mục đều đạt, reviewer đã xem tệp và xác nhận kết quả test, không còn điểm cần sửa hoặc xác minh. |
+| Đủ bằng chứng để reviewer cân nhắc merge | Có bằng chứng đạt cho từng tiêu chí, có thay đổi trong phạm vi, các mục đều đạt, reviewer đã xem tệp và xác nhận kết quả test, không còn điểm cần sửa hoặc xác minh. |
 
 Khi điều kiện, lời gọi, cách chờ Promise hoặc số đối số thay đổi, hãy mở **Đánh giá**. Chọn **Cần sửa** nếu có lỗi hoặc nhập bằng chứng rồi chọn **Đã xác minh** nếu hành vi đúng. Gợi ý **Nên cải thiện** có thể xử lý sau. Việc chưa thấy tệp test thay đổi không chứng minh thiếu test.
 

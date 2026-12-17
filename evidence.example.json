@@ -1,0 +1,30 @@
+{
+  "schema": 2,
+  "repository": "example/storefront",
+  "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "scenarios": [
+    {
+      "id": "discount-100",
+      "requirementId": "REQ-01",
+      "testId": "checkout.discount",
+      "testRevision": "suite-v1",
+      "environment": "node-22",
+      "input": {
+        "total": 100
+      },
+      "path": "price.ts",
+      "line": 1,
+      "base": {
+        "runId": "base-1",
+        "observedUSD": "100",
+        "status": "passed"
+      },
+      "head": {
+        "runId": "head-2",
+        "observedUSD": "90",
+        "status": "passed"
+      }
+    }
+  ]
+}

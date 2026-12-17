@@ -33,3 +33,14 @@ test('Local snapshots cannot inherit Git CI results', () => {
   delete n.metadata.headSha;
   assert.notEqual(revisionOf(m), revisionOf(n));
 });
+
+test('Reject dangling line references, empty requirements and out of range lines', () => {
+  const m = price(),
+    data = observations();
+  data.scenarios[0].line = 2;
+  assert.throws(() => validateEvidence(data, m), /vị trí/i);
+  delete data.scenarios[0].path;
+  assert.throws(() => validateEvidence(data, m));
+  for (const task of ['[REQ-01]', '[REQ-01] [design]', '[REQ-01] [price]'])
+    assert.throws(() => requirements(task));
+});
