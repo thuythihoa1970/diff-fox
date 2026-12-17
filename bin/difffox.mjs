@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {validateEvidence} from '../src/evidence.mjs';
+import { validateEvidence } from '../src/evidence.mjs';
 import { generate, listModels } from '../src/providers.mjs';
 import { providerName, modelName } from '../src/models.mjs';
 import { packets, instructions, parseReview, combine } from '../src/ai.mjs';
@@ -40,7 +40,9 @@ try {
       'base',
       'head',
       'task',
-      'checks','evidence','repository',
+      'checks',
+      'evidence',
+      'repository',
       'repo',
       'dir',
       'title',
@@ -83,7 +85,7 @@ try {
     const snap = snapshots(repo, base, head, v.dir, v.direct);
     const model = analyze(snap.base, snap.head, {
       title: v.title || 'Review ' + head,
-      repo: v.repository||basename(repo),
+      repo: v.repository || basename(repo),
       pr: v.pr,
       task,
       base,
@@ -94,7 +96,7 @@ try {
       skipped: snap.skipped,
       checks: v.checks ? validateChecks(JSON.parse(readFileSync(v.checks, 'utf8')), snap.headSha) : [],
     });
-    if(v.evidence)model.evidence=validateEvidence(JSON.parse(readFileSync(v.evidence,'utf8')),model);
+    if (v.evidence) model.evidence = validateEvidence(JSON.parse(readFileSync(v.evidence, 'utf8')), model);
     if (provider) {
       const plan = packets(model, task);
       if (v['preview-ai']) {

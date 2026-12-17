@@ -1973,3 +1973,260 @@ pre {
   box-shadow: inset 4px 0 #d28a18;
   color: #6a4817;
 }
+
+/* Evidence dashboard */
+main {
+  height: auto;
+}
+.workspace:not(.expanded) {
+  flex: none;
+  height: clamp(490px, 61vh, 790px);
+}
+#cases {
+  flex: none;
+  margin-bottom: 18px;
+  overflow: hidden;
+}
+.ev-top,
+.ev-buttons,
+.ev-tag,
+.ev-none {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ev-top {
+  min-height: 56px;
+  padding: 10px 19px;
+}
+.ev-top h2 svg {
+  color: var(--purple);
+}
+.ev-top code,
+.ev-count {
+  font-size: 0.84rem;
+  color: #606980;
+  overflow-wrap: anywhere;
+}
+.ev-count {
+  padding-left: 6px;
+}
+.ev-top .btn,
+.ev-buttons .btn {
+  font-size: 0.875rem;
+}
+.ev-grid {
+  max-height: 440px;
+  overflow: auto;
+}
+.ev-row {
+  display: grid;
+  grid-template-columns: minmax(210px, 2fr) repeat(3, minmax(100px, 0.68fr)) minmax(124px, 0.72fr) minmax(
+      210px,
+      1fr
+    );
+  align-items: center;
+  gap: 12px;
+  padding: 10px 20px;
+  border-top: 1px solid #ebedf4;
+  font-size: 0.91rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.ev-labels {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #f6f7fb;
+  color: #565f76;
+  font-size: 0.875rem;
+  font-weight: 570;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.ev-row:not(.ev-labels):hover {
+  background: #fbfbff;
+}
+.ev-question strong {
+  font-weight: 580;
+}
+.ev-question small,
+.ev-state small {
+  display: block;
+  font-size: 0.8rem;
+  margin-top: 2px;
+  color: #606980;
+}
+.ev-value {
+  font-variant-numeric: tabular-nums;
+  max-height: 4.4em;
+  overflow: auto;
+}
+.ev-current {
+  font-weight: 620;
+}
+.ev-state .ev-tag,
+.ev-tag {
+  display: inline-flex;
+  border-radius: 7px;
+  padding: 3px 7px;
+  font-size: 0.85rem;
+  font-weight: 610;
+  gap: 5px;
+  line-height: 1.25;
+}
+.ev-unknown {
+  background: #fff1d3;
+  color: #864c0a;
+}
+.ev-fail {
+  background: #ffe7eb;
+  color: #a12c3f;
+}
+.ev-pass {
+  background: #def7ee;
+  color: #086442;
+}
+.ev-buttons .btn {
+  padding: 0 9px;
+  min-height: 35px;
+}
+.ev-buttons {
+  gap: 4px;
+}
+.ev-none,
+.ev-note {
+  padding: 12px 19px;
+  border-top: 1px solid var(--border);
+  font-size: 0.875rem;
+  color: #535d71;
+}
+.ev-note {
+  background: #f8f8fc;
+}
+.ev-more {
+  margin: 4px 10px;
+}
+.ev-sheet {
+  overflow-wrap: anywhere;
+}
+.ev-meta,
+.ev-triplet {
+  background: #f6f7fc;
+  border-radius: 10px;
+  margin: 12px 0;
+  padding: 13px 15px;
+  font-size: 0.89rem;
+  line-height: 1.65;
+}
+.ev-meta pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ev-triplet {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.ev-triplet b {
+  display: block;
+  font-variant-numeric: tabular-nums;
+}
+.ev-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.ev-form .tick {
+  align-items: center;
+}
+.ev-pending p,
+.ai-trust,
+.ai-compare {
+  font-size: 0.875rem;
+  margin: 6px 0;
+  color: #5a5089;
+}
+.ev-pending {
+  max-height: 145px;
+  overflow: auto;
+}
+.verdict-text strong {
+  white-space: normal;
+}
+@media (max-width: 1040px) {
+  .ev-row {
+    grid-template-columns: minmax(170px, 1.7fr) repeat(3, minmax(80px, 0.8fr)) 111px 119px;
+    gap: 6px;
+    padding: 10px 12px;
+  }
+  .ev-buttons {
+    justify-content: center;
+    gap: 1px;
+  }
+  .ev-buttons .btn {
+    font-size: 0.81rem;
+    min-height: 30px;
+  }
+}
+@media (max-width: 930px) {
+  .workspace:not(.expanded) {
+    height: auto;
+  }
+}
+@media (max-width: 790px) {
+  .ev-top {
+    padding: 11px 14px;
+    gap: 5px 10px;
+  }
+  .ev-top code {
+    display: none;
+  }
+  .ev-row {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 11px 6px;
+    padding: 13px 14px;
+  }
+  .ev-labels {
+    display: none;
+  }
+  .ev-question {
+    grid-column: 1/-1;
+  }
+  .ev-value {
+    font-size: 0.875rem;
+  }
+  .ev-value:before {
+    display: block;
+    content: attr(data-label);
+    font-size: 0.8rem;
+    color: #5e667d;
+    font-weight: 450;
+    margin-bottom: 1px;
+  }
+  .ev-buttons {
+    grid-column: 2/-1;
+    justify-content: flex-end;
+  }
+  .ev-grid {
+    max-height: none;
+  }
+  .ev-pair {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+  .ev-count {
+    padding: 0;
+  }
+  .ev-triplet {
+    font-size: 0.85rem;
+    padding: 9px;
+  }
+  .ev-top .grow {
+    display: none;
+  }
+  .ev-top h2 {
+    width: 100%;
+  }
+}

@@ -2,6 +2,17 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { analyze } from '../src/analyze.mjs';
 const read = (dir) => new Map(readdirSync(dir).map((file) => [file, readFileSync(dir + '/' + file, 'utf8')]));
+async function fixture(side, file) {
+  const result = await build({
+    entryPoints: ['sample/' + side + '/' + file + '.ts'],
+    bundle: true,
+    write: false,
+    format: 'esm',
+  });
+  return import(
+    'data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].contents).toString('base64')
+  );
+}
 const model = analyze(read('sample/base'), read('sample/head'), {
   demo: true,
   repo: 'northstar/storefront',
@@ -33,6 +44,58 @@ for (const [file, name, arg] of [
   }
   model.metadata.examples[name] = proof;
 }
+const before = await fixture('base', 'checkout'),
+  after = await fixture('head', 'checkout');
+const coupon = await fixture('head', 'coupon');
+const cents = (x) => String(Number(x.toFixed(8)));
+function observation(requirementId, testId, input, x, y, expected, mode, path, line) {
+  const run = (value, side) => ({
+    runId: 'sample/' + side + '/' + testId,
+    observedUSD: cents(value),
+    status: side === 'head' && cents(value) !== expected ? 'failed' : 'passed',
+  });
+  return {
+    id: testId,
+    requirementId,
+    testId,
+    input,
+    testRevision: 'sample-04',
+    environment: 'Node · sample/',
+    base: x == null ? null : run(x, 'base'),
+    head: run(y, 'head'),
+    mode,
+    expected,
+    path,
+    line,
+  };
+}
+model.metadata.sampleCases = [
+  observation(
+    'REQ-01',
+    'applyCoupon',
+    { amount: 100, code: 'SAVE10' },
+    null,
+    coupon.applyCoupon(100, 'SAVE10'),
+    '90',
+    'new',
+    'coupon.ts',
+    3,
+  ),
+  observation(
+    'REQ-02',
+    'submitOrder',
+    { amount: 100, code: 'SAVE10' },
+    before.submitOrder(100, 'SAVE10').total,
+    after.submitOrder(100, 'SAVE10').total,
+    '97.2',
+    'change',
+    'pricing.ts',
+    5,
+  ),
+  ...Object.entries(model.metadata.examples).map(([name, e]) =>
+    observation('REQ-03', name, e.call, e.before, e.after, '21.59', 'preserve', 'pricing.ts', 6),
+  ),
+];
 // The acceptance criterion explicitly requires preserving the rounded output.
 const examples = Object.values(model.metadata.examples);
 const mismatch = examples.filter((e) => e.before !== e.after);

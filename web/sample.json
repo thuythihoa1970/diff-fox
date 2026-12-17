@@ -21,6 +21,98 @@
         "after": 21.5892
       }
     },
+    "sampleCases": [
+      {
+        "id": "applyCoupon",
+        "requirementId": "REQ-01",
+        "testId": "applyCoupon",
+        "input": {
+          "amount": 100,
+          "code": "SAVE10"
+        },
+        "testRevision": "sample-04",
+        "environment": "Node · sample/",
+        "base": null,
+        "head": {
+          "runId": "sample/head/applyCoupon",
+          "observedUSD": "90",
+          "status": "passed"
+        },
+        "mode": "new",
+        "expected": "90",
+        "path": "coupon.ts",
+        "line": 3
+      },
+      {
+        "id": "submitOrder",
+        "requirementId": "REQ-02",
+        "testId": "submitOrder",
+        "input": {
+          "amount": 100,
+          "code": "SAVE10"
+        },
+        "testRevision": "sample-04",
+        "environment": "Node · sample/",
+        "base": {
+          "runId": "sample/base/submitOrder",
+          "observedUSD": "108",
+          "status": "passed"
+        },
+        "head": {
+          "runId": "sample/head/submitOrder",
+          "observedUSD": "97.2",
+          "status": "passed"
+        },
+        "mode": "change",
+        "expected": "97.2",
+        "path": "pricing.ts",
+        "line": 5
+      },
+      {
+        "id": "renewPlan",
+        "requirementId": "REQ-03",
+        "testId": "renewPlan",
+        "input": "renewPlan(19.99)",
+        "testRevision": "sample-04",
+        "environment": "Node · sample/",
+        "base": {
+          "runId": "sample/base/renewPlan",
+          "observedUSD": "21.59",
+          "status": "passed"
+        },
+        "head": {
+          "runId": "sample/head/renewPlan",
+          "observedUSD": "21.5892",
+          "status": "failed"
+        },
+        "mode": "preserve",
+        "expected": "21.59",
+        "path": "pricing.ts",
+        "line": 6
+      },
+      {
+        "id": "previewCart",
+        "requirementId": "REQ-03",
+        "testId": "previewCart",
+        "input": "previewCart([10.01,9.98])",
+        "testRevision": "sample-04",
+        "environment": "Node · sample/",
+        "base": {
+          "runId": "sample/base/previewCart",
+          "observedUSD": "21.59",
+          "status": "passed"
+        },
+        "head": {
+          "runId": "sample/head/previewCart",
+          "observedUSD": "21.5892",
+          "status": "failed"
+        },
+        "mode": "preserve",
+        "expected": "21.59",
+        "path": "pricing.ts",
+        "line": 6
+      }
+    ],
     "checks": [
       {
         "name": "Giữ cách làm tròn khi không dùng mã",

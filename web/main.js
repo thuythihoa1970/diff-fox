@@ -1,5 +1,6 @@
-import {changeTask} from '../src/decisions.mjs';
-import {validateEvidence,requirements,attachEvidence} from '../src/evidence.mjs';
+import { dashboard, showEvidence, evidenceCode } from './evidence.js';
+import { changeTask } from '../src/decisions.mjs';
+import { validateEvidence, requirements, attachEvidence } from '../src/evidence.mjs';
 import { configureAI, cancelAI } from './ai.js';
 import { replaceAI, importReview } from '../src/ai.mjs';
 import { banner, board } from './advice.js';
@@ -10,6 +11,8 @@ import { draw, bindStage, fit, zoom } from './graph.js';
 import { checklist, locationOf, markdown } from '../src/review.mjs';
 import { fileDiff } from '../src/shared.mjs';
 
+let showAllCases = false,
+  foldCases = false;
 const initial = JSON.parse($('#model').textContent);
 let model, meta, nodes, review, rows, key, mode, tab, panel, worker, toastTimer, temporary, observer;
 let noteDraft = null,
@@ -45,7 +48,9 @@ function newReview() {
   return {
     findings: {},
     ai: model.ai || null,
-    retainedAI: [],evidence:model.evidence||null,proofs:{},
+    retainedAI: [],
+    evidence: model.evidence || null,
+    proofs: {},
     testsFailed: false,
     task: meta.task || '',
     results: {},
@@ -68,7 +73,7 @@ function fingerprint(data) {
   }
   return (a >>> 0).toString(36) + (b >>> 0).toString(36);
 }
-function load(input) {
+function load(input, fixture = input === initial && !!initial.metadata.demo) {
   if (
     input?.schema !== 1 ||
     !input.metadata ||
@@ -118,8 +123,8 @@ function load(input) {
     throw new Error('Dữ liệu test không hợp lệ.');
   if (input.stats.contracts != null && !Array.isArray(input.stats.contracts))
     throw new Error('Dữ liệu phân tích không hợp lệ.');
-  requirements(input.metadata.task||'');
-  if(input.evidence)input.evidence=validateEvidence(input.evidence,input);
+  requirements(input.metadata.task || '');
+  if (input.evidence) input.evidence = validateEvidence(input.evidence, input);
   if (input.ai) input.ai = importReview(input.ai, input, input.metadata.task || '');
   const computed = findings(input);
   signals = computed;
@@ -136,6 +141,9 @@ function load(input) {
       review = { ...review, ...saved };
     }
   } catch {}
+  review.fixture = fixture;
+  showAllCases = false;
+  foldCases = false;
   refreshRows();
   mode = 'both';
   tab = 'checks';
@@ -164,6 +172,7 @@ function render() {
       </div></div><div class="intro-actions"><div id="progress"></div>
       ${btn('export', 'Tổng kết review', 'ClipboardCheck', 'primary')}</div></section>
     <div id="verdict" aria-live="polite"></div>
+    <section class="card" id="cases" aria-label="Đối chiếu hành vi"></section>
     <div class="workspace">
       <section class="canvas card"><div class="bar">
         <h2>${ico('Workflow', 20)} Sơ đồ luồng</h2>
@@ -342,6 +351,8 @@ function sourceLines(before = '', after = '', a = 1, b = 1, path = '', full = fa
 }
 function citationHeader(f) {
   if (!f) return '';
+  if (f.evidence)
+    return `<div class="ai-citation"><b>${h(f.title)}</b><code>${h(f.location)} · ${h(f.quote)}</code></div>`;
   return `<div class="ai-citation"><b>${ico('Sparkles', 15)} ${h(f.title)}</b>
     <code>${h(f.location)} · ${h(f.quote)}</code>
     ${btn('filter-advice', 'Trở lại nhận xét AI', 'ChevronRight', 'link tiny', 'data-val="ai"')}</div>`;
@@ -472,7 +483,7 @@ dialog.oncancel = () => close();
 const editTask = () =>
   modal(
     'Yêu cầu của task',
-    `<p>Mỗi dòng là một tiêu chí. Có thể ghi tên hàm cuối dòng, ví dụ <code>[calculateTotal]</code>. Kết quả chỉ được giữ cho tiêu chí giữ nguyên nội dung và vị trí.</p>
+    `<p>Mỗi dòng là một tiêu chí bắt buộc. Có thể thêm mã ở đầu như [REQ-01], thêm [design] cho tiêu chí thiết kế và ghi tên hàm cuối dòng, ví dụ <code>[calculateTotal]</code>. Đổi task sẽ yêu cầu xác minh lại bằng chứng. Các ghi chú được giữ trong phiên.</p>
   <textarea rows="9" id="task" aria-label="Yêu cầu">${h(review.task)}</textarea>`,
     btn('save-task', 'Lưu yêu cầu', 'Check', 'primary'),
   );
@@ -552,9 +563,14 @@ async function run(kind, button) {
       const file = $('#json').files[0];
       if (!file) throw new Error('Chọn một báo cáo JSON.');
       const report = JSON.parse(await file.text());
-      if(report?.schema===2&&report.scenarios){
-        if(!dialog.open||!button.isConnected)return;
-        attachEvidence(model,review,report);save();close();refresh();message('Đã nhập kết quả. Hãy kiểm tra nguồn từng lượt chạy.');return;
+      if (report?.schema === 2 && report.scenarios) {
+        if (!dialog.open || !button.isConnected) return;
+        attachEvidence(model, review, report);
+        save();
+        close();
+        refresh();
+        message('Đã nhập kết quả. Hãy kiểm tra nguồn từng lượt chạy.');
+        return;
       }
       if (dialog.open && button.isConnected) finish(report);
       return;
@@ -693,6 +709,7 @@ function recommendation() {
 function refreshAdvice() {
   const result = recommendation();
   $('#verdict').innerHTML = banner(result);
+  if (!$('#export-advice')) $('#cases').innerHTML = dashboard(result, model, review, showAllCases, foldCases);
   if ($('#export-advice')) $('#export-advice').innerHTML = banner(result, true);
 }
 function showAdvice(filter = 'all', page = 0) {
@@ -732,13 +749,17 @@ function exportReview() {
   modal(
     'Tổng kết review',
     `<div id="export-advice"></div><div class="totals">${complete()}/${rows.length} đã kiểm tra · <span id="block-count"></span> cần sửa · ${review.viewed.length}/${model.files.length} tệp đã xem</div>
-    <p>${!taskRows().length ? 'Chưa nhập yêu cầu. ' : ''}${left ? 'Còn ' + left + ' mục chưa xác nhận. ' : ''}${flags() ? 'Có tệp ngoài phân tích hoặc lỗi cú pháp. ' : ''}Để đồng ý merge, cần xử lý các đề xuất bắt buộc, xác nhận mọi mục, xem các tệp và kiểm tra phạm vi.</p>
+    <p>${!taskRows().length ? 'Chưa nhập yêu cầu. ' : ''}${left ? 'Còn ' + left + ' mục chưa xác nhận. ' : ''}${flags() ? 'Có tệp ngoài phân tích hoặc lỗi cú pháp. ' : ''}Mỗi yêu cầu phải có bằng chứng đạt. Để đồng ý merge, cần xử lý các đề xuất bắt buộc, xác nhận mọi mục, xem các tệp và kiểm tra phạm vi.</p>
     ${
       meta.skipped?.length
         ? `<details><summary>${meta.skipped.length} tệp thay đổi ngoài phân tích</summary><pre>${h(meta.skipped.join('\n'))}</pre></details>
       <label class="tick"><input type="checkbox" id="outside" ${review.outside ? 'checked' : ''}>Tôi đã tự xem các tệp bị bỏ qua ở trên.</label>`
         : ''
     }
+    <div class="ev-pending">${recommendation()
+      .cases.filter((c) => c.state !== 'pass')
+      .map((c) => '<p>' + h(c.row.requirementId) + ' · ' + h(c.reason) + '</p>')
+      .join('')}</div>
     <label class="tick"><input type="checkbox" id="test-fail" ${review.testsFailed ? 'checked' : ''}>Tôi phát hiện test thất bại trên phiên bản này.</label>
     <label class="tick"><input type="checkbox" id="confirm" ${review.confirm ? 'checked' : ''}>Tôi đã kiểm tra kết quả test và các tác động ngoài sơ đồ.</label>
     <label>Kết luận của bạn<select id="decision"><option value="comment">Bình luận</option><option value="changes">Yêu cầu thay đổi</option><option id="approve" value="approve" disabled>Đồng ý merge</option></select></label>
@@ -790,6 +811,57 @@ document.addEventListener('click', async (e) => {
   const r = rows[panel?.row],
     n = model.nodes[i];
   switch (action) {
+    case 'fold-proof':
+      foldCases = !foldCases;
+      refreshAdvice();
+      $('[data-action="fold-proof"]').focus();
+      break;
+    case 'more-proof':
+      showAllCases = !showAllCases;
+      refreshAdvice();
+      break;
+    case 'sample-toggle': {
+      if (!model.metadata.sampleCases) load(initial);
+      else {
+        const stripped = structuredClone(initial);
+        delete stripped.metadata.sampleCases;
+        delete stripped.metadata.examples;
+        stripped.metadata.checks = [];
+        load(stripped, true);
+      }
+      break;
+    }
+    case 'input-proof':
+      openPR('json');
+      break;
+    case 'evidence': {
+      const c = recommendation().cases[i];
+      showEvidence(c, i, model, modal, (p) => {
+        review.proofs[c.key] = p;
+        review.confirm = false;
+        const related = recommendation().cases.filter((item) => item.row === c.row);
+        if (related.every((v) => v.state === 'pass') && review.results[c.row.key]?.status !== 'fail')
+          (review.results[c.row.key] ??= {}).status = 'pass';
+        save();
+        close();
+        refresh();
+        message('Đã ghi bằng chứng cho ' + c.row.requirementId + '.');
+      });
+      break;
+    }
+    case 'evidence-row': {
+      const c = recommendation().cases[i];
+      close();
+      inspect({ row: rows.indexOf(c.row), node: c.row.ids[0] });
+      $('#side').scrollIntoView({ block: 'nearest' });
+      break;
+    }
+    case 'evidence-code': {
+      const c = recommendation().cases[i],
+        ref = evidenceCode(c, model);
+      if (ref) showFile(ref.file, ref.tag);
+      break;
+    }
     case 'ai-review':
       configureAI({
         report: model,
@@ -797,7 +869,9 @@ document.addEventListener('click', async (e) => {
         existing: review.ai,
         modal,
         apply: (ai) => {
-          requirements(ai.task);changeTask(review,ai.task,rows); replaceAI(review, ai, model);
+          requirements(ai.task);
+          changeTask(review, ai.task, rows);
+          replaceAI(review, ai, model);
           refreshRows();
           panel = null;
           tab = 'checks';
@@ -919,12 +993,19 @@ document.addEventListener('click', async (e) => {
       editTask();
       break;
     case 'save-task':
-      try{requirements($('#task').value)}catch(e){$('#task').setCustomValidity(e.message);$('#task').reportValidity();$('#task').oninput=()=>$('#task').setCustomValidity('');return;}
+      try {
+        requirements($('#task').value);
+      } catch (e) {
+        $('#task').setCustomValidity(e.message);
+        $('#task').reportValidity();
+        $('#task').oninput = () => $('#task').setCustomValidity('');
+        return;
+      }
       if (review.ai && review.task !== $('#task').value) {
         replaceAI(review, null, model);
         message('Đã thay đổi task. Hãy chạy lại AI review. Các lỗi đã xác nhận được giữ lại.');
       }
-      changeTask(review,$('#task').value,rows);
+      changeTask(review, $('#task').value, rows);
       review.confirm = false;
       refreshRows();
       save();
@@ -1066,7 +1147,7 @@ document.addEventListener('click', async (e) => {
         await navigator.clipboard.writeText($('#preview').textContent);
         b.textContent = 'Đã sao chép';
       } catch {
-        $('details').open = true;
+        $('#preview').closest('details').open = true;
         const range = document.createRange();
         range.selectNodeContents($('#preview'));
         const selection = getSelection();
