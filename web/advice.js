@@ -34,8 +34,10 @@ function card(item, i, nodes, files) {
       <code>${h(item.location)}</code></div>
     <h3>${h(item.title)}</h3>
     ${item.prior ? '<small>Bạn đã xác nhận vấn đề này ở lượt review trước.</small>' : ''}
+    ${item.quote?`<p class="ai-trust">Khớp dòng mã · ${({unverified:'Chưa xác minh nội dung',confirmed:'Reviewer xác nhận lỗi',dismissed:'Reviewer đã chấp nhận thay đổi'})[item.reasoning]}<br>${item.origin==='manual'?'Tự nhập':'API'} · ${h(item.provider)} · ${h(item.model)}</p>`:''}
     ${item.quote ? '<pre class="ai-quote">' + h(item.quote) + '</pre>' : ''}
     <p>${h(item.detail)}</p>
+    ${(item.relatedCases||[]).map(c=>`<p class="ai-compare">Đối chiếu ${h(c.test)} · Quan sát ${h(c.actual??'chưa có')} · Kỳ vọng ${h(c.expected??'chưa có')} · ${c.state==='unknown'?'Cần kiểm tra':c.state==='pass'?'Đạt':'Vi phạm'}</p>`).join('')}
     <div class="suggestion">${ico('ListChecks', 19)}<span>${h(item.action)}</span></div>
     ${item.note ? `<p><strong>Reviewer</strong> · ${h(item.note)}</p>` : ''}
     <div class="row wrap">
@@ -74,7 +76,7 @@ export function board(result, model, nodes, filter = 'all', page = 0, ai) {
   return `<div class="board">
       <div class="row heading-${result.status}">${ico(verdictIcon[result.status], 22)}<strong>${result.label}</strong></div>
       <p>${h(counts(c)) || h(result.reason)}</p>
-      <small>${h(scope)}</small>${aiResult(ai)}
+      <small>${h(scope)}</small>${aiResult(ai,model.files.length)}
       ${items.length ? `<div class="filter-bar">${groups.map(([v, t, k]) => btn('filter-advice', t + ' ' + k, '', filter === v ? 'selected' : '', `data-val="${v}" aria-pressed="${filter === v}"`)).join('')}</div>` : ''}
       <div class="proposals">${visible.map(({ item, i }) => card(item, i, nodes, model.files)).join('')}</div>${controls}
       ${pending.length ? `<div class="remaining"><h3>Việc cần làm trước khi merge</h3><ul>${pending.map((p) => '<li>' + h(p) + '</li>').join('')}</ul></div>` : ''}

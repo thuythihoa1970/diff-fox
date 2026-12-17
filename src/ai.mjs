@@ -247,7 +247,7 @@ export function aiFindings(report, ai) {
       title: 'AI · ' + rank + ' · ' + f.title,
       location: f.path + ':' + f.line + (f.side === 'old' ? ' (trước PR)' : ''),
       node: node?.id,
-      quote: f.quote,
+      quote: f.quote,citation:'matched',reasoning:'unverified',origin:ai.manual?'manual':'provider',model:ai.model,provider:ai.provider,
       side: f.side,
       line: f.line,
       file: f.path,

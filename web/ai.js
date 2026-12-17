@@ -56,14 +56,14 @@ async function api(data, signal, code = pairing) {
   return result;
 }
 
-export function aiResult(ai) {
+export function aiResult(ai,total) {
   if (!ai) return '';
   return `<section class="ai-report"><div class="row">${ico('Sparkles')}<b>${ai.manual ? 'Phản hồi tự nhập' : 'AI review'} · ${h(providers[ai.provider].label)}</b>
     <code>${h(ai.model)}</code></div>
     <small>${ai.files.length} tệp · ${ai.summaries.length} lượt · ${ai.issues.length} nhận xét khớp dòng mã${ai.rejected ? ' · ' + ai.rejected + ' bị loại' : ''}</small>
     ${ai.summaries.map((s, i) => `<details ${i === 0 ? 'open' : ''}><summary>${ai.summaries.length > 1 ? 'Phần ' + (i + 1) + ' · ' : ''}Luồng xử lý và ảnh hưởng</summary><p>${h(s.summary)}</p><p>${h(s.impact)}</p></details>`).join('')}
     <details><summary>Tệp trong prompt</summary><div class="ai-path-list">${ai.files.map((f) => '<code>' + h(f) + '</code>').join('')}</div></details>
-    <small>Đã kiểm tra vị trí trích dẫn. Reviewer cần xác minh lập luận của model.</small></section>`;
+    <small>${total>ai.files.length?(total-ai.files.length)+' tệp thay đổi nằm ngoài phạm vi. ':''}Các phần được đọc riêng. Danh sách hàm gọi có thể bị rút gọn. Đã kiểm tra vị trí trích dẫn. Reviewer cần xác minh lập luận của model.</small></section>`;
 }
 export function configureAI({ report, task, existing, modal, apply }) {
   let chosen = new Set(report.files.map((f) => f.path)),

@@ -283,13 +283,19 @@ export function findings(model) {
 }
 
 export function assess(model, rows, review, signals = findings(model)) {
+  const cases=evaluate(model,rows,review),tasks=rows.filter(r=>r.kind==='task');
   const items = [...signals, ...reviewSignals(model, review)].map((f) => {
     const choice = review.findings?.[f.id];
     const status = (f.kind === 'check' || f.rule === 'ai') && f.rule !== 'test' ? choice?.status : '';
     const tier = status === 'pass' && choice.note?.trim() ? 'accepted' : status === 'fail' ? 'block' : f.kind;
-    return { ...f, tier, note: choice?.note || '' };
+    const result={ ...f, tier, note: choice?.note || '' };
+    if(f.rule==='ai'&&f.quote){
+      result.reasoning=tier==='accepted'?'dismissed':tier==='block'?'confirmed':'unverified';
+      result.relatedCases=cases.filter(c=>c.row===tasks[f.requirement-1]||(!f.requirement&&c.scenario?.path===f.file)).map(c=>({test:c.scenario?.testId||c.row.requirementId,state:c.state,actual:c.actual,expected:c.expected}));
+    }
+    return result;
   });
-  const cases=evaluate(model,rows,review);
+
   for(const c of cases.filter(c=>c.state==='fail'))items.push({
     id:'evidence:'+c.key,rule:'behavior',kind:'block',tier:'block',row:c.row.key,
     title:c.row.requirementId+' · '+c.reason,detail:c.row.text,
@@ -346,7 +352,7 @@ export function assess(model, rows, review, signals = findings(model)) {
 }
 
 export function commentFor(item) {
-  return [(item.location ? item.location + ' · ' : '') + item.title, item.detail, item.action, item.note]
+  return [(item.location ? item.location + ' · ' : '') + item.title,item.quote?'Khớp dòng mã · '+(item.reasoning==='unverified'?'Chưa xác minh nội dung':'Reviewer đã đánh giá'):'', item.detail, item.action, item.note]
     .filter(Boolean)
     .join('\n');
 }

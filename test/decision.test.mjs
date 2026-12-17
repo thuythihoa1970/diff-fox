@@ -46,3 +46,18 @@ test('A14 · evidence needs a reviewer, version, steps and measured value, even 
  assert.equal(assess(model,rows,review).status,'ready');
  assert.equal(assess({...model,metadata:{...model.metadata,headSha:'c'.repeat(40)}},rows,review).status,'review');
 });
+
+import {packets,parseReview,combine,replaceAI} from '../src/ai.mjs';
+import {wrongClaim} from '../fixtures/review.mjs';
+test('A10 / A11 · a matching quote cannot prove the math or erase a human blocker',()=>{
+ const m=price(),{review,rows}=reviewed(m);
+ const plan=packets(m,review.task);
+ const simulate=findings=>combine([parseReview(JSON.stringify({summary:'Test',impact:'Price',findings}),plan[0])],'ollama','test',plan,review.task,true);
+ replaceAI(review,simulate([wrongClaim]),m);
+ const suggestion=assess(m,rows,review).items.find(f=>f.rule==='ai');
+ assert.equal(suggestion.citation,'matched');assert.equal(suggestion.reasoning,'unverified');
+ assert.equal(assess(m,rows,review).cases[0].state,'unknown');
+ review.findings[suggestion.id]={status:'fail',note:'Confirmed'};
+ replaceAI(review,simulate([]),m);
+ assert.equal(assess(m,rows,review).status,'changes');
+});
