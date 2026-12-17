@@ -135,21 +135,25 @@
         "direct": [
           {
             "id": "billing.ts::renewPlan",
+            "nodeId": "billing.ts::renewPlan",
             "path": "billing.ts",
+            "side": "current",
             "line": 2,
             "endLine": 5,
             "code": "export function renewPlan(x: number): number {\n  const raw = calculateTotal(x);\n  return raw;\n}",
-            "presentInFilePayload": false
+            "presentInPackets": false
           }
         ],
         "rounded": [
           {
             "id": "billing.ts::renewPlan",
+            "nodeId": "billing.ts::renewPlan",
             "path": "billing.ts",
+            "side": "current",
             "line": 2,
             "endLine": 5,
             "code": "export function renewPlan(x: number): number {\n  const raw = calculateTotal(x);\n  return Math.round(raw * 100) / 100;\n}",
-            "presentInFilePayload": false
+            "presentInPackets": false
           }
         ]
       }
@@ -160,8 +164,11 @@
       "callerRecordsPerFileCapV04": 20,
       "callerRecordsPerPacketCapV04": 16,
       "callerRecordsInPacket": 16,
+      "callerRecordsInPackets": 16,
       "uniqueCallerNamesInPacket": 8,
       "callerBodiesInPacket": 0,
+      "entriesMissingCallerName": 92,
+      "entriesMissingCallerBody": 100,
       "silentlyOmittedEntries": 92
     },
     "variant99Plus1": {

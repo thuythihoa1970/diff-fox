@@ -15,9 +15,77 @@ import {
   rewiredTarget,
   roundingPair,
   sameLineAccessors,
+  snippetPresentInPackets,
   unicodeAndBudget,
   variant99Plus1,
 } from '../fixtures/context.mjs';
+
+// Measure unique product entry name and body coverage across ALL packets (deduplicated by entryId).
+export function measureWideCallerCoverage(report, pkts) {
+  const productEntryIds = [...new Set(report.impacts.filter((i) => !i.test).map((i) => i.id))];
+  const productSet = new Set(productEntryIds);
+  const nodesById = new Map(report.nodes.map((n) => [n.id, n]));
+  const idsByName = new Map();
+  for (const entryId of productEntryIds) {
+    const displayName = nodesById.get(entryId)?.name;
+    if (!displayName) continue;
+    if (!idsByName.has(displayName)) idsByName.set(displayName, []);
+    idsByName.get(displayName).push(entryId);
+  }
+
+  const nameCoveredIds = new Set();
+  const bodyCoveredIds = new Set();
+  let callerRecordsInPackets = 0;
+
+  for (const pkt of pkts) {
+    for (const c of pkt.callers || []) {
+      callerRecordsInPackets++;
+      const explicitId = c.entryId || c.nodeId;
+      if (explicitId && productSet.has(explicitId)) {
+        nameCoveredIds.add(explicitId);
+        continue;
+      }
+      const label = c.route?.[0];
+      const matches = label ? idsByName.get(label) || [] : [];
+      if (matches.length === 1) nameCoveredIds.add(matches[0]);
+    }
+    for (const ctx of pkt.context || []) {
+      const ctxId = ctx.entryId || ctx.nodeId || ctx.id;
+      if (ctxId && productSet.has(ctxId)) nameCoveredIds.add(ctxId);
+    }
+  }
+
+  for (const entryId of productEntryIds) {
+    const node = nodesById.get(entryId);
+    if (!node) continue;
+    const hasBody = ['current', 'old'].some((side) => {
+      const extracted = extractSideSource(node, side);
+      return (
+        extracted.ok &&
+        snippetPresentInPackets(pkts, {
+          ...extracted,
+          id: entryId,
+          nodeId: entryId,
+        })
+      );
+    });
+    if (hasBody) bodyCoveredIds.add(entryId);
+  }
+
+  const discoveredProductEntries = productEntryIds.length;
+  const uniqueCallerNamesInPacket = nameCoveredIds.size;
+  const callerBodiesInPacket = bodyCoveredIds.size;
+  return {
+    discoveredProductEntries,
+    callerRecordsInPacket: pkts[0]?.callers?.length ?? 0,
+    callerRecordsInPackets,
+    uniqueCallerNamesInPacket,
+    callerBodiesInPacket,
+    entriesMissingCallerName: discoveredProductEntries - uniqueCallerNamesInPacket,
+    entriesMissingCallerBody: discoveredProductEntries - callerBodiesInPacket,
+    silentlyOmittedEntries: discoveredProductEntries - uniqueCallerNamesInPacket,
+  };
+}
 
 const packetSizesFor = (pkts) =>
   pkts.map((pkt) => {
@@ -99,8 +167,7 @@ export function measureBaseline() {
   const del = deletedFunction();
   const rew = rewiredTarget();
 
-  const wideNames = new Set(widePkts[0].callers.map((c) => c.route[0]));
-  const totalProductEntries = wide.impacts.filter((i) => !i.test).length;
+  const wideCoverage = measureWideCallerCoverage(wide, widePkts);
 
   return {
     missing: snapshot(report),
@@ -113,7 +180,7 @@ export function measureBaseline() {
     indistinguishable: JSON.stringify(directCallersPkts) === JSON.stringify(roundedCallersPkts),
     routes: wide.impacts.length,
     checklist: reviewed(wide).rows.length,
-    provided: wideNames.size,
+    provided: wideCoverage.uniqueCallerNamesInPacket,
     packetSizes: {
       sample: packetSizesFor(samplePkts),
       price: packetSizesFor(pricePkts),
@@ -136,14 +203,17 @@ export function measureBaseline() {
       missingSnippets: pair.comparison.missingSnippets,
     },
     wide100: {
-      discoveredProductEntries: totalProductEntries,
+      discoveredProductEntries: wideCoverage.discoveredProductEntries,
       checklistRows: reviewed(wide).rows.length,
       callerRecordsPerFileCapV04: 20,
       callerRecordsPerPacketCapV04: 16,
-      callerRecordsInPacket: widePkts[0].callers.length,
-      uniqueCallerNamesInPacket: wideNames.size,
-      callerBodiesInPacket: 0,
-      silentlyOmittedEntries: totalProductEntries - wideNames.size,
+      callerRecordsInPacket: wideCoverage.callerRecordsInPacket,
+      callerRecordsInPackets: wideCoverage.callerRecordsInPackets,
+      uniqueCallerNamesInPacket: wideCoverage.uniqueCallerNamesInPacket,
+      callerBodiesInPacket: wideCoverage.callerBodiesInPacket,
+      entriesMissingCallerName: wideCoverage.entriesMissingCallerName,
+      entriesMissingCallerBody: wideCoverage.entriesMissingCallerBody,
+      silentlyOmittedEntries: wideCoverage.silentlyOmittedEntries,
     },
     variant99Plus1: {
       totalEntries: v99.report.impacts.length,

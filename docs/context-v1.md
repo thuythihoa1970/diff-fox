@@ -468,6 +468,21 @@ Khi tổng hợp `summary.entries` từ danh sách đoạn của từng `entryId
   "contextSchema": 1,
   "plannerVersion": "context-v1",
   "planStatus": "ready",
+  "selection": {
+    "changedPaths": ["pricing.ts"],
+    "excludedPaths": [],
+    "approvedContexts": [
+      {
+        "id": "billing.ts::renewPlan#current:L3-L4",
+        "nodeId": "billing.ts::renewPlan",
+        "path": "billing.ts",
+        "side": "current",
+        "span": { "startLine": 3, "endLine": 4, "startCol": null, "endCol": null, "excerptMode": "span_lines" },
+        "sourceVersion": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "contentHash": "sha256:505e9b070cb172a9"
+      }
+    ]
+  },
   "localManifest": {
     "localOnly": true,
     "entries": [

@@ -56,29 +56,125 @@ export function extractSideSource(reportNode, side) {
   };
 }
 
-// Compare ground-truth source lines of unchanged callers against actual v0.4 packets() output.
-export function compareSourceVsPackets(reportA, reportB, task = reportA.metadata?.task || meta.task) {
-  const pktsA = packets(reportA, task);
-  const pktsB = packets(reportB, task);
+// Extract an exact 1-based inclusive line span from reportNode[side] with hash bound to that span.
+export function extractSpanSource(reportNode, side, span = null) {
+  const extracted = extractSideSource(reportNode, side);
+  if (!extracted.ok) return extracted;
+  const allLines = extracted.code.replace(/\r\n/g, '\n').split('\n');
+  if (!span) {
+    return {
+      ...extracted,
+      lines: allLines.map((text, idx) => [extracted.line + idx, text]),
+    };
+  }
+  const { startLine, endLine } = span;
+  if (
+    !Number.isSafeInteger(startLine) ||
+    !Number.isSafeInteger(endLine) ||
+    startLine < extracted.line ||
+    endLine > extracted.endLine ||
+    startLine > endLine
+  ) {
+    return { ok: false, reason: 'missing_source', missingDetail: 'span_out_of_bounds' };
+  }
+  const offsetStart = startLine - extracted.line;
+  const count = endLine - startLine + 1;
+  const slice = allLines.slice(offsetStart, offsetStart + count);
+  const slicedCode = slice.join('\n');
+  return {
+    ok: true,
+    nodeId: extracted.nodeId,
+    path: extracted.path,
+    side: extracted.side,
+    line: startLine,
+    endLine,
+    code: slicedCode,
+    lines: slice.map((text, idx) => [startLine + idx, text]),
+    contentHash: contentHash(slicedCode),
+  };
+}
+
+function hasAllIndexedLines(linePairs, expectedLines) {
+  const byLine = new Map(linePairs);
+  return expectedLines.every(([lineNo, text]) => byLine.get(lineNo) === text);
+}
+
+// Verify whether a side-scoped snippet is genuinely present in packet context or file entries.
+export function snippetPresentInPackets(pkts, snippet) {
+  if (!Array.isArray(pkts) || !snippet?.code || !Number.isSafeInteger(snippet.line)) return false;
+  const expectedLines = snippet.code
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((text, idx) => [snippet.line + idx, text]);
+  const expectedEndLine = snippet.line + expectedLines.length - 1;
+  const snippetNodeId = snippet.nodeId || snippet.id;
+
+  // Match structured context items on exact nodeId, path, side, span, and all line pairs.
+  for (const pkt of pkts) {
+    for (const ctx of pkt.context || []) {
+      const ctxNodeId = ctx.nodeId || ctx.id;
+      const sideMatches =
+        ctx.side === snippet.side ||
+        (Array.isArray(ctx.sourceRefs) && ctx.sourceRefs.some((r) => r.side === snippet.side));
+      const spanMatches = ctx.span?.startLine === snippet.line && ctx.span?.endLine === expectedEndLine;
+      if (
+        ctxNodeId === snippetNodeId &&
+        ctx.path === snippet.path &&
+        sideMatches &&
+        spanMatches &&
+        Array.isArray(ctx.lines) &&
+        hasAllIndexedLines(ctx.lines, expectedLines)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // Fallback check against changed file slices across all packets for that path and side.
+  const fileLines = [];
+  for (const pkt of pkts) {
+    for (const file of pkt.files || []) {
+      if (file.path === snippet.path && Array.isArray(file[snippet.side])) {
+        fileLines.push(...file[snippet.side]);
+      }
+    }
+  }
+  return fileLines.length > 0 && hasAllIndexedLines(fileLines, expectedLines);
+}
+
+// Compare ground-truth source lines of unchanged callers against each variant's own packets.
+export function compareSourceVsPackets(
+  reportA,
+  reportB,
+  task = reportA.metadata?.task || meta.task,
+  options = {},
+) {
+  const pktsA = options.packetsA ?? packets(reportA, task);
+  const pktsB = options.packetsB ?? packets(reportB, task);
   const payloadA = JSON.stringify(pktsA);
   const payloadB = JSON.stringify(pktsB);
   const packetPaths = (pkts) => [...new Set(pkts.flatMap((p) => p.files.map((f) => f.path)))];
-  const callerSnippets = (report) =>
+  const callerSnippets = (report, pkts) =>
     report.nodes
       .filter((n) => n.state === 'same' && !n.test)
       .map((n) => {
         const cur = extractSideSource(n, 'current');
-        return {
+        const snippet = {
           id: n.id,
+          nodeId: n.id,
           path: n.path,
+          side: 'current',
           line: cur.ok ? cur.line : null,
           endLine: cur.ok ? cur.endLine : null,
           code: cur.ok ? cur.code : null,
-          presentInFilePayload: Boolean(cur.ok && payloadA.includes(cur.code)),
+        };
+        return {
+          ...snippet,
+          presentInPackets: cur.ok ? snippetPresentInPackets(pkts, snippet) : false,
         };
       });
-  const missingInDirect = callerSnippets(reportA).filter((s) => s.code && !payloadA.includes(s.code));
-  const missingInRounded = callerSnippets(reportB).filter((s) => s.code && !payloadB.includes(s.code));
+  const missingInDirect = callerSnippets(reportA, pktsA).filter((s) => s.code && !s.presentInPackets);
+  const missingInRounded = callerSnippets(reportB, pktsB).filter((s) => s.code && !s.presentInPackets);
   return {
     identicalPackets: payloadA === payloadB,
     packetCounts: { direct: pktsA.length, rounded: pktsB.length },

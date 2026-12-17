@@ -5,13 +5,16 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { includeFile } from '../src/input.mjs';
 import { packets } from '../src/ai.mjs';
+import { compareBaseline040, measureBaseline, measureWideCallerCoverage } from '../scripts/baseline.mjs';
 import {
   CANARIES,
   callCycle,
+  compareSourceVsPackets,
   contentHash,
   deletedFunction,
   duplicateNames,
   extractSideSource,
+  extractSpanSource,
   indirectTest,
   leakAndExclusion,
   missingCallerType,
@@ -52,9 +55,9 @@ const DELIVERY_STATUSES = new Set([
   'unknown_legacy',
 ]);
 
-// Minimal fail-closed approval validator reflecting PLAN v2.1 P1 rules.
-function validateApproval(approved, reportNode, side, sourceVersion) {
-  const extracted = extractSideSource(reportNode, side);
+// Minimal fail-closed approval validator reflecting PLAN v2.1 P1 and P2-01 span rules.
+function validateApproval(approved, reportNode, side, sourceVersion, span = null) {
+  const extracted = extractSpanSource(reportNode, side, span);
   if (!extracted.ok) return extracted;
   const expectedId = `${reportNode.id}#${side}:L${extracted.line}-L${extracted.endLine}`;
   if (
@@ -63,6 +66,8 @@ function validateApproval(approved, reportNode, side, sourceVersion) {
     approved.nodeId !== reportNode.id ||
     approved.path !== reportNode.path ||
     approved.side !== side ||
+    approved.span?.startLine !== extracted.line ||
+    approved.span?.endLine !== extracted.endLine ||
     approved.sourceVersion !== sourceVersion ||
     approved.contentHash !== extracted.contentHash
   ) {
@@ -242,8 +247,57 @@ test('Group 2 · scripts/baseline.mjs runs offline and matches live packets() pa
     encoding: 'utf8',
   });
   const cmp = JSON.parse(cmpRaw);
-  assert.equal(cmp.match, true);
-  assert.deepEqual(cmp.differences, []);
+  assert.equal(typeof cmp.match, 'boolean');
+  assert.ok(Array.isArray(cmp.differences));
+  assert.equal(cmp.match, cmp.differences.length === 0);
+  assert.equal(cmp.snapshotProvenance.productCodeSha, '76bf6ffd72b1837688e8158a5715356f2b088598');
+
+  // Simulated v0.5 improvement: flipping v0.4 bugs produces explicit diffs without failing tests.
+  const improved = structuredClone(measureBaseline());
+  improved.edgeCases.leakUnapprovedCallerNameV04 = false;
+  improved.roundingPair.identicalPackets = false;
+  const simulatedCmp = compareBaseline040(improved);
+  assert.equal(simulatedCmp.match, false);
+  const diffPaths = simulatedCmp.differences.map((d) => d.path);
+  assert.ok(diffPaths.includes('edgeCases.leakUnapprovedCallerNameV04'));
+  assert.ok(diffPaths.includes('roundingPair.identicalPackets'));
+});
+
+// P1-03: multi-packet caller name and body deduplication by unique entryId.
+test('Group 2b · measureWideCallerCoverage deduplicates names and bodies across multiple packets', () => {
+  const wide = wideCallers100();
+  const basePkt = packets(wide, wide.metadata.task)[0];
+  const node0 = wide.nodes.find((n) => n.id === 'route0.ts::renewPlan0');
+  const src0 = extractSpanSource(node0, 'current');
+  const bodyCtx0 = {
+    id: 'route0.ts::renewPlan0#current:L1-L1',
+    nodeId: 'route0.ts::renewPlan0',
+    path: 'route0.ts',
+    side: 'current',
+    span: { startLine: src0.line, endLine: src0.endLine },
+    lines: src0.lines,
+  };
+  const pkt2 = {
+    part: 2,
+    total: 3,
+    files: [],
+    callers: [{ side: 'current', route: ['renewPlan8', 'calculateTotal'] }],
+    context: [bodyCtx0],
+  };
+  const pkt3 = {
+    part: 3,
+    total: 3,
+    files: [],
+    callers: [{ side: 'current', route: ['renewPlan8', 'calculateTotal'] }],
+    context: [structuredClone(bodyCtx0)],
+  };
+
+  const cov = measureWideCallerCoverage(wide, [basePkt, pkt2, pkt3]);
+  assert.equal(cov.discoveredProductEntries, 100);
+  assert.equal(cov.uniqueCallerNamesInPacket, 9);
+  assert.equal(cov.callerBodiesInPacket, 1);
+  assert.equal(cov.entriesMissingCallerName, 91);
+  assert.equal(cov.entriesMissingCallerBody, 99);
 });
 
 // Group 3: Permanent structural invariants for all 12 fixtures in fixtures/context.mjs.
@@ -257,7 +311,7 @@ test('Group 3 · all 12 v0.5 fixtures satisfy permanent structural and P1/P2 inv
     extractSideSource(rpDirectNode, 'current').contentHash,
     extractSideSource(rpRoundedNode, 'current').contentHash,
   );
-  assert.equal(rp.comparison.missingSnippets.direct.length, 1);
+  assert.deepEqual(rp.comparison, compareSourceVsPackets(rp.direct, rp.rounded, rp.task));
 
   // 2 & 3. wideCallers100 & variant99Plus1
   const wide = wideCallers100();
@@ -287,6 +341,7 @@ test('Group 3 · all 12 v0.5 fixtures satisfy permanent structural and P1/P2 inv
     nodeId: sla.getterId,
     path: 'billing.ts',
     side: 'current',
+    span: { startLine: 2, endLine: 2 },
     sourceVersion: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
     contentHash: curGetter.contentHash,
   };
@@ -315,17 +370,61 @@ test('Group 3 · all 12 v0.5 fixtures satisfy permanent structural and P1/P2 inv
   const missingOld = extractSideSource(bonusNode, 'old');
   assert.deepEqual(missingOld, { ok: false, reason: 'missing_source', missingDetail: 'deleted_in_side' });
 
-  // Multi-span on same (nodeId, side): approve 1 of 2 spans -> 1 entry planned + 2 segments (1 planned, 1 omitted).
+  // P2-01 multi-span on same (nodeId, side): approve ONLY lines 3-4, evaluate 3-4 vs 5-7 dynamically.
+  const msNode = sla.multiSpanNode.report.nodes.find((n) => n.id === sla.multiSpanNode.nodeId);
+  const span34Src = extractSpanSource(msNode, 'current', sla.multiSpanNode.approvedSpan);
+  const span57Src = extractSpanSource(msNode, 'current', sla.multiSpanNode.omittedSpan);
+  assert.equal(span34Src.ok, true);
+  assert.equal(span57Src.ok, true);
+  const span34Approval = {
+    id: `${sla.multiSpanNode.nodeId}#current:L3-L4`,
+    nodeId: sla.multiSpanNode.nodeId,
+    path: 'billing.ts',
+    side: 'current',
+    span: sla.multiSpanNode.approvedSpan,
+    sourceVersion: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    contentHash: span34Src.contentHash,
+  };
+  const eval34 = validateApproval(
+    span34Approval,
+    msNode,
+    'current',
+    'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    sla.multiSpanNode.approvedSpan,
+  );
+  const eval57 = validateApproval(
+    span34Approval,
+    msNode,
+    'current',
+    'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    sla.multiSpanNode.omittedSpan,
+  );
+  assert.equal(eval34.ok, true);
+  assert.equal(eval57.ok, false);
+
+  // Tampering only approved.span (3-4 -> 3-5) must reject approval.
+  const tamperedSpanApproval = { ...span34Approval, span: { startLine: 3, endLine: 5 } };
+  assert.equal(
+    validateApproval(
+      tamperedSpanApproval,
+      msNode,
+      'current',
+      'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      sla.multiSpanNode.approvedSpan,
+    ).ok,
+    false,
+  );
+
   const msItems = [
     {
       id: `${sla.multiSpanNode.nodeId}#current:L3-L4`,
       entryId: sla.multiSpanNode.nodeId,
-      planStatus: 'planned',
+      planStatus: eval34.ok ? 'planned' : 'omitted',
     },
     {
       id: `${sla.multiSpanNode.nodeId}#current:L5-L7`,
       entryId: sla.multiSpanNode.nodeId,
-      planStatus: 'omitted',
+      planStatus: eval57.ok ? 'planned' : 'omitted',
     },
   ];
   const msAgg = aggregateEntries(msItems, 'ready');
@@ -431,6 +530,42 @@ test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fix
   assertPacketClean(ex2B02.directPacket);
   assertPacketClean(ex2B02.roundedPacket);
 
+  // P1-01: verify full B02 sample packets pass, and dropping a line / swapping side / cross-variant detects gaps.
+  const b02Check = compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
+    packetsA: [ex2B02.directPacket],
+    packetsB: [ex2B02.roundedPacket],
+  });
+  assert.equal(b02Check.identicalPackets, false);
+  assert.equal(b02Check.missingSnippets.direct.length, 0);
+  assert.equal(b02Check.missingSnippets.rounded.length, 0);
+
+  const droppedLineDirect = structuredClone(ex2B02.directPacket);
+  droppedLineDirect.context[0].lines.pop();
+  const droppedCheck = compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
+    packetsA: [droppedLineDirect],
+    packetsB: [ex2B02.roundedPacket],
+  });
+  assert.equal(droppedCheck.missingSnippets.direct.length, 1);
+  assert.equal(droppedCheck.missingSnippets.direct[0].id, 'billing.ts::renewPlan');
+  assert.equal(droppedCheck.missingSnippets.rounded.length, 0);
+
+  const swappedSideRounded = structuredClone(ex2B02.roundedPacket);
+  swappedSideRounded.context[0].side = 'old';
+  swappedSideRounded.context[0].sourceRefs[0].side = 'old';
+  const swappedCheck = compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
+    packetsA: [ex2B02.directPacket],
+    packetsB: [swappedSideRounded],
+  });
+  assert.equal(swappedCheck.missingSnippets.direct.length, 0);
+  assert.equal(swappedCheck.missingSnippets.rounded.length, 1);
+
+  const crossVariantCheck = compareSourceVsPackets(rp.direct, rp.rounded, rp.task, {
+    packetsA: [ex2B02.directPacket],
+    packetsB: [ex2B02.directPacket],
+  });
+  assert.equal(crossVariantCheck.missingSnippets.direct.length, 0);
+  assert.equal(crossVariantCheck.missingSnippets.rounded.length, 1);
+
   // Cross-check B03 rejected caller packet contains zero caller paths/names.
   assert.equal(ex3B03.packet.context.length, 0);
   assertPacketClean(ex3B03.packet, { forbidTexts: ['billing.ts', 'renewPlan'] });
@@ -454,7 +589,28 @@ test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fix
     if (item.reason) assert.ok(EXCLUSION_REASONS.has(item.reason));
   }
 
-  // Cross-check Example 5 (multi-span on current: 1 entry, 2 segments).
+  // Cross-check Example 5 (multi-span on current: 1 entry, 2 segments) dynamically against source spans.
+  const msNode = sla.multiSpanNode.report.nodes.find((n) => n.id === sla.multiSpanNode.nodeId);
+  const approvedEx5 = ex5MultiSpan.selection.approvedContexts[0];
+  const dynamicEx5Items = ex5MultiSpan.localManifest.items.map((item) => {
+    const src = extractSpanSource(msNode, item.side, item.span);
+    assert.equal(src.ok, true);
+    assert.equal(item.id, `${item.nodeId}#${item.side}:L${src.line}-L${src.endLine}`);
+    assert.equal(item.contentHash, src.contentHash);
+    const check = validateApproval(approvedEx5, msNode, item.side, item.sourceVersion, item.span);
+    return {
+      ...item,
+      planStatus: check.ok ? 'planned' : 'omitted',
+    };
+  });
+  assert.deepEqual(
+    dynamicEx5Items.map((i) => i.planStatus),
+    ['planned', 'omitted'],
+  );
+  assert.deepEqual(
+    aggregateEntries(dynamicEx5Items, ex5MultiSpan.planStatus).counts,
+    ex5MultiSpan.summary.entries.product,
+  );
   assert.deepEqual(ex5MultiSpan.summary.entries.product, {
     discovered: 1,
     planned: 1,
