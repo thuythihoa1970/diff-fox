@@ -1,3 +1,4 @@
+import {attest} from '../fixtures/review.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -19,7 +20,7 @@ function state(m) {
     notes: [],
     confirm: true,
   };
-  return { rows, review, read: () => assess(m, rows, review) };
+  attest(m,rows,review);return { rows, review, read: () => assess(m, rows, review) };
 }
 test('fixture verdict comes from actual regression checks even after manual confirmation', () => {
   const { rows, review, read } = state(demo);

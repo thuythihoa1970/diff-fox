@@ -1,0 +1,48 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {price,observations,reviewed,attest} from '../fixtures/review.mjs';
+import {assess} from '../src/advice.mjs';
+import {recordProof,proofKey,changeTask} from '../src/decisions.mjs';
+import {attachEvidence} from '../src/evidence.mjs';
+import {checklist,markdown} from '../src/review.mjs';
+const author={author:'Reviewer',reference:'CI #21',mode:'change',expected:'90'};
+function example(value='80',edit=()=>{}){
+ const model=price(value==='90'?'0.90':'0.80'),{rows,review}=reviewed(model),d=observations(value);
+ edit(d.scenarios[0]);
+ const s=attachEvidence(model,review,d).scenarios[0];review.confirm=true;
+ const check=()=>assess(model,rows,review);
+ const verify=()=>{review.proofs={[proofKey(rows[0],s)]:recordProof(model,rows[0],s,author)}};
+ return {model,rows,review,check,verify};
+}
+for(const [id,checks] of [['A01',[]],['A02',[{name:'lint',status:'passed'}]]]){
+ test(id+' · checking every box and unrelated passing checks cannot justify a discount',()=>{
+   const m=price('0.80',checks),{review,rows}=reviewed(m);
+   assert.equal(assess(m,rows,review).status,'review');
+   assert.doesNotMatch(markdown(m,rows,review,'approve'),/## Đồng ý/);
+ });
+}
+test('A03 / A04 · verified run changes the verdict in both directions',()=>{
+ for(const [v,status] of [['80','changes'],['90','ready']]){
+  const f=example(v);assert.equal(f.check().status,'review');f.verify();assert.equal(f.check().status,status);
+ }
+});
+test('A09 · claimed source alone, pending and contradictory runs cannot pass',()=>{
+ const a=example('90');assert.equal(a.check().status,'review');
+ const b=example('90',s=>s.head.status='pending');b.verify();assert.equal(b.check().status,'review');
+ const c=example('90',s=>s.head.environment='different');c.verify();assert.equal(c.check().status,'review');
+ const d=example('90',s=>s.base.status=s.head.status='failed');d.verify();assert.equal(d.check().status,'changes');
+});
+test('A12 · changed criteria invalidate prior confirmation and references',()=>{
+ const f=example('90');f.verify();assert.equal(f.check().status,'ready');
+ const next='[REQ-01] Giảm 30%';changeTask(f.review,next,f.rows);
+ const rows=checklist(f.model,next);
+ assert.equal(assess(f.model,rows,f.review).status,'review');
+ assert.equal(f.review.confirm,false);
+});
+test('A14 · evidence needs a reviewer, version, steps and measured value, even without AI',()=>{
+ const model=price('0.90'),{rows,review}=reviewed(model),r=rows[0];
+ assert.throws(()=>recordProof(model,r,null,{...author,steps:''}));
+ review.proofs={[proofKey(r)]:recordProof(model,r,null,{...author,steps:'Đơn 100',actual:'90'})};
+ assert.equal(assess(model,rows,review).status,'ready');
+ assert.equal(assess({...model,metadata:{...model.metadata,headSha:'c'.repeat(40)}},rows,review).status,'review');
+});

@@ -1,3 +1,4 @@
+import {attest} from '../fixtures/review.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -125,7 +126,7 @@ test('AI cannot approve, clear a human blocker or carry over a prior dismissal',
   assert.equal(state().status, 'review');
   const id = state().items[0].id;
   review.findings[id] = { status: 'pass', note: 'Verified' };
-  assert.equal(state().status, 'ready');
+  assert.equal(state().status,'review');attest(report,rows,review);assert.equal(state().status, 'ready');
   replaceAI(review, result, report);
   assert.equal(state().items[0].tier, 'check');
   review.findings[id] = { status: 'fail', note: 'Confirmed' };

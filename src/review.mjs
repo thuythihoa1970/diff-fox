@@ -1,11 +1,13 @@
 import { assess, tiers } from './advice.mjs';
-import { taskLines } from './shared.mjs';
+import {requirements} from './evidence.mjs';
 
 export const locationOf = (node) =>
   node.path + ':' + (node.current || node.old).line + (node.current ? '' : ' (trước PR)');
 export function checklist(model, task, links = {}) {
-  const rows = taskLines(task).map((text, i) => {
-    const key = 'task:' + i + ':' + text;
+  const rows = requirements(task).map(({id,raw,text}, i) => {
+    const design=/^\[design\]\s+/i.test(text);
+    text=text.replace(/^\[design\]\s+/i,'');
+    const key = 'task:' + i + ':' + raw;
     const hint = text.match(/\[([^\]]+)\]\s*$/)?.[1];
     const words = new Set(text.match(/[\w$.]+/g) || []);
     const candidates = model.nodes.filter((n) =>
@@ -14,7 +16,7 @@ export function checklist(model, task, links = {}) {
     const ids = links[key] ?? candidates.map((n) => n.id);
     return {
       key,
-      kind: 'task',
+      kind: 'task',requirementId:id,design,
       text: hint && candidates.length ? text.slice(0, text.lastIndexOf('[')).trim() : text,
       ids,
       manual: links[key] !== undefined,

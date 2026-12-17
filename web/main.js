@@ -1,3 +1,4 @@
+import {changeTask} from '../src/decisions.mjs';
 import {validateEvidence,requirements,attachEvidence} from '../src/evidence.mjs';
 import { configureAI, cancelAI } from './ai.js';
 import { replaceAI, importReview } from '../src/ai.mjs';
@@ -796,8 +797,7 @@ document.addEventListener('click', async (e) => {
         existing: review.ai,
         modal,
         apply: (ai) => {
-          replaceAI(review, ai, model);
-          review.task = ai.task;
+          requirements(ai.task);changeTask(review,ai.task,rows); replaceAI(review, ai, model);
           refreshRows();
           panel = null;
           tab = 'checks';
@@ -919,11 +919,12 @@ document.addEventListener('click', async (e) => {
       editTask();
       break;
     case 'save-task':
+      try{requirements($('#task').value)}catch(e){$('#task').setCustomValidity(e.message);$('#task').reportValidity();$('#task').oninput=()=>$('#task').setCustomValidity('');return;}
       if (review.ai && review.task !== $('#task').value) {
         replaceAI(review, null, model);
         message('Đã thay đổi task. Hãy chạy lại AI review. Các lỗi đã xác nhận được giữ lại.');
       }
-      review.task = $('#task').value;
+      changeTask(review,$('#task').value,rows);
       review.confirm = false;
       refreshRows();
       save();

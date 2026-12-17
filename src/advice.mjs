@@ -1,7 +1,8 @@
+import {evaluate} from './decisions.mjs';
 import { reviewSignals } from './ai.mjs';
 // Advice is a pure function of report evidence and explicit reviewer decisions.
 // A heuristic never becomes a blocking finding without human confirmation.
-export const labels = { changes: 'Nên yêu cầu sửa', review: 'Cần kiểm tra thêm', ready: 'Có thể merge' };
+export const labels = { changes: 'Nên yêu cầu sửa', review: 'Cần kiểm tra thêm', ready: 'Đủ bằng chứng để reviewer cân nhắc merge' };
 export const tiers = {
   block: 'Cần sửa',
   check: 'Cần xác minh',
@@ -288,6 +289,13 @@ export function assess(model, rows, review, signals = findings(model)) {
     const tier = status === 'pass' && choice.note?.trim() ? 'accepted' : status === 'fail' ? 'block' : f.kind;
     return { ...f, tier, note: choice?.note || '' };
   });
+  const cases=evaluate(model,rows,review);
+  for(const c of cases.filter(c=>c.state==='fail'))items.push({
+    id:'evidence:'+c.key,rule:'behavior',kind:'block',tier:'block',row:c.row.key,
+    title:c.row.requirementId+' · '+c.reason,detail:c.row.text,
+    action:'Đối chiếu '+(c.scenario?.testId||'biên bản')+' và kiểm tra lại sau khi sửa.',
+    location:c.scenario?.path?c.scenario.path+':'+c.scenario.line:''
+  });
   const failed = rows.filter((r) => review.results[r.key]?.status === 'fail');
   for (const row of failed)
     items.push({
@@ -313,6 +321,9 @@ export function assess(model, rows, review, signals = findings(model)) {
   items.sort((a, b) => levels.indexOf(a.tier) - levels.indexOf(b.tier));
   const counts = Object.fromEntries(levels.map((t) => [t, items.filter((x) => x.tier === t).length]));
   const pending = [];
+  const missing=cases.filter(c=>c.state==='unknown');
+  if(missing.length)pending.push(missing.length+' ca chưa xác minh. '+missing[0].row.requirementId+' · '+missing[0].reason);
+  if(review.outdated)pending.push('Kết quả nhập cần được đối chiếu lại với phiên bản này.');
   if (!model.files.length) pending.push('Chưa có thay đổi mã hỗ trợ để đánh giá.');
   if (!rows.some((r) => r.kind === 'task')) pending.push('Thêm yêu cầu task trước khi kết luận.');
   const remaining = rows.filter((r) => !['pass', 'fail'].includes(review.results[r.key]?.status)).length;
@@ -331,7 +342,7 @@ export function assess(model, rows, review, signals = findings(model)) {
       : status === 'ready'
         ? 'Các mục đã xác nhận, không còn vấn đề chặn merge trong phạm vi đã xem.'
         : 'Chưa thấy lỗi chặn merge. ' + pending[0];
-  return { status, label: labels[status], reason, pending, counts, items };
+  return { status, label: labels[status], reason, pending, counts, items, cases };
 }
 
 export function commentFor(item) {

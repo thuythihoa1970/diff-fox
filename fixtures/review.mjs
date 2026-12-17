@@ -20,3 +20,13 @@ export function callers(count=1,round=false){
  ...Array.from({length:count},(_,i)=>['route'+i+'.ts',"import {calculateTotal} from './pricing'; export function renewPlan"+i+"(x:number){return "+(round?'Math.round(calculateTotal(x)*100)/100':'calculateTotal(x)')+';}'])]);
  return analyze(src(false),src(true),{...meta,task:'Giữ làm tròn khi gia hạn.'});
 }
+
+import {proofKey,recordProof} from '../src/decisions.mjs';
+// Explicit reviewer-controlled positive evidence, used only by tests of other gates.
+export function attest(model,rows,review){
+ review.proofs={};
+ for(const row of rows.filter(r=>r.kind==='task')){
+   review.proofs[proofKey(row,null)]=recordProof(model,row,null,{author:'Fixture reviewer',reference:'Fixture log 1',steps:'Use the test fixture',expected:'ok',actual:'ok',mode:'change'});
+ }
+ return review;
+}

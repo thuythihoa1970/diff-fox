@@ -1,3 +1,4 @@
+import {attest} from '../fixtures/review.mjs';
 import { findings } from '../src/advice.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -120,7 +121,7 @@ test('text matching only suggests evidence and never approves', () => {
         { status: 'pass', note: 'Inspected replacement and asserted the old and new branches' },
       ]),
   );
-  assert.ok(canApprove(sample, rows, review));
+  assert.ok(!canApprove(sample,rows,review),'signals alone do not prove behavior');attest(sample,rows,review);assert.ok(canApprove(sample, rows, review));
   assert.ok(!canApprove({ ...sample, metadata: { skipped: ['migrate.sql'] } }, rows, review));
   review.results[rows[0].key] = { status: 'fail', note: 'Verify a boundary' };
   assert.ok(!canApprove(sample, rows, review));
