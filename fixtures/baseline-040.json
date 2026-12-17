@@ -1,0 +1,220 @@
+{
+  "provenance": {
+    "productCodeSha": "76bf6ffd72b1837688e8158a5715356f2b088598",
+    "productVersion": "0.4.0",
+    "measurementScript": {
+      "path": "scripts/baseline.mjs",
+      "schemaVersion": "df501-baseline-v1",
+      "addedIn": "DF-501",
+      "note": "Extended baseline measurements were added in DF-501 on top of unmodified v0.4.0 product code at 76bf6ff; commit 76bf6ff itself only contained the 8-key baseline script."
+    },
+    "environment": {
+      "nodeVersion": "v22.9.0",
+      "npmVersion": "10.8.3",
+      "unverifiedNodeVersions": [
+        "20",
+        "24"
+      ]
+    },
+    "reproduceCommands": [
+      "npm ci",
+      "npm run sample",
+      "npm run build",
+      "npm test",
+      "npm run demo:review",
+      "node scripts/baseline.mjs"
+    ],
+    "verificationSummary": {
+      "originalTestsPassed": 56,
+      "originalTestsTotal": 56,
+      "demoReviewPassed": true,
+      "liveModelCalls": 0,
+      "apiKeysRequired": false
+    }
+  },
+  "baseline": {
+    "missing": "review",
+    "unrelated": "review",
+    "intendedWithoutProof": "review",
+    "citationAccepted": 1,
+    "indistinguishable": true,
+    "routes": 100,
+    "checklist": 101,
+    "provided": 8,
+    "packetSizes": {
+      "sample": [
+        {
+          "part": 1,
+          "chars": 1849,
+          "bytes": 1884
+        }
+      ],
+      "price": [
+        {
+          "part": 1,
+          "chars": 251,
+          "bytes": 255
+        }
+      ],
+      "callersDirect": [
+        {
+          "part": 1,
+          "chars": 389,
+          "bytes": 395
+        }
+      ],
+      "callersRounded": [
+        {
+          "part": 1,
+          "chars": 389,
+          "bytes": 395
+        }
+      ],
+      "roundingPairDirect": [
+        {
+          "part": 1,
+          "chars": 520,
+          "bytes": 531
+        }
+      ],
+      "roundingPairRounded": [
+        {
+          "part": 1,
+          "chars": 520,
+          "bytes": 531
+        }
+      ],
+      "wide100": [
+        {
+          "part": 1,
+          "chars": 1187,
+          "bytes": 1193
+        }
+      ],
+      "variant99Plus1": [
+        {
+          "part": 1,
+          "chars": 1251,
+          "bytes": 1267
+        }
+      ]
+    },
+    "roundingPair": {
+      "identicalPackets": true,
+      "packetCount": {
+        "direct": 1,
+        "rounded": 1
+      },
+      "changedPaths": [
+        "pricing.ts"
+      ],
+      "unchangedCallerPath": "billing.ts",
+      "sourceDiffLines": {
+        "direct": {
+          "ok": true,
+          "nodeId": "billing.ts::renewPlan",
+          "path": "billing.ts",
+          "side": "current",
+          "line": 2,
+          "endLine": 5,
+          "code": "export function renewPlan(x: number): number {\n  const raw = calculateTotal(x);\n  return raw;\n}",
+          "contentHash": "sha256:69b55d52b6d6af8c"
+        },
+        "rounded": {
+          "ok": true,
+          "nodeId": "billing.ts::renewPlan",
+          "path": "billing.ts",
+          "side": "current",
+          "line": 2,
+          "endLine": 5,
+          "code": "export function renewPlan(x: number): number {\n  const raw = calculateTotal(x);\n  return Math.round(raw * 100) / 100;\n}",
+          "contentHash": "sha256:1adedfa1296c5188"
+        }
+      },
+      "missingSnippets": {
+        "direct": [
+          {
+            "id": "billing.ts::renewPlan",
+            "path": "billing.ts",
+            "line": 2,
+            "endLine": 5,
+            "code": "export function renewPlan(x: number): number {\n  const raw = calculateTotal(x);\n  return raw;\n}",
+            "presentInFilePayload": false
+          }
+        ],
+        "rounded": [
+          {
+            "id": "billing.ts::renewPlan",
+            "path": "billing.ts",
+            "line": 2,
+            "endLine": 5,
+            "code": "export function renewPlan(x: number): number {\n  const raw = calculateTotal(x);\n  return Math.round(raw * 100) / 100;\n}",
+            "presentInFilePayload": false
+          }
+        ]
+      }
+    },
+    "wide100": {
+      "discoveredProductEntries": 100,
+      "checklistRows": 101,
+      "callerRecordsPerFileCapV04": 20,
+      "callerRecordsPerPacketCapV04": 16,
+      "callerRecordsInPacket": 16,
+      "uniqueCallerNamesInPacket": 8,
+      "callerBodiesInPacket": 0,
+      "silentlyOmittedEntries": 92
+    },
+    "variant99Plus1": {
+      "totalEntries": 100,
+      "outlierId": "routes/route99.ts::renewPlan99",
+      "outlierPresentInPacket": false
+    },
+    "edgeCases": {
+      "sameLineAccessors": {
+        "getterId": "billing.ts::A.price",
+        "setterId": "billing.ts::A.price@2",
+        "sameLine": true,
+        "line": 2,
+        "sameDisplayName": true
+      },
+      "missingCallerType": {
+        "callerPresent": true,
+        "targetTypePresent": false
+      },
+      "duplicateNames": {
+        "impactIds": [
+          "billing/plan.ts::formatTotal",
+          "cart/plan.ts::formatTotal"
+        ]
+      },
+      "callCycle": {
+        "impactIds": [
+          "cycle.ts::selfLoop"
+        ],
+        "edgeCount": 5
+      },
+      "indirectTest": {
+        "productEntries": 1,
+        "testEntries": 2,
+        "maxTestDepth": 4
+      },
+      "leakUnapprovedCallerNameV04": true,
+      "unicodeMultiByte": {
+        "utf16Units": 30,
+        "utf8Bytes": 46,
+        "fitExactPackets": 1,
+        "overByOnePackets": 2
+      },
+      "deletedFunction": {
+        "nodeId": "legacy.ts::oldHelper",
+        "state": "removed"
+      },
+      "rewiredTarget": {
+        "callerId": "service.ts::run",
+        "rewired": true,
+        "oldTarget": "legacy.ts::calc",
+        "currentTarget": "modern.ts::calc"
+      }
+    }
+  }
+}
