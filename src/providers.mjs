@@ -29,19 +29,41 @@ function settings(provider, env) {
   if (id === 'gemini') headers['x-goog-api-key'] = token;
   return { id, root: roots[id], headers };
 }
+async function readJson(res, combinedSignal) {
+  if (combinedSignal?.aborted) {
+    throw combinedSignal.reason || new Error('Aborted');
+  }
+  if (!combinedSignal) return await res.json();
+  return await new Promise((resolve, reject) => {
+    const onAbort = () => reject(combinedSignal.reason || new Error('Aborted'));
+    combinedSignal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(res.json()).then(
+      (val) => {
+        combinedSignal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        combinedSignal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function request(cfg, path, body, { fetcher = fetch, signal, timeoutMs } = {}) {
   if (signal?.aborted)
     throw providerError('Đã dừng review.', 'cancelled_before_send', 'cancelled_before_send');
   const defaultMs = body ? 180000 : 20000;
   const effectiveMs = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : defaultMs;
   const timeout = AbortSignal.timeout(effectiveMs);
+  const combinedSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
   let res;
   try {
     res = await fetcher(cfg.root + path, {
       method: body ? 'POST' : 'GET',
       headers: cfg.headers,
       redirect: 'error',
-      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+      signal: combinedSignal,
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
   } catch {
@@ -76,8 +98,11 @@ async function request(cfg, path, body, { fetcher = fetch, signal, timeoutMs } =
     );
   }
   try {
-    return await res.json();
-  } catch {
+    return await readJson(res, combinedSignal);
+  } catch (err) {
+    if (signal?.aborted) throw providerError('Đã dừng review.', 'aborted_in_flight', 'aborted_in_flight');
+    if (timeout.aborted || err?.name === 'TimeoutError')
+      throw providerError('Quá thời gian chờ model. Thử giảm số tệp.', 'timeout', 'transport_unknown');
     throw providerError('Phản hồi API không phải JSON.', 'invalid_api_json', 'sent_no_valid_result');
   }
 }

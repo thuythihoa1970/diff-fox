@@ -279,6 +279,7 @@ test('T1.2a · narrowing scope (A+B -> A) blocks both run and retry with 0 calls
     report: rp.direct,
     task: rp.task,
     selection: selA,
+    expectedPlanId: planAB.planId,
     provider: 'openai',
     model: 'gpt-5.4-mini',
     transport: async () => {
@@ -339,6 +340,7 @@ test('T1.2b · widening scope (A -> A+B) blocks retry with 0 calls so unapproved
     report: rp.direct,
     task: rp.task,
     selection: selAB,
+    expectedPlanId: planA.planId,
     provider: 'openai',
     model: 'gpt-5.4-mini',
     transport: async () => {
@@ -1340,6 +1342,112 @@ test('T3.1–T3.5 · partial failures, malformed JSON, cancellation, total failu
   assert.ok(state2.items.some((x) => x.id === findingId && x.prior === true));
 });
 
+test('T3.6 · classifies abort/timeout during HTTP 200 body read distinctly from malformed JSON', async (t) => {
+  const getRealFetch = installNoRealFetchGuard(t);
+  const fx = makeMultiPacketFixture(2);
+
+  // 1. HTTP 200 followed by AbortSignal abort while reading body -> aborted_in_flight + stops Part 2
+  const abortCtrl = new AbortController();
+  let abortCalls = 0;
+  const bodyAbortRes = await runPlannedReview({
+    report: fx.report,
+    task: fx.task,
+    selection: fx.selection,
+    limits: fx.limits,
+    expectedPlanId: fx.plan.planId,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    signal: abortCtrl.signal,
+    env: MOCK_ENV,
+    fetcher: async () => {
+      abortCalls++;
+      return {
+        ok: true,
+        status: 200,
+        json: () =>
+          new Promise(() => {
+            setTimeout(() => abortCtrl.abort(), 10);
+          }),
+      };
+    },
+  });
+  assert.equal(abortCalls, 1);
+  assert.equal(bodyAbortRes.runStatus, 'failed');
+  assert.equal(bodyAbortRes.deliveryStatus, 'aborted_in_flight');
+  assert.equal(bodyAbortRes.complete, false);
+  assert.equal(bodyAbortRes.partOutcomes[0].deliveryStatus, 'aborted_in_flight');
+  assert.equal(bodyAbortRes.partOutcomes[0].errorCode, 'aborted_in_flight');
+  assert.equal(bodyAbortRes.partOutcomes[1].deliveryStatus, 'cancelled_before_send');
+
+  // 2. HTTP 200 followed by timeout while reading body -> timeout / transport_unknown on Part 1, Part 2 succeeds
+  let timeoutCalls = 0;
+  const keepAlive = setInterval(() => {}, 50);
+  let bodyTimeoutRes;
+  try {
+    bodyTimeoutRes = await runPlannedReview({
+      report: fx.report,
+      task: fx.task,
+      selection: fx.selection,
+      limits: fx.limits,
+      expectedPlanId: fx.plan.planId,
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      timeoutMs: 30,
+      env: MOCK_ENV,
+      fetcher: async (_url, init) => {
+        timeoutCalls++;
+        const pkt = extractPacketFromWireBody('openai', init.body);
+        if (pkt.part === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: () => new Promise(() => {}),
+          };
+        }
+        return Response.json(makeAdapterResponsePayload('openai', makeValidReplyForPacket(pkt)));
+      },
+    });
+  } finally {
+    clearInterval(keepAlive);
+  }
+  assert.equal(timeoutCalls, 2);
+  assert.equal(bodyTimeoutRes.runStatus, 'partial');
+  assert.deepEqual(bodyTimeoutRes.failedParts, [1]);
+  assert.deepEqual(bodyTimeoutRes.completedParts, [2]);
+  assert.equal(bodyTimeoutRes.partOutcomes[0].deliveryStatus, 'transport_unknown');
+  assert.equal(bodyTimeoutRes.partOutcomes[0].errorCode, 'timeout');
+  assert.equal(bodyTimeoutRes.partOutcomes[1].deliveryStatus, 'completed_valid');
+
+  // 3. HTTP 200 with genuinely non-JSON body -> invalid_api_json / sent_no_valid_result on Part 1, Part 2 succeeds
+  let badJsonCalls = 0;
+  const bodyInvalidJsonRes = await runPlannedReview({
+    report: fx.report,
+    task: fx.task,
+    selection: fx.selection,
+    limits: fx.limits,
+    expectedPlanId: fx.plan.planId,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    env: MOCK_ENV,
+    fetcher: async (_url, init) => {
+      badJsonCalls++;
+      const pkt = extractPacketFromWireBody('openai', init.body);
+      if (pkt.part === 1) {
+        return new Response('<html>not json</html>', { status: 200 });
+      }
+      return Response.json(makeAdapterResponsePayload('openai', makeValidReplyForPacket(pkt)));
+    },
+  });
+  assert.equal(badJsonCalls, 2);
+  assert.equal(bodyInvalidJsonRes.runStatus, 'partial');
+  assert.deepEqual(bodyInvalidJsonRes.failedParts, [1]);
+  assert.deepEqual(bodyInvalidJsonRes.completedParts, [2]);
+  assert.equal(bodyInvalidJsonRes.partOutcomes[0].deliveryStatus, 'sent_no_valid_result');
+  assert.equal(bodyInvalidJsonRes.partOutcomes[0].errorCode, 'invalid_api_json');
+  assert.equal(bodyInvalidJsonRes.partOutcomes[1].deliveryStatus, 'completed_valid');
+  assert.equal(getRealFetch(), 0);
+});
+
 test('T4.1 · 4 adapters execute through runPlannedReview via mock fetcher and inspect wire bodies with 0 real network calls', async (t) => {
   const getRealFetch = installNoRealFetchGuard(t);
   const rp = roundingPair();
@@ -1521,6 +1629,7 @@ test('T4.2 · real generate()+fetcher wire body diff before vs after revocation 
       task: leak.task,
       selection: selAfter,
       limits,
+      expectedPlanId: planBefore.planId,
       provider,
       model,
       env: canaryEnv,
@@ -1614,13 +1723,34 @@ test('T4.3a & T4.3b · retry reuses Part 1 only for identical (planId, provider,
   assert.deepEqual(run1.completedParts, [1]);
   assert.deepEqual(run1.failedParts, [2]);
 
-  // T4.3a: retry with SAME (planId, provider, model) sends ONLY Part 2
+  // T4.3a (1): retry WITHOUT expectedPlanId must stay blocked (plan_confirmation_required, 0 calls)
+  let unconfirmedRetryCalls = 0;
+  const retryMissingId = await retryPlannedReview(run1, {
+    report: fx.report,
+    task: fx.task,
+    selection: fx.selection,
+    limits: fx.limits,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    transport: async () => {
+      unconfirmedRetryCalls++;
+      return '{}';
+    },
+  });
+  assert.equal(retryMissingId.runStatus, 'blocked');
+  assert.equal(retryMissingId.blockReason, 'plan_confirmation_required');
+  assert.equal(retryMissingId.deliveryStatus, 'not_sent');
+  assert.equal(retryMissingId.nextPlan?.planId, run1.planId);
+  assert.equal(unconfirmedRetryCalls, 0);
+
+  // T4.3a (2): retry WITH confirmed expectedPlanId and SAME (planId, provider, model) sends ONLY Part 2
   const retrySameCalls = [];
   const retrySame = await retryPlannedReview(run1, {
     report: fx.report,
     task: fx.task,
     selection: fx.selection,
     limits: fx.limits,
+    expectedPlanId: run1.planId,
     provider: 'openai',
     model: 'gpt-5.4-mini',
     transport: async (_p, _m, pkt) => {
@@ -1634,13 +1764,14 @@ test('T4.3a & T4.3b · retry reuses Part 1 only for identical (planId, provider,
   assert.equal(retrySame.partOutcomes[1].reused, false);
   assert.equal(retrySame.issues.length, 2);
 
-  // T4.3b: retry after changing model OR provider -> blocked fail-closed (0 calls, no mixing)
+  // T4.3b: retry WITH confirmed expectedPlanId after changing model OR provider -> blocked fail-closed (0 calls, no mixing)
   let switchCalls = 0;
   const blockedModelSwitch = await retryPlannedReview(run1, {
     report: fx.report,
     task: fx.task,
     selection: fx.selection,
     limits: fx.limits,
+    expectedPlanId: run1.planId,
     provider: 'openai',
     model: 'gpt-5.4',
     transport: async () => {
@@ -1657,6 +1788,7 @@ test('T4.3a & T4.3b · retry reuses Part 1 only for identical (planId, provider,
     task: fx.task,
     selection: fx.selection,
     limits: fx.limits,
+    expectedPlanId: run1.planId,
     provider: 'anthropic',
     model: 'claude-sonnet-5-5',
     transport: async () => {

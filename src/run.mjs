@@ -382,26 +382,8 @@ async function executePlannedReview({
   }
 
   const prevAuthorized = isRetry && isAuthorizedPreviousResult(previousResult);
-  const effectiveExpectedPlanId = isRetry
-    ? expectedPlanId !== undefined
-      ? expectedPlanId
-      : prevAuthorized
-        ? prevPlanId
-        : null
-    : expectedPlanId;
 
-  if (isRetry && !prevPlanId) {
-    return combinePlannedReview(freshPlan, [], {
-      provider: providerId,
-      model: modelId,
-      task,
-      executionKey,
-      blockReason: 'plan_confirmation_required',
-      nextPlan: freshPlan,
-    });
-  }
-
-  if (typeof effectiveExpectedPlanId !== 'string' || !effectiveExpectedPlanId.trim()) {
+  if (typeof expectedPlanId !== 'string' || !expectedPlanId.trim()) {
     return combinePlannedReview(freshPlan, [], {
       provider: providerId,
       model: modelId,
@@ -413,7 +395,7 @@ async function executePlannedReview({
     });
   }
 
-  if (freshPlan.planId !== effectiveExpectedPlanId) {
+  if (freshPlan.planId !== expectedPlanId) {
     return combinePlannedReview(freshPlan, [], {
       provider: providerId,
       model: modelId,
@@ -421,7 +403,7 @@ async function executePlannedReview({
       executionKey,
       blockReason: 'plan_changed_reconfirmation_required',
       invalidatedPreviousPlan: {
-        planId: prevPlanId ?? effectiveExpectedPlanId,
+        planId: prevPlanId ?? expectedPlanId,
         provider: previousResult?.provider ?? null,
         model: previousResult?.model ?? null,
         reason: 'plan_changed_reconfirmation_required',
