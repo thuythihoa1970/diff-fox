@@ -10,6 +10,7 @@ import { dashboard, showEvidence, evidenceCode } from './evidence.js';
 import { changeTask } from '../src/decisions.mjs';
 import { validateEvidence, requirements, attachEvidence } from '../src/evidence.mjs';
 import { configureAI, cancelAI } from './ai.js';
+import { resolveCitationTarget } from './ai-state.js';
 import { replaceAI, importReview } from '../src/ai.mjs';
 import { banner, board } from './advice.js';
 import { assess, findings, commentFor } from '../src/advice.mjs';
@@ -334,7 +335,16 @@ function notes() {
     ${btn('note', 'Thêm ghi chú chung', 'Plus', 'outline wide')}</section>`;
 }
 
-function sourceLines(before = '', after = '', a = 1, b = 1, path = '', full = false, citation) {
+function sourceLines(
+  before = '',
+  after = '',
+  a = 1,
+  b = 1,
+  path = '',
+  full = false,
+  citation = null,
+  sidePresence = { hasOld: true, hasCurrent: true },
+) {
   const { chunks } = fileDiff(before, after);
   let text = '',
     count = 0;
@@ -354,12 +364,16 @@ function sourceLines(before = '', after = '', a = 1, b = 1, path = '', full = fa
         continue;
       }
       if (++count > 2800) return text + '<span class="gap">Đã rút gọn. Xem tiếp trong IDE.</span>';
-      const old = c.added ? '' : a++,
-        current = c.removed ? '' : b++;
-      const highlighted = citation && citation.line === (citation.side === 'old' ? old : current);
+      const old = c.added || !sidePresence.hasOld ? null : a++,
+        current = c.removed || !sidePresence.hasCurrent ? null : b++;
+      const highlighted =
+        citation &&
+        ((citation.side === 'old' && old !== null && citation.line === old) ||
+          (citation.side === 'current' && current !== null && citation.line === current));
       const oldSide = c.removed || (highlighted && citation.side === 'old');
-      const location = path + ':' + (oldSide ? old : current) + (oldSide ? ' (trước PR)' : '');
-      text += `<button class="line ${highlighted ? 'cited ' : ''}${c.added ? 'ins' : c.removed ? 'del' : ''}" data-action="line" data-loc="${h(location)}" title="Thêm nhận xét tại ${h(location)}"><i>${old}</i><i>${current}</i><em>${c.added ? '+' : c.removed ? '−' : ' '}</em><code>${h(lines[i]) || ' '}</code></button>`;
+      const lineNo = oldSide ? old : current;
+      const location = path + ':' + lineNo + (oldSide ? ' (trước PR)' : '');
+      text += `<button class="line ${highlighted ? 'cited ' : ''}${c.added ? 'ins' : c.removed ? 'del' : ''}" data-action="line" data-loc="${h(location)}" title="Thêm nhận xét tại ${h(location)}"><i>${old ?? ''}</i><i>${current ?? ''}</i><em>${c.added ? '+' : c.removed ? '−' : ' '}</em><code>${h(lines[i]) || ' '}</code></button>`;
     }
   }
   return text;
@@ -376,7 +390,7 @@ function diff(n) {
   const a = n.old,
     b = n.current;
   if (n.kind === 'module') return '<p>Xem toàn tệp để xác định dòng thực thi ở cấp mô-đun.</p>';
-  return `<div class="codebox">${sourceLines(a?.code, b?.code, a?.line, b?.line, n.path, false, panel.citation)}</div>`;
+  return `<div class="codebox">${sourceLines(a?.code, b?.code, a?.line, b?.line, n.path, false, panel.citation, { hasOld: Boolean(a), hasCurrent: Boolean(b) })}</div>`;
 }
 function logic(n) {
   return (
@@ -691,7 +705,10 @@ function search(link = false) {
 function showFile(i, citation) {
   const f = model.files[i],
     viewed = review.viewed.includes(f.path);
-  const code = sourceLines(f.old, f.current, 1, 1, f.path, true, citation);
+  const code = sourceLines(f.old, f.current, 1, 1, f.path, true, citation, {
+    hasOld: Boolean(f.old),
+    hasCurrent: Boolean(f.current),
+  });
   modal(
     h(f.path),
     `<div class="row">${colorCount(f)}<small>Chọn dòng để ghi nhận xét</small></div>
@@ -929,9 +946,24 @@ document.addEventListener('click', async (e) => {
       const item = activeAdvice[i],
         row = rows.findIndex((r) => r.key === item.row);
       const citation = item.rule === 'ai' && item.quote ? item : null;
-      const file = model.files.findIndex((f) =>
-        citation ? f.path === item.file : item.location?.startsWith(f.path + ':'),
-      );
+      if (citation) {
+        const nav = resolveCitationTarget(model, item);
+        if (!nav.ok) {
+          message('Không thể điều hướng: ' + nav.message);
+          break;
+        }
+        const targetCitation = { ...item, side: nav.side, line: nav.line };
+        if (nav.targetType === 'node' && nodes.has(nav.nodeId)) {
+          close();
+          inspect({ node: nav.nodeId, citation: targetCitation, view: 'diff' });
+        } else if (nav.fileIndex >= 0) {
+          showFile(nav.fileIndex, targetCitation);
+        } else {
+          message('Không tìm thấy nguồn tệp cho trích dẫn.');
+        }
+        break;
+      }
+      const file = model.files.findIndex((f) => item.location?.startsWith(f.path + ':'));
       if (row >= 0) {
         close();
         inspect({ row, node: rows[row].ids[0] });
@@ -939,14 +971,14 @@ document.addEventListener('click', async (e) => {
         close();
         inspect({
           node: item.node,
-          citation,
+          citation: null,
           view:
             ['guard', 'await'].includes(item.rule) &&
             model.edges.some((e) => e.from === item.node && e.state === 'modified')
               ? 'calls'
               : 'diff',
         });
-      } else if (file >= 0) showFile(file, citation);
+      } else if (file >= 0) showFile(file, null);
       break;
     }
     case 'resolve': {

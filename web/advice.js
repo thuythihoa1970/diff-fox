@@ -1,5 +1,6 @@
 import { esc as h, ico, btn } from './ui.js';
 import { aiResult } from './ai.js';
+import { resolveCitationTarget } from './ai-state.js';
 import { tiers } from '../src/advice.mjs';
 
 const verdictIcon = { changes: 'CircleAlert', review: 'TriangleAlert', ready: 'CircleCheck' };
@@ -23,10 +24,13 @@ export function banner(result, compact = false) {
     <span class="see-suggestions">${items.length ? 'Xem đề xuất (' + items.length + ')' : 'Xem lý do'}${ico('ChevronRight', 16)}</span></button>`;
 }
 
-function card(item, i, nodes, files) {
+function card(item, i, nodes, model) {
+  const files = model.files;
   const n = nodes.get(item.node);
   const file = files.findIndex((f) => item.location?.startsWith(f.path + ':'));
-  const canInspect = item.row || n || file >= 0;
+  const isAiCitation = item.rule === 'ai' && Boolean(item.quote);
+  const nav = isAiCitation ? resolveCitationTarget(model, item) : null;
+  const canInspect = isAiCitation ? nav.ok : Boolean(item.row || n || file >= 0);
   const attribute = 'data-i="' + i + '"';
   const canReview = (item.kind === 'check' || item.rule === 'ai') && item.rule !== 'test';
   return `<article class="proposal tier-${item.tier}">
@@ -34,8 +38,9 @@ function card(item, i, nodes, files) {
       <code>${h(item.location)}</code></div>
     <h3>${h(item.title)}</h3>
     ${item.prior ? '<small>Bạn đã xác nhận vấn đề này ở lượt review trước.</small>' : ''}
-    ${item.quote ? `<p class="ai-trust">Khớp dòng mã · ${{ unverified: 'Chưa xác minh nội dung', confirmed: 'Reviewer xác nhận lỗi', dismissed: 'Reviewer đã chấp nhận thay đổi' }[item.reasoning]}<br>${item.origin === 'manual' ? 'Tự nhập' : 'API'} · ${h(item.provider)} · ${h(item.model)}</p>` : ''}
+    ${item.quote ? `<p class="ai-trust">Khớp dòng mã · ${{ unverified: 'Chưa xác minh nội dung', confirmed: 'Reviewer xác nhận lỗi', dismissed: 'Reviewer đã chấp nhận thay đổi' }[item.reasoning]}<br>${item.origin === 'manual' ? 'Tự nhập' : 'API'} · ${h(item.provider)} · ${h(item.model)}${nav?.ok ? ` · Đích: ${h(nav.path)} (${nav.side === 'old' ? 'Trước PR' : 'Sau PR'} L${nav.line})` : ''}</p>` : ''}
     ${item.quote ? '<pre class="ai-quote">' + h(item.quote) + '</pre>' : ''}
+    ${isAiCitation && !nav.ok ? `<p class="citation-invalid" role="status">Không thể điều hướng tới trích dẫn (${h(nav.reason)}): ${h(nav.message)}</p>` : ''}
     <p>${h(item.detail)}</p>
     ${(item.relatedCases || []).map((c) => `<p class="ai-compare">Đối chiếu ${h(c.test)} · Quan sát ${h(c.actual ?? 'chưa có')} · Kỳ vọng ${h(c.expected ?? 'chưa có')} · ${c.state === 'unknown' ? 'Cần kiểm tra' : c.state === 'pass' ? 'Đạt' : 'Vi phạm'}</p>`).join('')}
     <div class="suggestion">${ico('ListChecks', 19)}<span>${h(item.action)}</span></div>
@@ -78,7 +83,7 @@ export function board(result, model, nodes, filter = 'all', page = 0, ai) {
       <p>${h(counts(c)) || h(result.reason)}</p>
       <small>${h(scope)}</small>${aiResult(ai, model.files.length)}
       ${items.length ? `<div class="filter-bar">${groups.map(([v, t, k]) => btn('filter-advice', t + ' ' + k, '', filter === v ? 'selected' : '', `data-val="${v}" aria-pressed="${filter === v}"`)).join('')}</div>` : ''}
-      <div class="proposals">${visible.map(({ item, i }) => card(item, i, nodes, model.files)).join('')}</div>${controls}
+      <div class="proposals">${visible.map(({ item, i }) => card(item, i, nodes, model)).join('')}</div>${controls}
       ${pending.length ? `<div class="remaining"><h3>Việc cần làm trước khi merge</h3><ul>${pending.map((p) => '<li>' + h(p) + '</li>').join('')}</ul></div>` : ''}
       <p class="hint">Khuyến nghị dựa trên quy tắc phân tích mã, bằng chứng kiểm thử và kết quả bạn xác nhận. Gợi ý cải thiện không chặn merge.</p>
   </div>`;

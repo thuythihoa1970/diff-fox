@@ -668,6 +668,138 @@
       ]
     }
   ],
+  "contextMeta": {
+    "omittedRefs": {
+      "old": [],
+      "current": []
+    },
+    "edgeSiteViaPaths": {
+      "old": [
+        {
+          "from": "pricing.ts::calculateTotal",
+          "to": "pricing.ts::calculateTax",
+          "kind": "call",
+          "sites": [
+            {
+              "siteIndex": 0,
+              "viaPaths": [],
+              "resolved": true
+            }
+          ]
+        },
+        {
+          "from": "pricing.ts::calculateTotal",
+          "to": "pricing.ts::roundMoney",
+          "kind": "call",
+          "sites": [
+            {
+              "siteIndex": 0,
+              "viaPaths": [],
+              "resolved": true
+            }
+          ]
+        },
+        {
+          "from": "billing.ts::renewPlan",
+          "to": "pricing.ts::calculateTotal",
+          "kind": "call",
+          "sites": [
+            {
+              "siteIndex": 0,
+              "viaPaths": [],
+              "resolved": true
+            }
+          ]
+        },
+        {
+          "from": "cart.ts::previewCart",
+          "to": "pricing.ts::calculateTotal",
+          "kind": "call",
+          "sites": [
+            {
+              "siteIndex": 0,
+              "viaPaths": [],
+              "resolved": true
+            }
+          ]
+        },
+        {
+          "from": "checkout.ts::submitOrder",
+          "to": "pricing.ts::calculateTotal",
+          "kind": "call",
+          "sites": [
+            {
+              "siteIndex": 0,
+              "viaPaths": [],
+              "resolved": true
+            }
+          ]
+        }
+      ],
+      "current": [
+        {
+          "from": "pricing.ts::calculateTotal",
+          "to": "pricing.ts::calculateTax",
+          "kind": "call",
+          "sites": [
+            {
+              "siteIndex": 0,
+              "viaPaths": [],
+              "resolved": true
+            }
+          ]
+        },
+        {
+          "from": "billing.ts::renewPlan",
+          "to": "pricing.ts::calculateTotal",
+          "kind": "call",
+          "sites": [
+            {
+              "siteIndex": 0,
+              "viaPaths": [],
+              "resolved": true
+            }
+          ]
+        },
+        {
+          "from": "cart.ts::previewCart",
+          "to": "pricing.ts::calculateTotal",
+          "kind": "call",
+          "sites": [
+            {
+              "siteIndex": 0,
+              "viaPaths": [],
+              "resolved": true
+            }
+          ]
+        },
+        {
+          "from": "checkout.ts::submitOrder",
+          "to": "pricing.ts::calculateTotal",
+          "kind": "call",
+          "sites": [
+            {
+              "siteIndex": 0,
+              "viaPaths": [],
+              "resolved": true
+            }
+          ]
+        },
+        {
+          "from": "pricing.ts::calculateTotal",
+          "to": "coupon.ts::applyCoupon",
+          "kind": "call",
+          "sites": [
+            {
+              "siteIndex": 0,
+              "viaPaths": [],
+              "resolved": true
+            }
+          ]
+        }
+      ]
+    }
+  },
   "stats": {
     "contracts": [],
     "baseFiles": 4,

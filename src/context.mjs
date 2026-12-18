@@ -1,7 +1,5 @@
-import { createHash } from 'node:crypto';
-import { ignored } from './analyze.mjs';
 import { requirements } from './evidence.mjs';
-import { taskLines } from './shared.mjs';
+import { ignored, sha256Hex16, taskLines } from './shared.mjs';
 
 export const CONTEXT_SCHEMA = 1;
 export const PLANNER_VERSION = 'context-v1';
@@ -18,7 +16,7 @@ export const MISSING_SOURCE_DETAILS = Object.freeze([
 ]);
 
 export function contentHash(text) {
-  return 'sha256:' + createHash('sha256').update(String(text), 'utf8').digest('hex').slice(0, 16);
+  return 'sha256:' + sha256Hex16(String(text));
 }
 
 export function makeSnippetId(nodeId, side, span) {
@@ -180,17 +178,13 @@ function isPathExcluded(rawPath, excludedSet) {
 function resolveSourceVersions(report) {
   const fallback =
     'snapshot:' +
-    createHash('sha256')
-      .update(
-        JSON.stringify([
-          report?.metadata?.repo || null,
-          (report?.files || []).map((f) => f?.path || null),
-          (report?.nodes || []).map((n) => n?.id || null),
-        ]),
-        'utf8',
-      )
-      .digest('hex')
-      .slice(0, 16);
+    sha256Hex16(
+      JSON.stringify([
+        report?.metadata?.repo || null,
+        (report?.files || []).map((f) => f?.path || null),
+        (report?.nodes || []).map((n) => n?.id || null),
+      ]),
+    );
   const baseSha = report?.metadata?.baseSha;
   const headSha = report?.metadata?.headSha;
   return {
