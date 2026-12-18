@@ -906,6 +906,73 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
   assert.equal(retryCalls, 1);
   assert.equal(JSON.parse(readFileSync(outRetried, 'utf8')).ai.partOutcomes[0].reused, true);
 
+  // Tampered real partial report: flipped packetHash hex digit, shortened array with adjusted total, mismatched completedParts -> all exit 2, 0 calls, no --out.
+  const realPartialDoc = JSON.parse(readFileSync(outPartial, 'utf8'));
+  const origHash = realPartialDoc.ai.partOutcomes[0].packetHash;
+  const flippedHash = origHash.slice(0, -1) + (origHash.endsWith('0') ? '1' : '0');
+  const tamperedCases = [
+    {
+      name: 'flippedPacketHash',
+      mutate: (doc) => {
+        doc.ai.partOutcomes[0].packetHash = flippedHash;
+      },
+    },
+    {
+      name: 'shortenedAdjustedTotal',
+      mutate: (doc) => {
+        doc.ai.partOutcomes = [{ ...doc.ai.partOutcomes[0], total: 1 }];
+        doc.ai.completedParts = [1];
+      },
+    },
+    {
+      name: 'mismatchedCompletedParts',
+      mutate: (doc) => {
+        doc.ai.completedParts = [1, 2];
+      },
+    },
+  ];
+  for (const tc of tamperedCases) {
+    const tamperedDoc = structuredClone(realPartialDoc);
+    tc.mutate(tamperedDoc);
+    const tamperedRetryFile = join(cwd, `tampered-${tc.name}.json`);
+    const tamperedOutFile = join(cwd, `tampered-out-${tc.name}.json`);
+    writeFileSync(tamperedRetryFile, JSON.stringify(tamperedDoc));
+    let tamperedCalls = 0;
+    const tamperedCode = await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        twoPlan.planId,
+        '--retry-from',
+        tamperedRetryFile,
+        '--out',
+        tamperedOutFile,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async () => {
+          tamperedCalls++;
+          throw new Error('Must not send any packet for tampered retry file');
+        },
+      },
+    );
+    assert.equal(tamperedCode, 2, `${tc.name} must return exit 2`);
+    assert.equal(tamperedCalls, 0);
+    assert.equal(existsSync(tamperedOutFile), false);
+  }
+
   // exit 1: failed (0 completed parts, HTTP 500) -> no --out written.
   const outFail = join(cwd, 'fail.json');
   assert.equal(

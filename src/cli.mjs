@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, resolve as resolvePath } from 'node:path';
 import { analyze, ignored } from './analyze.mjs';
 import { validateChecks, assess } from './advice.mjs';
-import { instructions } from './ai.mjs';
+import { instructions, verifyPacketReview } from './ai.mjs';
 import { collectContext, extractSpanSource, makeSnippetId } from './context.mjs';
 import { validateEvidence } from './evidence.mjs';
 import { resolveRange, snapshots } from './git.mjs';
@@ -11,7 +11,7 @@ import { modelName, providerName } from './models.mjs';
 import { DELIVERY_STATUSES, computeTaskVersion, planReview } from './plan.mjs';
 import { generate, listModels } from './providers.mjs';
 import { checklist } from './review.mjs';
-import { retryPlannedReview, runPlannedReview } from './run.mjs';
+import { packetHash, retryPlannedReview, runPlannedReview, sanitizeOutgoingPacket } from './run.mjs';
 
 export const USAGE = `DiffFox 0.5 · local Git review for TypeScript and JavaScript
 difffox --repo ./project --base main --head HEAD --task task.md --out review.html
@@ -290,14 +290,79 @@ function loadRetryState(retryPath) {
   if (seenParts.size !== expectedTotal) {
     throw new CliError(2, '--retry-from file is missing partOutcomes entries.');
   }
-  if (
-    prevAi.completedParts !== undefined &&
-    (!Array.isArray(prevAi.completedParts) ||
-      prevAi.completedParts.some((p) => !Number.isSafeInteger(p) || p < 1 || p > expectedTotal))
-  ) {
+  assertCompletedPartsMatch(prevAi);
+  return prevAi;
+}
+
+function assertCompletedPartsMatch(prevAi) {
+  const expectedCompleted = prevAi.partOutcomes
+    .filter((item) => item.deliveryStatus === 'completed_valid')
+    .map((item) => item.part)
+    .sort((a, b) => a - b);
+  if (!Array.isArray(prevAi.completedParts) || prevAi.completedParts.length !== expectedCompleted.length) {
+    throw new CliError(2, '--retry-from file has completedParts inconsistent with partOutcomes.');
+  }
+  const actualCompleted = [...prevAi.completedParts];
+  if (actualCompleted.some((p) => !Number.isSafeInteger(p))) {
     throw new CliError(2, '--retry-from file contains invalid completedParts.');
   }
-  return prevAi;
+  actualCompleted.sort((a, b) => a - b);
+  for (let i = 0; i < expectedCompleted.length; i++) {
+    if (actualCompleted[i] !== expectedCompleted[i]) {
+      throw new CliError(2, '--retry-from file has completedParts inconsistent with partOutcomes.');
+    }
+  }
+}
+
+function validateRetryAgainstPlan(prevAi, freshPlan) {
+  if (prevAi.partOutcomes.length !== freshPlan.packets.length) {
+    throw new CliError(2, '--retry-from file packet count does not match the current plan.');
+  }
+  let sanitizedPackets;
+  try {
+    sanitizedPackets = freshPlan.packets.map((pkt) => sanitizeOutgoingPacket(pkt, freshPlan.limits));
+  } catch {
+    return;
+  }
+  const expectedHashes = sanitizedPackets.map((pkt) => packetHash(pkt));
+  assertCompletedPartsMatch(prevAi);
+
+  for (const item of prevAi.partOutcomes) {
+    const idx = item.part - 1;
+    const pkt = sanitizedPackets[idx];
+    const expectedHash = expectedHashes[idx];
+    if (item.deliveryStatus === 'completed_valid') {
+      if (item.packetHash !== expectedHash) {
+        throw new CliError(2, '--retry-from file contains a completed part with mismatched packetHash.');
+      }
+      let recheck;
+      try {
+        const rawCached = JSON.stringify({
+          planId: freshPlan.planId,
+          part: pkt.part,
+          summary: item.summary || 'Verified cached result',
+          impact: item.impact || 'Unchanged packet scope',
+          findings: item.issues,
+        });
+        recheck = verifyPacketReview(rawCached, pkt, {
+          expectedPlanId: freshPlan.planId,
+          expectedPart: pkt.part,
+          allPackets: sanitizedPackets,
+        });
+      } catch {
+        throw new CliError(2, '--retry-from file contains tampered or invalid cached findings.');
+      }
+      if (recheck.deliveryStatus !== 'completed_valid' || recheck.issues.length !== item.issues.length) {
+        throw new CliError(2, '--retry-from file contains tampered or invalid cached findings.');
+      }
+    } else if (
+      item.packetHash !== null &&
+      item.packetHash !== undefined &&
+      item.packetHash !== expectedHash
+    ) {
+      throw new CliError(2, '--retry-from file contains a part with mismatched packetHash.');
+    }
+  }
 }
 
 function parseNumericLimit(raw) {
@@ -795,6 +860,23 @@ export async function runCli(argv, opts = {}) {
       fetcher,
       getCurrentState,
     };
+
+    if (prevAi) {
+      const prePlan = planReview(model, task, selection, limits);
+      const prevProv = providerName(prevAi.provider);
+      const prevMod = modelName(prevProv, prevAi.model);
+      if (
+        prePlan.planStatus === 'ready' &&
+        !prePlan.blockedBeforeNetwork &&
+        typeof v['confirm-plan'] === 'string' &&
+        v['confirm-plan'] === prePlan.planId &&
+        prevAi.planId === prePlan.planId &&
+        prevProv === provider &&
+        prevMod === chosen
+      ) {
+        validateRetryAgainstPlan(prevAi, prePlan);
+      }
+    }
 
     const ai = prevAi ? await retryPlannedReview(prevAi, runOpts) : await runPlannedReview(runOpts);
     const { exitCode, category } = classifyCliOutcome(ai, {
