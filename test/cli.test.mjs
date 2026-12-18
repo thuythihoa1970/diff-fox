@@ -1,0 +1,1699 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { classifyCliOutcome, parseApproveContextSpec, runCli, sanitizeCliText } from '../src/cli.mjs';
+import { snapshots } from '../src/git.mjs';
+
+const CLI_BIN = resolve('bin/difffox.mjs');
+
+function gitExec(cwd, ...args) {
+  return execFileSync('git', ['-c', 'user.name=Tester', '-c', 'user.email=test@example.invalid', ...args], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+function makeTempRepo(t, filesBase, filesFeature) {
+  const cwd = mkdtempSync(join(tmpdir(), 'difffox-cli-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  gitExec(cwd, 'init', '-q', '-b', 'main');
+  for (const [rel, content] of Object.entries(filesBase)) {
+    const full = join(cwd, rel);
+    mkdirSync(join(full, '..'), { recursive: true });
+    writeFileSync(full, content);
+  }
+  gitExec(cwd, 'add', '.');
+  gitExec(cwd, 'commit', '-qm', 'base commit');
+  gitExec(cwd, 'checkout', '-qb', 'feature');
+  for (const [rel, content] of Object.entries(filesFeature)) {
+    const full = join(cwd, rel);
+    mkdirSync(join(full, '..'), { recursive: true });
+    writeFileSync(full, content);
+  }
+  gitExec(cwd, 'add', '.');
+  gitExec(cwd, 'commit', '-qm', 'feature commit');
+  return cwd;
+}
+
+function createMemoryIO() {
+  let out = '';
+  let err = '';
+  return {
+    stdout: (s) => {
+      out += s;
+    },
+    stderr: (s) => {
+      err += s;
+    },
+    getOut: () => out,
+    getErr: () => err,
+  };
+}
+
+function cleanNoKeyEnv(extra = {}) {
+  const env = { ...process.env };
+  delete env.OPENAI_API_KEY;
+  delete env.ANTHROPIC_API_KEY;
+  delete env.GEMINI_API_KEY;
+  return { ...env, ...extra };
+}
+
+function makeMockOpenAiResponse(planId, part, summary, findings = []) {
+  const payloadText = JSON.stringify({
+    planId,
+    part,
+    summary,
+    impact: 'Kiểm tra thay đổi.',
+    findings,
+  });
+  return Response.json({
+    output: [{ content: [{ type: 'output_text', text: payloadText }] }],
+  });
+}
+
+test('TC1 (B06): offline scope inspection, zero auto-approval, both preview syntaxes, stdout/stderr isolation, and exact payload match', async (t) => {
+  const cwd = makeTempRepo(
+    t,
+    {
+      'pricing.ts': [
+        'export function calculateTotal(x: number): number {',
+        '  const taxed = x * 1.08;',
+        '  return Math.round(taxed * 100) / 100;',
+        '}',
+        '',
+      ].join('\n'),
+      'billing.ts': [
+        "import { calculateTotal } from './pricing.ts';",
+        'export function renewPlan(x: number): number {',
+        '  const raw = calculateTotal(x);',
+        '  return Math.round(raw * 100) / 100;',
+        '}',
+        '',
+      ].join('\n'),
+      'secrets/internal.ts': 'export const CANARY_EXCLUDED_TOKEN = "secret-v1";\n',
+      'notes.sql': 'SELECT 1;\n',
+    },
+    {
+      'pricing.ts': [
+        'export function calculateTotal(x: number): number {',
+        '  const taxed = x * 1.08;',
+        '  return taxed;',
+        '}',
+        '',
+      ].join('\n'),
+      'secrets/internal.ts': 'export const CANARY_EXCLUDED_TOKEN = "secret-v2";\n',
+      'notes.sql': 'SELECT 2;\n',
+    },
+  );
+
+  const taskFile = join(cwd, 'task.md');
+  writeFileSync(taskFile, '[REQ-01] Keep renewal rounded to 2 decimals. [renewPlan]\n');
+
+  let fetchCalls = 0;
+  const failFetcher = async () => {
+    fetchCalls++;
+    throw new Error('Network must never be called during preview');
+  };
+
+  // Invalid --approve-context specs fail fast with exit 2 and 0 network calls.
+  for (const badSpec of [
+    '',
+    'billing.ts::renewPlan',
+    'billing.ts::renewPlan#both:L2-L5',
+    'billing.ts::renewPlan#current:L5-L2',
+    'billing.ts::renewPlan#current:L2-L5:C1-C4',
+  ]) {
+    const ioBad = createMemoryIO();
+    const code = await runCli(
+      ['--repo', cwd, '--task', taskFile, '--approve-context', badSpec, '--preview-ai'],
+      { cwd, env: cleanNoKeyEnv(), stdout: ioBad.stdout, stderr: ioBad.stderr, fetcher: failFetcher },
+    );
+    assert.equal(code, 2, `bad spec should exit 2: ${badSpec}`);
+    assert.equal(fetchCalls, 0);
+  }
+
+  // Default preview: standalone (no --ai/--model, no API keys) has [] approved context (0 auto-approval).
+  const ioDefault = createMemoryIO();
+  const codeDefault = await runCli(
+    ['--repo', cwd, '--task', taskFile, '--exclude', 'secrets/', '--preview-ai', '--format', 'json'],
+    { cwd, env: cleanNoKeyEnv(), stdout: ioDefault.stdout, stderr: ioDefault.stderr, fetcher: failFetcher },
+  );
+  assert.equal(codeDefault, 0);
+  assert.equal(fetchCalls, 0);
+  const defaultPreview = JSON.parse(ioDefault.getOut());
+  assert.equal(defaultPreview.provider, null);
+  assert.equal(defaultPreview.model, null);
+  assert.equal(defaultPreview.planStatus, 'ready');
+  assert.match(defaultPreview.git.baseSha, /^[a-f0-9]{40}$/);
+  assert.match(defaultPreview.git.headSha, /^[a-f0-9]{40}$/);
+  assert.deepEqual(defaultPreview.packets[0].context, []);
+  assert.ok(defaultPreview.git.skipped.includes('notes.sql'));
+  assert.ok(
+    defaultPreview.manifest.files.some(
+      (f) => f.path === 'secrets/internal.ts' && f.planStatus === 'omitted' && f.reason === 'excluded_path',
+    ),
+  );
+  assert.ok(
+    defaultPreview.manifest.items.some(
+      (i) =>
+        i.nodeId === 'billing.ts::renewPlan' &&
+        i.side === 'current' &&
+        i.planStatus === 'omitted' &&
+        i.reason === 'not_approved',
+    ),
+  );
+  assert.ok(!JSON.stringify(defaultPreview.packets).includes('CANARY_EXCLUDED_SECRET'));
+  assert.ok(!JSON.stringify(defaultPreview.packets).includes('secret-v2'));
+
+  // Standalone text preview with explicit --approve-context (current side only) and --exclude override check.
+  const scopeArgs = [
+    '--repo',
+    cwd,
+    '--base',
+    'main',
+    '--head',
+    'HEAD',
+    '--task',
+    taskFile,
+    '--exclude',
+    'secrets/',
+    '--approve-context',
+    'billing.ts::renewPlan#current:L2-L5',
+    '--approve-context',
+    'secrets/internal.ts::CANARY_EXCLUDED_TOKEN#current:L1-L1',
+  ];
+
+  const ioText = createMemoryIO();
+  const codeText = await runCli([...scopeArgs, '--preview-ai', '--format', 'text', '--show-packets'], {
+    cwd,
+    env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-canary-preview-secret-1234' }),
+    stdout: ioText.stdout,
+    stderr: ioText.stderr,
+    fetcher: failFetcher,
+  });
+  assert.equal(codeText, 0);
+  assert.equal(fetchCalls, 0);
+  const textOut = ioText.getOut();
+  assert.match(textOut, /Git: base main \([a-f0-9]{40}\) -> head HEAD \([a-f0-9]{40}\)/);
+  assert.match(textOut, /pricing\.ts \[part 1\]/);
+  assert.match(textOut, /\+ billing\.ts::renewPlan#current:L2-L5/);
+  assert.match(textOut, /secrets\/internal\.ts \(excluded_path\)/);
+  assert.match(textOut, /billing\.ts::renewPlan#old:L2-L5.*not_approved/);
+  assert.match(textOut, /notes\.sql \(skipped_by_git\)/);
+  assert.match(textOut, /Packets:/);
+  assert.ok(!textOut.includes('secret-v2'));
+  assert.ok(!textOut.includes('sk-canary-preview-secret-1234'));
+  assert.equal(ioText.getErr(), '');
+
+  // Standalone JSON preview & legacy preview (--ai + --model + --preview-ai) produce identical planId & packets.
+  const ioJson = createMemoryIO();
+  assert.equal(
+    await runCli([...scopeArgs, '--preview-ai', '--format', 'json'], {
+      cwd,
+      env: cleanNoKeyEnv(),
+      stdout: ioJson.stdout,
+      stderr: ioJson.stderr,
+      fetcher: failFetcher,
+    }),
+    0,
+  );
+  const standalonePlan = JSON.parse(ioJson.getOut());
+
+  const ioLegacy = createMemoryIO();
+  assert.equal(
+    await runCli([...scopeArgs, '--ai', 'openai', '--model', 'gpt-5.4-mini', '--preview-ai'], {
+      cwd,
+      env: cleanNoKeyEnv(),
+      stdout: ioLegacy.stdout,
+      stderr: ioLegacy.stderr,
+      fetcher: failFetcher,
+    }),
+    0,
+  );
+  const legacyPlan = JSON.parse(ioLegacy.getOut());
+  assert.equal(legacyPlan.provider, 'openai');
+  assert.equal(legacyPlan.model, 'gpt-5.4-mini');
+  assert.equal(legacyPlan.planId, standalonePlan.planId);
+  assert.deepEqual(legacyPlan.packets, standalonePlan.packets);
+  assert.equal(standalonePlan.packets[0].context.length, 1);
+  assert.equal(standalonePlan.packets[0].context[0].side, 'current');
+  assert.equal(fetchCalls, 0);
+
+  // Confirm with exact same scope & full planId -> sent payload matches preview.packets byte-for-byte.
+  const sentBodies = [];
+  const sendFetcher = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    sentBodies.push(JSON.parse(body.input));
+    return makeMockOpenAiResponse(standalonePlan.planId, 1, 'Giữ làm tròn renewPlan');
+  };
+  const outPath = join(cwd, 'confirmed.json');
+  const ioSend = createMemoryIO();
+  const sendCode = await runCli(
+    [
+      ...scopeArgs,
+      '--ai',
+      'openai',
+      '--model',
+      'gpt-5.4-mini',
+      '--confirm-plan',
+      standalonePlan.planId,
+      '--out',
+      outPath,
+    ],
+    {
+      cwd,
+      env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-canary-send-key-9999' }),
+      stdout: ioSend.stdout,
+      stderr: ioSend.stderr,
+      fetcher: sendFetcher,
+    },
+  );
+  assert.equal(sendCode, 4); // old side & omitted items leave incomplete evidence -> exit 4
+  assert.deepEqual(sentBodies, standalonePlan.packets);
+  assert.ok(existsSync(outPath));
+  assert.ok(!ioSend.getErr().includes('calculateTotal'));
+  assert.ok(!ioSend.getErr().includes('sk-canary-send-key-9999'));
+  assert.ok(!ioSend.getErr().includes('Keep renewal rounded'));
+});
+
+test('TC2 (B07-B09): offline preview without API keys on error cases & over-budget', async (t) => {
+  const cwd = makeTempRepo(
+    t,
+    { 'a.ts': 'export const a = 1;\n' },
+    { 'a.ts': 'export const a = "' + 'x'.repeat(600) + '";\n' },
+  );
+  const taskFile = join(cwd, 'task.md');
+  writeFileSync(taskFile, '[REQ-01] Check a\n');
+
+  let fetchCalls = 0;
+  const noNet = async () => {
+    fetchCalls++;
+    throw new Error('Network disabled');
+  };
+
+  // Empty task -> blocked exit 3, 0 calls
+  const emptyTask = join(cwd, 'empty-task.md');
+  writeFileSync(emptyTask, '   \n');
+  const ioEmptyTask = createMemoryIO();
+  assert.equal(
+    await runCli(['--repo', cwd, '--task', emptyTask, '--preview-ai'], {
+      cwd,
+      env: cleanNoKeyEnv(),
+      stdout: ioEmptyTask.stdout,
+      stderr: ioEmptyTask.stderr,
+      fetcher: noNet,
+    }),
+    3,
+  );
+  assert.equal(JSON.parse(ioEmptyTask.getOut()).blockReason, 'invalid_task');
+
+  // Empty selection (file excluded) -> blocked exit 3, 0 calls
+  const ioEmptySel = createMemoryIO();
+  assert.equal(
+    await runCli(['--repo', cwd, '--task', taskFile, '--exclude', 'a.ts', '--preview-ai'], {
+      cwd,
+      env: cleanNoKeyEnv(),
+      stdout: ioEmptySel.stdout,
+      stderr: ioEmptySel.stderr,
+      fetcher: noNet,
+    }),
+    3,
+  );
+  assert.equal(JSON.parse(ioEmptySel.getOut()).blockReason, 'empty_selection');
+
+  // Invalid limits -> blocked exit 3, 0 calls
+  const ioBadLim = createMemoryIO();
+  assert.equal(
+    await runCli(['--repo', cwd, '--task', taskFile, '--max-requests', '0', '--preview-ai'], {
+      cwd,
+      env: cleanNoKeyEnv(),
+      stdout: ioBadLim.stdout,
+      stderr: ioBadLim.stderr,
+      fetcher: noNet,
+    }),
+    3,
+  );
+  assert.equal(JSON.parse(ioBadLim.getOut()).blockReason, 'invalid_limits');
+
+  // Packet budget exceeded -> blocked exit 3, 0 calls
+  const ioBudget = createMemoryIO();
+  assert.equal(
+    await runCli(
+      ['--repo', cwd, '--task', taskFile, '--max-packet-chars', '200', '--preview-ai', '--format', 'text'],
+      { cwd, env: cleanNoKeyEnv(), stdout: ioBudget.stdout, stderr: ioBudget.stderr, fetcher: noNet },
+    ),
+    3,
+  );
+  assert.match(ioBudget.getOut(), /status: blocked · blockReason: packet_budget_exceeded/);
+  assert.equal(fetchCalls, 0);
+});
+
+test('TC2 (T2.3): partial clone missing blob stops with git_missing_object, 0 remote accesses, 0 AI calls (plus control case)', async (t) => {
+  const origin = makeTempRepo(
+    t,
+    { 'pricing.ts': 'export const price = 100;\n' },
+    { 'pricing.ts': 'export const price = 90;\n' },
+  );
+  gitExec(origin, 'config', 'uploadpack.allowFilter', 'true');
+
+  const work = mkdtempSync(join(tmpdir(), 'difffox-partial-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const partial = join(work, 'partial');
+  const originUrl = pathToFileURL(origin).href;
+  execFileSync('git', ['clone', '--filter=blob:none', '--no-local', '--no-checkout', originUrl, partial], {
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  // Determine the feature pricing.ts blob OID from origin.
+  const blobOid = gitExec(origin, 'rev-parse', 'feature:pricing.ts').trim();
+
+  // Verify the blob is genuinely missing locally BEFORE running DiffFox.
+  const batchBefore = execFileSync('git', ['-C', partial, 'cat-file', '--batch'], {
+    input: blobOid + '\n',
+    encoding: 'utf8',
+    env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
+  });
+  assert.equal(batchBefore.trim(), `${blobOid} missing`);
+
+  // Install fake remote upload-pack wrapper that counts every remote invocation.
+  const counterFile = join(work, 'remote-access-count.log');
+  const uploadPackWrapper = join(work, 'count-upload-pack.sh');
+  writeFileSync(uploadPackWrapper, `#!/bin/sh\necho "hit" >> "${counterFile}"\nexec git upload-pack "$@"\n`);
+  chmodSync(uploadPackWrapper, 0o755);
+  gitExec(partial, 'config', 'remote.origin.uploadpack', uploadPackWrapper);
+
+  const taskFile = join(work, 'task.md');
+  writeFileSync(taskFile, '[REQ-01] Keep price valid\n');
+
+  let fetchCalls = 0;
+  const io = createMemoryIO();
+  const exitCode = await runCli(
+    [
+      '--repo',
+      partial,
+      '--base',
+      'origin/main',
+      '--head',
+      'origin/feature',
+      '--task',
+      taskFile,
+      '--preview-ai',
+    ],
+    {
+      cwd: work,
+      env: cleanNoKeyEnv(),
+      stdout: io.stdout,
+      stderr: io.stderr,
+      fetcher: async () => {
+        fetchCalls++;
+        throw new Error('Must not call AI');
+      },
+    },
+  );
+  assert.equal(exitCode, 2);
+  assert.match(io.getErr(), /Thiếu đối tượng Git cục bộ/);
+  assert.equal(fetchCalls, 0);
+  assert.equal(
+    existsSync(counterFile) ? readFileSync(counterFile, 'utf8').trim().split('\n').filter(Boolean).length : 0,
+    0,
+  );
+
+  // Direct snapshots() call also refuses lazy-fetch with git_missing_object.
+  assert.throws(
+    () => snapshots(partial, 'origin/main', 'origin/feature'),
+    (err) => err?.code === 'git_missing_object',
+  );
+  assert.equal(existsSync(counterFile), false);
+
+  // Control case: plain git without DiffFox offline guards fetches from origin and increments counter >= 1.
+  const fetchedBlob = execFileSync('git', ['-C', partial, 'cat-file', '-p', blobOid], {
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  assert.equal(fetchedBlob, 'export const price = 90;\n');
+  const hits = readFileSync(counterFile, 'utf8').trim().split('\n').filter(Boolean).length;
+  assert.ok(hits >= 1, `control case should trigger remote wrapper at least once, got ${hits}`);
+});
+
+test('TC3 (B09-B10): confirmation gate, scope mismatch exit 3, HEAD/task change blocks send & retry, payload canary diff, secret redaction', async (t) => {
+  const cwd = makeTempRepo(
+    t,
+    {
+      'pricing.ts': 'export function price() { return 100; }\n',
+      'deselected.ts': 'export const CANARY_DESELECTED_FILE = "unselected-1";\n',
+      'helper.ts': 'export function helperFn() { return "CANARY_UNAPPROVED_CTX"; }\n',
+    },
+    {
+      'pricing.ts': [
+        "import { helperFn } from './helper.ts';",
+        'export function price() { return helperFn() ? 90 : 100; }',
+        '',
+      ].join('\n'),
+      'deselected.ts': 'export const CANARY_DESELECTED_FILE = "unselected-2";\n',
+    },
+  );
+  const taskFile = join(cwd, 'task.md');
+  writeFileSync(taskFile, '[REQ-01] Price should be 90 [price]\n');
+
+  let fetchCalls = 0;
+  const failFetch = async () => {
+    fetchCalls++;
+    throw new Error('Network must not be called');
+  };
+
+  // Preview with narrow scope (--file pricing.ts, no approved context).
+  const ioPrev = createMemoryIO();
+  assert.equal(
+    await runCli(['--repo', cwd, '--task', taskFile, '--file', 'pricing.ts', '--preview-ai'], {
+      cwd,
+      env: cleanNoKeyEnv(),
+      stdout: ioPrev.stdout,
+      stderr: ioPrev.stderr,
+      fetcher: failFetch,
+    }),
+    0,
+  );
+  const plan = JSON.parse(ioPrev.getOut());
+
+  // 1) Missing --confirm-plan on fresh --out path -> exit 3, 0 calls, no file written.
+  const outUnconfirmed = join(cwd, 'unconfirmed.json');
+  const ioUnconf = createMemoryIO();
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--file',
+        'pricing.ts',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--out',
+        outUnconfirmed,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-canary-test-1' }),
+        stdout: ioUnconf.stdout,
+        stderr: ioUnconf.stderr,
+        fetcher: failFetch,
+      },
+    ),
+    3,
+  );
+  assert.equal(existsSync(outUnconfirmed), false);
+  assert.equal(fetchCalls, 0);
+
+  // 2) Scope mismatch negative case: drop --file pricing.ts (or --approve-context) while passing old planId -> exit 3, 0 calls.
+  const outMismatch = join(cwd, 'mismatch.json');
+  const ioMismatch = createMemoryIO();
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        plan.planId,
+        '--out',
+        outMismatch,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-canary-test-1' }),
+        stdout: ioMismatch.stdout,
+        stderr: ioMismatch.stderr,
+        fetcher: failFetch,
+      },
+    ),
+    3,
+  );
+  assert.match(ioMismatch.getErr(), /plan_changed_reconfirmation_required/);
+  assert.equal(existsSync(outMismatch), false);
+  assert.equal(fetchCalls, 0);
+
+  // 3) Compare sent payload before vs after approving context and selecting deselected.ts.
+  const sentFull = [];
+  const ioFullPrev = createMemoryIO();
+  await runCli(
+    [
+      '--repo',
+      cwd,
+      '--task',
+      taskFile,
+      '--approve-context',
+      'helper.ts::helperFn#current:L1-L1',
+      '--preview-ai',
+    ],
+    { cwd, env: cleanNoKeyEnv(), stdout: ioFullPrev.stdout, stderr: ioFullPrev.stderr, fetcher: failFetch },
+  );
+  const fullPlan = JSON.parse(ioFullPrev.getOut());
+  await runCli(
+    [
+      '--repo',
+      cwd,
+      '--task',
+      taskFile,
+      '--approve-context',
+      'helper.ts::helperFn#current:L1-L1',
+      '--ai',
+      'openai',
+      '--model',
+      'gpt-5.4-mini',
+      '--confirm-plan',
+      fullPlan.planId,
+      '--out',
+      join(cwd, 'full.json'),
+    ],
+    {
+      cwd,
+      env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-canary-test-1' }),
+      stdout: createMemoryIO().stdout,
+      stderr: createMemoryIO().stderr,
+      fetcher: async (_u, opt) => {
+        sentFull.push(opt.body);
+        return makeMockOpenAiResponse(fullPlan.planId, 1, 'ok');
+      },
+    },
+  );
+  assert.ok(sentFull[0].includes('CANARY_DESELECTED_FILE'));
+  assert.ok(sentFull[0].includes('CANARY_UNAPPROVED_CTX'));
+
+  const sentNarrow = [];
+  await runCli(
+    [
+      '--repo',
+      cwd,
+      '--task',
+      taskFile,
+      '--file',
+      'pricing.ts',
+      '--ai',
+      'openai',
+      '--model',
+      'gpt-5.4-mini',
+      '--confirm-plan',
+      plan.planId,
+      '--out',
+      join(cwd, 'narrow.json'),
+    ],
+    {
+      cwd,
+      env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-canary-test-1' }),
+      stdout: createMemoryIO().stdout,
+      stderr: createMemoryIO().stderr,
+      fetcher: async (_u, opt) => {
+        sentNarrow.push(opt.body);
+        return makeMockOpenAiResponse(plan.planId, 1, 'ok');
+      },
+    },
+  );
+  assert.ok(!sentNarrow[0].includes('CANARY_DESELECTED_FILE'));
+  assert.ok(!sentNarrow[0].includes('CANARY_UNAPPROVED_CTX'));
+
+  // 4) Secret redaction on error stderr.
+  const secretKey = 'sk-canary-super-secret-value-8888';
+  const ioLeak = createMemoryIO();
+  const errCode = await runCli(
+    [
+      '--repo',
+      cwd,
+      '--task',
+      taskFile,
+      '--file',
+      'pricing.ts',
+      '--ai',
+      'openai',
+      '--model',
+      'gpt-5.4-mini',
+      '--confirm-plan',
+      plan.planId,
+      '--out',
+      join(cwd, 'leak-check.json'),
+    ],
+    {
+      cwd,
+      env: cleanNoKeyEnv({ OPENAI_API_KEY: secretKey }),
+      stdout: ioLeak.stdout,
+      stderr: ioLeak.stderr,
+      transport: async () => {
+        throw new Error(`Upstream failed using ${secretKey}`);
+      },
+    },
+  );
+  assert.equal(errCode, 1);
+  assert.ok(!ioLeak.getErr().includes(secretKey));
+  assert.match(ioLeak.getErr(), /\[REDACTED\]/);
+
+  // 5) Changing HEAD invalidates old planId for both send and --retry-from.
+  writeFileSync(join(cwd, 'pricing.ts'), 'export function price() { return 85; }\n');
+  gitExec(cwd, 'add', 'pricing.ts');
+  gitExec(cwd, 'commit', '-qm', 'new head commit');
+
+  const outAfterHead = join(cwd, 'after-head.json');
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--file',
+        'pricing.ts',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        plan.planId,
+        '--out',
+        outAfterHead,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-canary-test-1' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: failFetch,
+      },
+    ),
+    3,
+  );
+  assert.equal(existsSync(outAfterHead), false);
+  assert.equal(fetchCalls, 0);
+});
+
+test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cases + --out / --retry-from rules', async (t) => {
+  const cwd = makeTempRepo(
+    t,
+    {
+      'a.ts': `export function fnA() { const p = '${'a'.repeat(30)}'; return p.length + 1; }\n`,
+      'b.ts': `export function fnB() { const p = '${'b'.repeat(30)}'; return p.length + 2; }\n`,
+    },
+    {
+      'a.ts': `export function fnA() { const p = '${'a'.repeat(30)}'; return p.length + 10; }\n`,
+      'b.ts': `export function fnB() { const p = '${'b'.repeat(30)}'; return p.length + 20; }\n`,
+    },
+  );
+  const taskFile = join(cwd, 'task.md');
+  writeFileSync(taskFile, '[REQ-01] Check fnA and fnB\n');
+
+  // Preview full scope (both a.ts & b.ts fit in 1 packet -> complete=true candidate).
+  const ioSingle = createMemoryIO();
+  await runCli(['--repo', cwd, '--task', taskFile, '--preview-ai'], {
+    cwd,
+    env: cleanNoKeyEnv(),
+    stdout: ioSingle.stdout,
+    stderr: ioSingle.stderr,
+  });
+  const singlePlan = JSON.parse(ioSingle.getOut());
+
+  // exit 0: completed + complete: true
+  const outZero = join(cwd, 'exit0.json');
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        singlePlan.planId,
+        '--out',
+        outZero,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async () => makeMockOpenAiResponse(singlePlan.planId, 1, 'Valid complete review'),
+      },
+    ),
+    0,
+  );
+  assert.equal(JSON.parse(readFileSync(outZero, 'utf8')).ai.complete, true);
+
+  // exit 4: completed + complete: false (rejected citation)
+  const outFour = join(cwd, 'exit4.json');
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        singlePlan.planId,
+        '--out',
+        outFour,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async () =>
+          makeMockOpenAiResponse(singlePlan.planId, 1, 'Valid + rejected', [
+            {
+              path: 'a.ts',
+              side: 'current',
+              line: 1,
+              quote: 'return p.length + 10;',
+              severity: 'low',
+              requirement: 1,
+              title: 'Valid finding',
+              why: 'ok',
+              fix: 'none',
+              test: 'unit',
+            },
+            {
+              path: 'a.ts',
+              side: 'current',
+              line: 1,
+              quote: 'NON_EXISTENT_QUOTE',
+              severity: 'medium',
+              requirement: 1,
+              title: 'Fabricated',
+              why: 'bad',
+              fix: 'none',
+              test: 'unit',
+            },
+          ]),
+      },
+    ),
+    4,
+  );
+  assert.equal(JSON.parse(readFileSync(outFour, 'utf8')).ai.complete, false);
+
+  // Build 2-packet plan for partial, retry, abort-after-p1, and revocation tests.
+  const ioTwo = createMemoryIO();
+  const prevTwoCode = await runCli(
+    ['--repo', cwd, '--task', taskFile, '--max-packet-chars', '420', '--preview-ai'],
+    { cwd, env: cleanNoKeyEnv(), stdout: ioTwo.stdout, stderr: ioTwo.stderr },
+  );
+  assert.equal(prevTwoCode, 0);
+  const twoPlan = JSON.parse(ioTwo.getOut());
+  assert.equal(twoPlan.packets.length, 2);
+
+  // exit 5: partial (packet 1 valid, packet 2 fails 500) -> writes --out; --retry-from completes packet 2 only.
+  const outPartial = join(cwd, 'partial.json');
+  let pCalls = 0;
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        twoPlan.planId,
+        '--out',
+        outPartial,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async (_url, options) => {
+          pCalls++;
+          const pkt = JSON.parse(JSON.parse(options.body).input);
+          if (pkt.part === 2) return new Response('err', { status: 500 });
+          return makeMockOpenAiResponse(twoPlan.planId, 1, 'Packet 1 ok');
+        },
+      },
+    ),
+    5,
+  );
+  assert.equal(pCalls, 2);
+  assert.equal(JSON.parse(readFileSync(outPartial, 'utf8')).ai.completedParts.length, 1);
+
+  const outRetried = join(cwd, 'retried.json');
+  let retryCalls = 0;
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        twoPlan.planId,
+        '--retry-from',
+        outPartial,
+        '--out',
+        outRetried,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async (_url, options) => {
+          retryCalls++;
+          const pkt = JSON.parse(JSON.parse(options.body).input);
+          assert.equal(pkt.part, 2);
+          return makeMockOpenAiResponse(twoPlan.planId, 2, 'Packet 2 ok');
+        },
+      },
+    ),
+    0,
+  );
+  assert.equal(retryCalls, 1);
+  assert.equal(JSON.parse(readFileSync(outRetried, 'utf8')).ai.partOutcomes[0].reused, true);
+
+  // Tampered real partial report: flipped packetHash hex digit, shortened array with adjusted total, mismatched completedParts -> all exit 2, 0 calls, no --out.
+  const realPartialDoc = JSON.parse(readFileSync(outPartial, 'utf8'));
+  const origHash = realPartialDoc.ai.partOutcomes[0].packetHash;
+  const flippedHash = origHash.slice(0, -1) + (origHash.endsWith('0') ? '1' : '0');
+  const tamperedCases = [
+    {
+      name: 'flippedPacketHash',
+      mutate: (doc) => {
+        doc.ai.partOutcomes[0].packetHash = flippedHash;
+      },
+    },
+    {
+      name: 'shortenedAdjustedTotal',
+      mutate: (doc) => {
+        doc.ai.partOutcomes = [{ ...doc.ai.partOutcomes[0], total: 1 }];
+        doc.ai.completedParts = [1];
+      },
+    },
+    {
+      name: 'mismatchedCompletedParts',
+      mutate: (doc) => {
+        doc.ai.completedParts = [1, 2];
+      },
+    },
+  ];
+  for (const tc of tamperedCases) {
+    const tamperedDoc = structuredClone(realPartialDoc);
+    tc.mutate(tamperedDoc);
+    const tamperedRetryFile = join(cwd, `tampered-${tc.name}.json`);
+    const tamperedOutFile = join(cwd, `tampered-out-${tc.name}.json`);
+    writeFileSync(tamperedRetryFile, JSON.stringify(tamperedDoc));
+    let tamperedCalls = 0;
+    const tamperedCode = await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        twoPlan.planId,
+        '--retry-from',
+        tamperedRetryFile,
+        '--out',
+        tamperedOutFile,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async () => {
+          tamperedCalls++;
+          throw new Error('Must not send any packet for tampered retry file');
+        },
+      },
+    );
+    assert.equal(tamperedCode, 2, `${tc.name} must return exit 2`);
+    assert.equal(tamperedCalls, 0);
+    assert.equal(existsSync(tamperedOutFile), false);
+  }
+
+  // exit 1: failed (0 completed parts, HTTP 500) -> no --out written.
+  const outFail = join(cwd, 'fail.json');
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        singlePlan.planId,
+        '--out',
+        outFail,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async () => new Response('err', { status: 500 }),
+      },
+    ),
+    1,
+  );
+  assert.equal(existsSync(outFail), false);
+
+  // 4a: Abort before send -> exit 6, 0 calls, no --out.
+  const acBefore = new AbortController();
+  acBefore.abort();
+  const outAbortBefore = join(cwd, 'abort-before.json');
+  let abBeforeCalls = 0;
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        singlePlan.planId,
+        '--out',
+        outAbortBefore,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        signal: acBefore.signal,
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async () => {
+          abBeforeCalls++;
+          return makeMockOpenAiResponse(singlePlan.planId, 1, 'unreachable');
+        },
+      },
+    ),
+    6,
+  );
+  assert.equal(abBeforeCalls, 0);
+  assert.equal(existsSync(outAbortBefore), false);
+
+  // 4b: T3.6-style abort while reading packet 1 body (runStatus='failed', deliveryStatus='aborted_in_flight') -> exit 6, no --out.
+  assert.equal(
+    classifyCliOutcome({
+      runStatus: 'failed',
+      deliveryStatus: 'aborted_in_flight',
+      partOutcomes: [{ part: 1, deliveryStatus: 'aborted_in_flight' }],
+    }).exitCode,
+    6,
+  );
+
+  // Real subprocess SIGINT during packet 1 body read -> exit 6, no --out.
+  const outSigintP1 = join(cwd, 'sigint-p1.json');
+  const bodyAbortImport =
+    'data:text/javascript,' +
+    encodeURIComponent(`
+      globalThis.fetch = async (_url, options) => ({
+        ok: true,
+        status: 200,
+        json: () =>
+          new Promise((_resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('mock timeout')), 15000);
+            options?.signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                reject(options.signal.reason || new DOMException('Aborted', 'AbortError'));
+              },
+              { once: true },
+            );
+            process.stderr.write('READY_FOR_SIGINT\\n');
+          }),
+      });
+    `);
+  const sigintCode = await new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        bodyAbortImport,
+        CLI_BIN,
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        singlePlan.planId,
+        '--out',
+        outSigintP1,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    let sent = false;
+    child.stderr.on('data', (chunk) => {
+      if (!sent && chunk.toString('utf8').includes('READY_FOR_SIGINT')) {
+        sent = true;
+        process.kill(child.pid, 'SIGINT');
+      }
+    });
+    child.on('error', rejectPromise);
+    child.on('close', (code) => resolvePromise(code));
+  });
+  assert.equal(sigintCode, 6);
+  assert.equal(existsSync(outSigintP1), false);
+
+  // 4c: Abort after packet 1 succeeds (during packet 2) -> exit 6 AND writes --out so --retry-from can finish packet 2.
+  const acAfterP1 = new AbortController();
+  const outAbortAfterP1 = join(cwd, 'abort-after-p1.json');
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        twoPlan.planId,
+        '--out',
+        outAbortAfterP1,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        signal: acAfterP1.signal,
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async (_url, options) => {
+          const pkt = JSON.parse(JSON.parse(options.body).input);
+          if (pkt.part === 1) return makeMockOpenAiResponse(twoPlan.planId, 1, 'P1 ok');
+          acAfterP1.abort();
+          throw new DOMException('Aborted', 'AbortError');
+        },
+      },
+    ),
+    6,
+  );
+  assert.equal(existsSync(outAbortAfterP1), true);
+  assert.deepEqual(JSON.parse(readFileSync(outAbortAfterP1, 'utf8')).ai.completedParts, [1]);
+
+  let resumeCalls = 0;
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        twoPlan.planId,
+        '--retry-from',
+        outAbortAfterP1,
+        '--out',
+        join(cwd, 'resumed-after-p1.json'),
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async (_url, options) => {
+          resumeCalls++;
+          const pkt = JSON.parse(JSON.parse(options.body).input);
+          assert.equal(pkt.part, 2);
+          return makeMockOpenAiResponse(twoPlan.planId, 2, 'P2 ok');
+        },
+      },
+    ),
+    0,
+  );
+  assert.equal(resumeCalls, 1);
+
+  // 4d-1: Mid-run HEAD change (revoked_mid_run) after packet 1 -> exit 6, NO --out written.
+  const outRevoked = join(cwd, 'revoked.json');
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        twoPlan.planId,
+        '--out',
+        outRevoked,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async (_url, options) => {
+          const pkt = JSON.parse(JSON.parse(options.body).input);
+          if (pkt.part === 1) {
+            writeFileSync(join(cwd, 'b.ts'), 'export function fnB() { return 999; }\n');
+            gitExec(cwd, 'add', 'b.ts');
+            gitExec(cwd, 'commit', '-qm', 'revoke mid-run');
+            return makeMockOpenAiResponse(twoPlan.planId, 1, 'P1 before revoke');
+          }
+          throw new Error('Should not send packet 2 after revocation');
+        },
+      },
+    ),
+    6,
+  );
+  assert.equal(existsSync(outRevoked), false);
+
+  // 4d-2: liveStateUnavailable (task file removed mid-run) -> exit 6, NO --out written.
+  const ioLivePreview = createMemoryIO();
+  await runCli(['--repo', cwd, '--task', taskFile, '--max-packet-chars', '420', '--preview-ai'], {
+    cwd,
+    env: cleanNoKeyEnv(),
+    stdout: ioLivePreview.stdout,
+    stderr: ioLivePreview.stderr,
+  });
+  const liveTwoPlan = JSON.parse(ioLivePreview.getOut());
+  const outLiveUnavail = join(cwd, 'live-unavail.json');
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        liveTwoPlan.planId,
+        '--out',
+        outLiveUnavail,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async (_url, options) => {
+          const pkt = JSON.parse(JSON.parse(options.body).input);
+          if (pkt.part === 1) {
+            unlinkSync(taskFile);
+            return makeMockOpenAiResponse(liveTwoPlan.planId, 1, 'P1 before task deleted');
+          }
+          throw new Error('Should not send packet 2 when live state unavailable');
+        },
+      },
+    ),
+    6,
+  );
+  assert.equal(existsSync(outLiveUnavail), false);
+
+  // 4d-3: --retry-from rejects revoked/blocked/unavailable and corrupt/incomplete reports with exit 2 and 0 calls.
+  writeFileSync(taskFile, '[REQ-01] Check fnA and fnB\n');
+  const validP1 = {
+    part: 1,
+    total: 1,
+    planId: liveTwoPlan.planId,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    packetHash: 'sha256:0123456789abcdef',
+    deliveryStatus: 'completed_valid',
+    summary: 'ok',
+    impact: 'ok',
+    issues: [],
+  };
+  const corruptRetryPayloads = [
+    {
+      name: 'revokedMidRun',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'ready',
+        revokedMidRun: true,
+        partOutcomes: [validP1],
+      },
+    },
+    {
+      name: 'liveStateUnavailable',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'ready',
+        liveStateUnavailable: true,
+        partOutcomes: [validP1],
+      },
+    },
+    {
+      name: 'blockedBeforeNetwork',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'blocked',
+        runStatus: 'blocked',
+        blockedBeforeNetwork: true,
+        partOutcomes: [validP1],
+      },
+    },
+    {
+      name: 'missingPlanStatusAndProviderModel',
+      ai: {
+        planId: liveTwoPlan.planId,
+        partOutcomes: [{ part: 1, deliveryStatus: 'completed_valid' }],
+      },
+    },
+    {
+      name: 'nullPartOutcome',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'ready',
+        partOutcomes: [null],
+      },
+    },
+    {
+      name: 'duplicatePartNumbers',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'ready',
+        partOutcomes: [
+          { ...validP1, part: 1, total: 2 },
+          { ...validP1, part: 1, total: 2 },
+        ],
+      },
+    },
+    {
+      name: 'completedValidMissingPacketHash',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'ready',
+        partOutcomes: [{ ...validP1, packetHash: '' }],
+      },
+    },
+  ];
+  for (const payload of corruptRetryPayloads) {
+    const badRetryFile = join(cwd, `bad-retry-${payload.name}.json`);
+    const badOutPath = join(cwd, `never-written-${payload.name}.json`);
+    writeFileSync(badRetryFile, JSON.stringify({ ai: payload.ai }));
+    let calls = 0;
+    const code = await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        liveTwoPlan.planId,
+        '--retry-from',
+        badRetryFile,
+        '--out',
+        badOutPath,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async () => {
+          calls++;
+          throw new Error('Must not call network');
+        },
+      },
+    );
+    assert.equal(code, 2, `corrupt retry ${payload.name} should exit 2`);
+    assert.equal(calls, 0);
+    assert.equal(existsSync(badOutPath), false);
+  }
+});
+
+test('Review P1-2 & TC3: stderr never leaks malformed JSON content or env secrets in skipped filenames; --selection + HEAD/task/selection invalidation on send & retry', async (t) => {
+  const fakeEnvSecret = 'fake-env-val-7391';
+  const cwd = makeTempRepo(
+    t,
+    {
+      'a.ts': `export function fnA() { const p = '${'a'.repeat(30)}'; return p.length + 1; }\n`,
+      'b.ts': `export function fnB() { const p = '${'b'.repeat(30)}'; return p.length + 2; }\n`,
+      [`skip-${fakeEnvSecret}.sql`]: 'SELECT 1;\n',
+    },
+    {
+      'a.ts': `export function fnA() { const p = '${'a'.repeat(30)}'; return p.length + 10; }\n`,
+      'b.ts': `export function fnB() { const p = '${'b'.repeat(30)}'; return p.length + 20; }\n`,
+      [`skip-${fakeEnvSecret}.sql`]: 'SELECT 2;\n',
+    },
+  );
+  const taskFile = join(cwd, 'task.md');
+  const initialTask = '[REQ-01] Check fnA and fnB\n';
+  writeFileSync(taskFile, initialTask);
+
+  const selectionFile = join(cwd, 'selection.json');
+  const initialSelection = JSON.stringify({ changedPaths: ['a.ts', 'b.ts'], excludedPaths: [] });
+  writeFileSync(selectionFile, initialSelection);
+
+  // P1-2a: Malformed --selection and --retry-from JSON with custom canary marker must NOT leak content into stderr.
+  const privateMarker = 'CUSTOM_PRIVATE_SOURCE_MARKER_948271';
+  const brokenSelection = join(cwd, 'broken-selection.json');
+  writeFileSync(brokenSelection, `{"secret":"${privateMarker}"`);
+  let netCalls = 0;
+  const noNet = async () => {
+    netCalls++;
+    throw new Error('Network must not be called');
+  };
+  const ioBadSel = createMemoryIO();
+  assert.equal(
+    await runCli(['--repo', cwd, '--task', taskFile, '--selection', brokenSelection, '--preview-ai'], {
+      cwd,
+      env: cleanNoKeyEnv(),
+      stdout: ioBadSel.stdout,
+      stderr: ioBadSel.stderr,
+      fetcher: noNet,
+    }),
+    2,
+  );
+  assert.equal(ioBadSel.getErr().includes(privateMarker), false);
+  assert.equal(netCalls, 0);
+
+  const brokenRetry = join(cwd, 'broken-retry.json');
+  writeFileSync(brokenRetry, `{${privateMarker}: true`);
+  const ioBadRetry = createMemoryIO();
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--retry-from',
+        brokenRetry,
+        '--out',
+        join(cwd, 'no-bad-retry.json'),
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: ioBadRetry.stdout,
+        stderr: ioBadRetry.stderr,
+        fetcher: noNet,
+      },
+    ),
+    2,
+  );
+  assert.equal(ioBadRetry.getErr().includes(privateMarker), false);
+  assert.equal(netCalls, 0);
+
+  // P1-2b: Skipped filename containing fake env secret value is redacted in stderr Outside analysis warning.
+  const ioSkipWarn = createMemoryIO();
+  assert.equal(
+    await runCli(['--repo', cwd, '--task', taskFile, '--out', join(cwd, 'non-ai.json')], {
+      cwd,
+      env: cleanNoKeyEnv({ CUSTOM_FAKE_KEY: fakeEnvSecret }),
+      stdout: ioSkipWarn.stdout,
+      stderr: ioSkipWarn.stderr,
+    }),
+    0,
+  );
+  assert.equal(ioSkipWarn.getErr().includes(fakeEnvSecret), false);
+  assert.match(ioSkipWarn.getErr(), /Outside analysis:.*\[REDACTED\]/);
+
+  // TC3: Preview with --selection, build valid partial report (exit 5), then mutate selection/task/HEAD.
+  const ioPrev = createMemoryIO();
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--selection',
+        selectionFile,
+        '--max-packet-chars',
+        '420',
+        '--preview-ai',
+      ],
+      { cwd, env: cleanNoKeyEnv(), stdout: ioPrev.stdout, stderr: ioPrev.stderr, fetcher: noNet },
+    ),
+    0,
+  );
+  const twoPlan = JSON.parse(ioPrev.getOut());
+  assert.equal(twoPlan.packets.length, 2);
+
+  const partialPath = join(cwd, 'partial-tc3.json');
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--selection',
+        selectionFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        twoPlan.planId,
+        '--out',
+        partialPath,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async (_url, options) => {
+          const pkt = JSON.parse(JSON.parse(options.body).input);
+          if (pkt.part === 2) return new Response('err', { status: 500 });
+          return makeMockOpenAiResponse(twoPlan.planId, 1, 'P1 valid');
+        },
+      },
+    ),
+    5,
+  );
+
+  const assertBlockedSendAndRetry = async (label) => {
+    for (const mode of ['send', 'retry']) {
+      const freshOut = join(cwd, `blocked-${label}-${mode}.json`);
+      const args = [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--selection',
+        selectionFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        twoPlan.planId,
+        ...(mode === 'retry' ? ['--retry-from', partialPath] : []),
+        '--out',
+        freshOut,
+      ];
+      const code = await runCli(args, {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: noNet,
+      });
+      assert.equal(code, 3, `${label} (${mode}) must block with exit 3`);
+      assert.equal(netCalls, 0);
+      assert.equal(existsSync(freshOut), false);
+    }
+  };
+
+  // Mutation 1: selection.json changed -> restore
+  writeFileSync(selectionFile, JSON.stringify({ changedPaths: ['a.ts'], excludedPaths: [] }));
+  await assertBlockedSendAndRetry('selection-changed');
+  writeFileSync(selectionFile, initialSelection);
+
+  // Mutation 2: task.md changed -> restore
+  writeFileSync(taskFile, '[REQ-01] Updated task requirement\n');
+  await assertBlockedSendAndRetry('task-changed');
+  writeFileSync(taskFile, initialTask);
+
+  // Mutation 3: HEAD changed
+  writeFileSync(
+    join(cwd, 'a.ts'),
+    `export function fnA() { const p = '${'a'.repeat(30)}'; return p.length + 11; }\n`,
+  );
+  gitExec(cwd, 'add', 'a.ts');
+  gitExec(cwd, 'commit', '-qm', 'head changed for tc3');
+  await assertBlockedSendAndRetry('head-changed');
+
+  // Mid-run deselection via --selection between packet 1 and packet 2 -> 1 call, exit 6, no --out written.
+  const ioMidPrev = createMemoryIO();
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--selection',
+        selectionFile,
+        '--max-packet-chars',
+        '420',
+        '--preview-ai',
+      ],
+      { cwd, env: cleanNoKeyEnv(), stdout: ioMidPrev.stdout, stderr: ioMidPrev.stderr, fetcher: noNet },
+    ),
+    0,
+  );
+  const midPlan = JSON.parse(ioMidPrev.getOut());
+  assert.equal(midPlan.packets.length, 2);
+
+  const midOut = join(cwd, 'midrun-deselect.json');
+  let midCalls = 0;
+  const midCode = await runCli(
+    [
+      '--repo',
+      cwd,
+      '--task',
+      taskFile,
+      '--selection',
+      selectionFile,
+      '--max-packet-chars',
+      '420',
+      '--ai',
+      'openai',
+      '--model',
+      'gpt-5.4-mini',
+      '--confirm-plan',
+      midPlan.planId,
+      '--out',
+      midOut,
+    ],
+    {
+      cwd,
+      env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+      stdout: createMemoryIO().stdout,
+      stderr: createMemoryIO().stderr,
+      fetcher: async (_url, options) => {
+        midCalls++;
+        const pkt = JSON.parse(JSON.parse(options.body).input);
+        assert.equal(pkt.part, 1);
+        writeFileSync(selectionFile, JSON.stringify({ changedPaths: ['a.ts'], excludedPaths: [] }));
+        return makeMockOpenAiResponse(midPlan.planId, 1, 'P1 before mid-run deselection');
+      },
+    },
+  );
+  assert.equal(midCalls, 1);
+  assert.equal(midCode, 6);
+  assert.equal(existsSync(midOut), false);
+});
+
+test('Helpers: parseApproveContextSpec & sanitizeCliText', () => {
+  assert.deepEqual(parseApproveContextSpec('billing.ts::renewPlan#current:L2-L5'), {
+    raw: 'billing.ts::renewPlan#current:L2-L5',
+    nodeId: 'billing.ts::renewPlan',
+    side: 'current',
+    span: { startLine: 2, endLine: 5 },
+  });
+  assert.deepEqual(parseApproveContextSpec('billing.ts::renewPlan#old'), {
+    raw: 'billing.ts::renewPlan#old',
+    nodeId: 'billing.ts::renewPlan',
+    side: 'old',
+    span: null,
+  });
+  const redacted = sanitizeCliText('err sk-abc12345 AIzaSyD12345 Bearer tok_xyz MY_CANARY_KEY=val_secret', {
+    CUSTOM_TOKEN: 'val_secret',
+  });
+  assert.ok(!redacted.includes('sk-abc12345'));
+  assert.ok(!redacted.includes('AIzaSyD12345'));
+  assert.ok(!redacted.includes('tok_xyz'));
+  assert.ok(!redacted.includes('val_secret'));
+});

@@ -1,0 +1,945 @@
+import { parseArgs } from 'node:util';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, resolve as resolvePath } from 'node:path';
+import { analyze, ignored } from './analyze.mjs';
+import { validateChecks, assess } from './advice.mjs';
+import { instructions, verifyPacketReview } from './ai.mjs';
+import { collectContext, extractSpanSource, makeSnippetId } from './context.mjs';
+import { validateEvidence } from './evidence.mjs';
+import { resolveRange, snapshots } from './git.mjs';
+import { modelName, providerName } from './models.mjs';
+import { DELIVERY_STATUSES, computeTaskVersion, planReview } from './plan.mjs';
+import { generate, listModels } from './providers.mjs';
+import { checklist } from './review.mjs';
+import { packetHash, retryPlannedReview, runPlannedReview, sanitizeOutgoingPacket } from './run.mjs';
+
+export const USAGE = `DiffFox 0.5 · local Git review for TypeScript and JavaScript
+difffox --repo ./project --base main --head HEAD --task task.md --out review.html
+  --repo PATH                 repository root (default .)
+  --base REF                  target branch (default main)
+  --head REF                  proposed commit (default HEAD)
+  --direct                    compare tips directly instead of using the merge base
+  --dir PATH                  limit both revisions to one subdirectory
+  --repository ID             canonical repository ID, defaults to the clone directory name
+  --evidence PATH             schema 2 observations for both commits, requires source review
+  --checks PATH               JSON test results stamped with the full proposed commit SHA
+  --task PATH                 one acceptance criterion per line, optional [functionName]
+  --title TITLE               pull request title
+  --pr NUMBER                 pull request number
+  --out FILE                  standalone HTML or .json (default review.html)
+  --force                     overwrite an existing report
+  --models PROVIDER           list available models, then exit
+  --ai PROVIDER               opt in to review by openai, anthropic, gemini or ollama
+  --model ID                  required with --ai, no substitutions
+  --preview-ai                inspect Git scope, packets and budget offline without calling providers
+  --file PATH                 limit AI scope to specific changed file(s) (repeatable)
+  --exclude PATH              permanently exclude path/prefix from AI scope (repeatable, wins over --file)
+  --approve-context SPEC      approve context "<nodeId>#(old|current)[:L<start>-L<end>]" (repeatable)
+  --selection FILE            JSON selection file ({ changedPaths, excludedPaths, approvedContexts, ... })
+  --max-requests N            cap review requests (default 5)
+  --max-packet-chars N        cap UTF-16 characters per packet (default 20000)
+  --max-payload-bytes N       cap UTF-8 bytes per packet (default 44000)
+  --format json|text          preview output format (default json)
+  --show-packets              include approved packet payloads on stdout in --format text preview
+  --confirm-plan ID           full planId from preview required before sending to --ai
+  --retry-from FILE           reuse valid packet results from a prior partial/cancelled JSON report
+Exit codes: 0 ok | 1 failed/IO | 2 CLI/Git/retry error | 3 blocked | 4 incomplete evidence | 5 partial | 6 cancelled
+AI sends task, changed files (both revisions) and approved context only after --confirm-plan.
+Only committed sources are read; partial clones must fetch commits and blobs locally first.`;
+
+class CliError extends Error {
+  constructor(exitCode, message, code = 'cli_error') {
+    super(message);
+    this.exitCode = exitCode;
+    this.code = code;
+  }
+}
+
+export function sanitizeCliText(text, env = {}) {
+  let msg = typeof text === 'string' ? text : String(text || '');
+  if (env && typeof env === 'object') {
+    for (const [key, val] of Object.entries(env)) {
+      if (typeof val !== 'string') continue;
+      if (!/(KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH|CREDENTIAL|COOKIE)/i.test(key)) continue;
+      const trimmed = val.trim();
+      if (trimmed.length >= 4) {
+        msg = msg.split(trimmed).join('[REDACTED]');
+      }
+    }
+  }
+  return msg
+    .replace(/sk-[A-Za-z0-9._-]{4,}/g, '[REDACTED]')
+    .replace(/AIza[A-Za-z0-9_-]{4,}/g, '[REDACTED]')
+    .replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [REDACTED]')
+    .replace(/CANARY_MOCK_KEY_[A-Za-z0-9_-]*/g, '[REDACTED]')
+    .replace(/CANARY_PAIRING_TOKEN_[A-Za-z0-9_-]*/g, '[REDACTED]');
+}
+
+export function parseApproveContextSpec(spec) {
+  if (typeof spec !== 'string' || !spec.trim()) {
+    throw new CliError(
+      2,
+      'Invalid --approve-context spec: expected "<nodeId>#(old|current)[:L<start>-L<end>]".',
+    );
+  }
+  const match = spec.trim().match(/^(.+?)#(old|current)(?::L(\d+)-L(\d+))?$/);
+  if (!match || !match[1].trim()) {
+    throw new CliError(
+      2,
+      'Invalid --approve-context spec: expected "<nodeId>#(old|current)[:L<start>-L<end>]".',
+    );
+  }
+  const nodeId = match[1].trim();
+  const side = match[2];
+  let span = null;
+  if (match[3] !== undefined) {
+    const startLine = Number(match[3]);
+    const endLine = Number(match[4]);
+    if (
+      !Number.isSafeInteger(startLine) ||
+      !Number.isSafeInteger(endLine) ||
+      startLine < 1 ||
+      endLine < startLine
+    ) {
+      throw new CliError(2, 'Invalid line range in --approve-context spec.');
+    }
+    span = { startLine, endLine };
+  }
+  return { raw: spec.trim(), nodeId, side, span };
+}
+
+export function classifyCliOutcome(ai, { signalAborted = false } = {}) {
+  if (!ai || typeof ai !== 'object') return { exitCode: 1, category: 'failed' };
+  if (ai.blockedBeforeNetwork === true || ai.runStatus === 'blocked' || ai.planStatus === 'blocked') {
+    return { exitCode: 3, category: 'blocked' };
+  }
+  const hasAbortedPart =
+    Array.isArray(ai.partOutcomes) &&
+    ai.partOutcomes.some(
+      (p) => p?.deliveryStatus === 'aborted_in_flight' || p?.deliveryStatus === 'cancelled_before_send',
+    );
+  if (
+    ai.revokedMidRun === true ||
+    ai.liveStateUnavailable === true ||
+    ai.runStatus === 'cancelled' ||
+    signalAborted === true ||
+    ai.deliveryStatus === 'aborted_in_flight' ||
+    ai.deliveryStatus === 'cancelled_before_send' ||
+    hasAbortedPart
+  ) {
+    return { exitCode: 6, category: 'cancelled' };
+  }
+  if (ai.runStatus === 'partial') return { exitCode: 5, category: 'partial' };
+  if (ai.runStatus === 'failed') return { exitCode: 1, category: 'failed' };
+  if (ai.runStatus === 'completed' && ai.complete === false) {
+    return { exitCode: 4, category: 'incomplete_evidence' };
+  }
+  if (ai.runStatus === 'completed' && ai.complete === true) {
+    return { exitCode: 0, category: 'completed' };
+  }
+  return { exitCode: 1, category: 'failed' };
+}
+
+export function shouldWriteAiOutput(ai) {
+  if (!ai || typeof ai !== 'object') return false;
+  if (ai.blockedBeforeNetwork === true || ai.runStatus === 'blocked') return false;
+  if (ai.revokedMidRun === true || ai.liveStateUnavailable === true) return false;
+  return Array.isArray(ai.completedParts) && ai.completedParts.length > 0;
+}
+
+function normalizePath(p) {
+  if (typeof p !== 'string' || !p) return '';
+  return p.replace(/^(?:\.\/)+/, '').replace(/\/+/g, '/');
+}
+
+function isPathExcluded(rawPath, excludedList) {
+  const p = normalizePath(rawPath);
+  if (!p) return false;
+  if (ignored(p)) return true;
+  for (const rawEx of excludedList) {
+    const ex = normalizePath(rawEx);
+    if (!ex) continue;
+    if (p === ex) return true;
+    const prefix = ex.endsWith('/') ? ex : `${ex}/`;
+    if (p.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function readJsonFile(filePath, label) {
+  let raw;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch (err) {
+    const code = typeof err?.code === 'string' ? ` (${err.code})` : '';
+    throw new CliError(2, `Cannot read ${label} file${code}.`);
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    const locMatch = String(err?.message || '').match(
+      /\b(?:at position \d+(?: \(line \d+ column \d+\))?|line \d+ column \d+)\b/i,
+    );
+    const loc = locMatch ? ` (${locMatch[0]})` : '';
+    throw new CliError(2, `Invalid JSON in ${label} file${loc}.`);
+  }
+}
+
+function loadSelectionData(selectionPath) {
+  if (!selectionPath) return null;
+  const data = readJsonFile(selectionPath, '--selection');
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new CliError(2, '--selection file must contain a JSON object.');
+  }
+  for (const key of ['changedPaths', 'excludedPaths', 'approvedContexts', 'requestedSpans']) {
+    if (data[key] !== undefined && !Array.isArray(data[key])) {
+      throw new CliError(2, `--selection.${key} must be an array.`);
+    }
+  }
+  return data;
+}
+
+function loadRetryState(retryPath) {
+  if (!retryPath) return null;
+  const parsed = readJsonFile(retryPath, '--retry-from');
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CliError(2, '--retry-from file must contain a JSON object.');
+  }
+  const prevAi = typeof parsed.planId === 'string' && Array.isArray(parsed.partOutcomes) ? parsed : parsed.ai;
+  if (
+    !prevAi ||
+    typeof prevAi !== 'object' ||
+    Array.isArray(prevAi) ||
+    typeof prevAi.planId !== 'string' ||
+    !prevAi.planId.trim() ||
+    !Array.isArray(prevAi.partOutcomes) ||
+    prevAi.partOutcomes.length === 0
+  ) {
+    throw new CliError(2, '--retry-from file is missing valid AI planId or partOutcomes.');
+  }
+  if (
+    prevAi.revokedMidRun === true ||
+    prevAi.liveStateUnavailable === true ||
+    prevAi.blockedBeforeNetwork === true ||
+    prevAi.runStatus === 'blocked' ||
+    prevAi.planStatus !== 'ready'
+  ) {
+    throw new CliError(2, '--retry-from file holds a blocked, unready, or revoked run and cannot be reused.');
+  }
+  if (typeof prevAi.provider !== 'string' || typeof prevAi.model !== 'string') {
+    throw new CliError(2, '--retry-from file is missing provider or model.');
+  }
+  let normProvider;
+  let normModel;
+  try {
+    normProvider = providerName(prevAi.provider);
+    normModel = modelName(normProvider, prevAi.model);
+  } catch {
+    throw new CliError(2, '--retry-from file contains an invalid provider or model.');
+  }
+
+  const expectedTotal = prevAi.partOutcomes.length;
+  const seenParts = new Set();
+  for (const item of prevAi.partOutcomes) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new CliError(2, '--retry-from file contains an invalid partOutcomes entry.');
+    }
+    if (
+      !Number.isSafeInteger(item.part) ||
+      item.part < 1 ||
+      item.part > expectedTotal ||
+      seenParts.has(item.part)
+    ) {
+      throw new CliError(2, '--retry-from file contains invalid or duplicate part numbers.');
+    }
+    seenParts.add(item.part);
+    if (!Number.isSafeInteger(item.total) || item.total !== expectedTotal) {
+      throw new CliError(2, '--retry-from file contains mismatched part total.');
+    }
+    if (typeof item.planId !== 'string' || item.planId !== prevAi.planId) {
+      throw new CliError(2, '--retry-from file contains a part with mismatched planId.');
+    }
+    if (typeof item.deliveryStatus !== 'string' || !DELIVERY_STATUSES.includes(item.deliveryStatus)) {
+      throw new CliError(2, '--retry-from file contains an invalid part deliveryStatus.');
+    }
+    if (typeof item.provider !== 'string' || typeof item.model !== 'string') {
+      throw new CliError(2, '--retry-from file contains a part missing provider or model.');
+    }
+    let itemProvider;
+    let itemModel;
+    try {
+      itemProvider = providerName(item.provider);
+      itemModel = modelName(itemProvider, item.model);
+    } catch {
+      throw new CliError(2, '--retry-from file contains an invalid part provider or model.');
+    }
+    if (itemProvider !== normProvider || itemModel !== normModel) {
+      throw new CliError(2, '--retry-from file mixes providers or models across parts.');
+    }
+    if (
+      item.deliveryStatus === 'completed_valid' &&
+      (typeof item.packetHash !== 'string' ||
+        !item.packetHash.trim() ||
+        !Array.isArray(item.issues) ||
+        typeof item.summary !== 'string' ||
+        typeof item.impact !== 'string')
+    ) {
+      throw new CliError(2, '--retry-from file contains an incomplete completed_valid part.');
+    }
+  }
+  if (seenParts.size !== expectedTotal) {
+    throw new CliError(2, '--retry-from file is missing partOutcomes entries.');
+  }
+  assertCompletedPartsMatch(prevAi);
+  return prevAi;
+}
+
+function assertCompletedPartsMatch(prevAi) {
+  const expectedCompleted = prevAi.partOutcomes
+    .filter((item) => item.deliveryStatus === 'completed_valid')
+    .map((item) => item.part)
+    .sort((a, b) => a - b);
+  if (!Array.isArray(prevAi.completedParts) || prevAi.completedParts.length !== expectedCompleted.length) {
+    throw new CliError(2, '--retry-from file has completedParts inconsistent with partOutcomes.');
+  }
+  const actualCompleted = [...prevAi.completedParts];
+  if (actualCompleted.some((p) => !Number.isSafeInteger(p))) {
+    throw new CliError(2, '--retry-from file contains invalid completedParts.');
+  }
+  actualCompleted.sort((a, b) => a - b);
+  for (let i = 0; i < expectedCompleted.length; i++) {
+    if (actualCompleted[i] !== expectedCompleted[i]) {
+      throw new CliError(2, '--retry-from file has completedParts inconsistent with partOutcomes.');
+    }
+  }
+}
+
+function validateRetryAgainstPlan(prevAi, freshPlan) {
+  if (prevAi.partOutcomes.length !== freshPlan.packets.length) {
+    throw new CliError(2, '--retry-from file packet count does not match the current plan.');
+  }
+  let sanitizedPackets;
+  try {
+    sanitizedPackets = freshPlan.packets.map((pkt) => sanitizeOutgoingPacket(pkt, freshPlan.limits));
+  } catch {
+    return;
+  }
+  const expectedHashes = sanitizedPackets.map((pkt) => packetHash(pkt));
+  assertCompletedPartsMatch(prevAi);
+
+  for (const item of prevAi.partOutcomes) {
+    const idx = item.part - 1;
+    const pkt = sanitizedPackets[idx];
+    const expectedHash = expectedHashes[idx];
+    if (item.deliveryStatus === 'completed_valid') {
+      if (item.packetHash !== expectedHash) {
+        throw new CliError(2, '--retry-from file contains a completed part with mismatched packetHash.');
+      }
+      let recheck;
+      try {
+        const rawCached = JSON.stringify({
+          planId: freshPlan.planId,
+          part: pkt.part,
+          summary: item.summary || 'Verified cached result',
+          impact: item.impact || 'Unchanged packet scope',
+          findings: item.issues,
+        });
+        recheck = verifyPacketReview(rawCached, pkt, {
+          expectedPlanId: freshPlan.planId,
+          expectedPart: pkt.part,
+          allPackets: sanitizedPackets,
+        });
+      } catch {
+        throw new CliError(2, '--retry-from file contains tampered or invalid cached findings.');
+      }
+      if (recheck.deliveryStatus !== 'completed_valid' || recheck.issues.length !== item.issues.length) {
+        throw new CliError(2, '--retry-from file contains tampered or invalid cached findings.');
+      }
+    } else if (
+      item.packetHash !== null &&
+      item.packetHash !== undefined &&
+      item.packetHash !== expectedHash
+    ) {
+      throw new CliError(2, '--retry-from file contains a part with mismatched packetHash.');
+    }
+  }
+}
+
+function parseNumericLimit(raw) {
+  if (raw === undefined) return undefined;
+  const trimmed = String(raw).trim();
+  return trimmed ? Number(trimmed) : NaN;
+}
+
+function buildSelection(targetModel, targetTask, cliFiles, cliExcludes, approveSpecs, selectionData) {
+  const changedPaths = cliFiles.length
+    ? [...cliFiles]
+    : Array.isArray(selectionData?.changedPaths)
+      ? [...selectionData.changedPaths]
+      : targetModel.files.map((f) => f.path);
+
+  const excludedPaths = [
+    ...(Array.isArray(selectionData?.excludedPaths) ? selectionData.excludedPaths : []),
+    ...cliExcludes,
+  ];
+  const approvedContexts = Array.isArray(selectionData?.approvedContexts)
+    ? [...selectionData.approvedContexts]
+    : [];
+  const requestedSpans = Array.isArray(selectionData?.requestedSpans)
+    ? [...selectionData.requestedSpans]
+    : [];
+
+  if (approveSpecs.length > 0) {
+    const collected = collectContext(targetModel, {
+      changedPaths,
+      excludedPaths,
+      trustedRulesSource: selectionData?.trustedRulesSource ?? null,
+      maxSitesPerEdge: selectionData?.maxSitesPerEdge,
+      task: targetTask,
+      taskLinks: selectionData?.taskLinks,
+    });
+    const nodesById = new Map((targetModel.nodes || []).map((n) => [n.id, n]));
+    const taskVer = computeTaskVersion(targetTask);
+
+    for (const spec of approveSpecs) {
+      if (spec.span) {
+        requestedSpans.push({ nodeId: spec.nodeId, side: spec.side, span: spec.span });
+      }
+      const node = nodesById.get(spec.nodeId);
+      const inferredPath = node?.path || (spec.nodeId.includes('::') ? spec.nodeId.split('::')[0] : '');
+      const excluded = inferredPath ? isPathExcluded(inferredPath, excludedPaths) : false;
+      const ext = !excluded && node ? extractSpanSource(node, spec.side, spec.span) : { ok: false };
+      if (ext.ok) {
+        approvedContexts.push({
+          id: makeSnippetId(node.id, spec.side, ext.span),
+          nodeId: node.id,
+          path: node.path,
+          side: spec.side,
+          span: ext.span,
+          sourceVersion: collected.sourceVersions[spec.side] ?? null,
+          contentHash: ext.contentHash,
+          taskVersion: taskVer,
+        });
+      } else {
+        approvedContexts.push({
+          id: spec.raw,
+          nodeId: spec.nodeId,
+          path: inferredPath || null,
+          side: spec.side,
+          span: spec.span,
+          sourceVersion: null,
+          contentHash: null,
+          taskVersion: taskVer,
+        });
+      }
+    }
+  }
+
+  const selection = {
+    changedPaths,
+    excludedPaths,
+    approvedContexts,
+    requestedSpans,
+  };
+  if (selectionData?.taskVersion !== undefined) selection.taskVersion = selectionData.taskVersion;
+  if (selectionData?.trustedRulesSource !== undefined) {
+    selection.trustedRulesSource = selectionData.trustedRulesSource;
+  }
+  if (selectionData?.maxSitesPerEdge !== undefined) {
+    selection.maxSitesPerEdge = selectionData.maxSitesPerEdge;
+  }
+  if (selectionData?.taskLinks !== undefined) selection.taskLinks = selectionData.taskLinks;
+  return selection;
+}
+
+export function formatPreviewText(preview, { showPackets = false } = {}) {
+  const { git, planId, planStatus, blockReason, limits, budget, summary, manifest, packets } = preview;
+  const lines = [];
+  const dirSuffix = git.dir ? ` | dir: ${git.dir}` : '';
+  lines.push(
+    `Git: base ${git.base} (${git.baseSha}) -> head ${git.head} (${git.headSha}) [${git.mode}]${dirSuffix}`,
+  );
+  lines.push(`Plan: ${planId} · status: ${planStatus}${blockReason ? ` · blockReason: ${blockReason}` : ''}`);
+
+  const selectedFiles = (manifest?.files || []).filter((f) => f.planStatus === 'planned');
+  const blockedFiles = (manifest?.files || []).filter((f) => f.planStatus === 'blocked');
+  const omittedFiles = (manifest?.files || []).filter((f) => f.planStatus === 'omitted');
+  lines.push(
+    `Files (selected): ${
+      selectedFiles.length
+        ? selectedFiles.map((f) => `${f.path} [part ${f.packetParts.join(',')}]`).join(', ')
+        : '(none)'
+    }`,
+  );
+  if (blockedFiles.length) {
+    lines.push(`Files (blocked): ${blockedFiles.map((f) => `${f.path} (${f.reason})`).join(', ')}`);
+  }
+
+  const plannedItems = (manifest?.items || []).filter((i) => i.planStatus === 'planned');
+  const omittedItems = (manifest?.items || []).filter((i) => i.planStatus === 'omitted');
+  const blockedItems = (manifest?.items || []).filter((i) => i.planStatus === 'blocked');
+
+  lines.push(`Approved context (${plannedItems.length}):`);
+  if (!plannedItems.length) {
+    lines.push('  (none)');
+  } else {
+    for (const item of plannedItems) {
+      const spanTxt = item.span ? `L${item.span.startLine}-L${item.span.endLine}` : 'L?-L?';
+      lines.push(
+        `  + ${item.id} (${item.kind}, ${item.side}, ${spanTxt}) [part ${item.packetParts.join(',')}]`,
+      );
+    }
+  }
+
+  lines.push('Excluded / Omitted / Uncovered:');
+  const uncoveredCount =
+    (git.skipped?.length || 0) +
+    omittedFiles.length +
+    omittedItems.length +
+    blockedItems.length +
+    (manifest?.rejectedApprovals?.length || 0);
+  if (uncoveredCount === 0) {
+    lines.push('  (none)');
+  } else {
+    for (const skippedPath of git.skipped || []) {
+      lines.push(`  - file ${skippedPath} (skipped_by_git)`);
+    }
+    for (const f of omittedFiles) {
+      lines.push(`  - file ${f.path} (${f.reason})`);
+    }
+    for (const item of omittedItems) {
+      const spanTxt = item.span ? `, L${item.span.startLine}-L${item.span.endLine}` : '';
+      const detail = item.missingDetail || item.approvalDetail;
+      lines.push(
+        `  - ${item.id} (${item.kind}, ${item.side || 'any'}${spanTxt}) -> ${item.reason}${detail ? `:${detail}` : ''}`,
+      );
+    }
+    for (const item of blockedItems) {
+      lines.push(`  - ${item.id} (blocked:${item.reason})`);
+    }
+    for (const rej of manifest?.rejectedApprovals || []) {
+      lines.push(`  - approval ${rej.id || rej.nodeId || rej.path || 'unknown'} (${rej.reason})`);
+    }
+  }
+
+  if (manifest?.crossPacketDependencies?.length) {
+    lines.push(
+      `Cross-packet dependencies (${manifest.crossPacketDependencies.length}): ${manifest.crossPacketDependencies
+        .map((d) => d.type)
+        .join(', ')}`,
+    );
+  }
+
+  const prod = summary?.entries?.product || { discovered: 0, planned: 0, omitted: 0, blocked: 0 };
+  const test = summary?.entries?.test || { discovered: 0, planned: 0, omitted: 0, blocked: 0 };
+  const snips = summary?.snippets || { discovered: 0, planned: 0, omitted: 0, blocked: 0 };
+  lines.push(
+    `Coverage: product ${prod.planned}/${prod.discovered} · test ${test.planned}/${test.discovered} · snippets ${snips.planned}/${snips.discovered} (omitted: ${snips.omitted}, blocked: ${snips.blocked})`,
+  );
+
+  const est = limits?.tokenEstimate || { estimatedInputTokens: 0, costStatus: 'unknown' };
+  lines.push(
+    `Packets: ${limits.plannedRequests}/${limits.maxRequests} (required: ${limits.requiredRequests} · ${budget.totalChars} chars / ${budget.totalBytes} bytes / ~${est.estimatedInputTokens} est. tokens, cost: ${est.costStatus})`,
+  );
+  for (const pb of budget?.packets || []) {
+    lines.push(
+      `  packet ${pb.part}: ${pb.chars} chars / ${pb.bytes} bytes / ~${pb.estimatedInputTokens} est. tokens`,
+    );
+  }
+
+  if (showPackets && packets.length > 0) {
+    lines.push('Instructions:');
+    lines.push(preview.instructions);
+    lines.push('Packets:');
+    lines.push(JSON.stringify(packets, null, 2));
+  } else {
+    lines.push('Hint: use --format json or --show-packets to inspect packet payloads on stdout.');
+  }
+
+  return lines.join('\n') + '\n';
+}
+
+function writeReportOutput(outPath, model, force) {
+  const json = JSON.stringify(model);
+  const result = /\.html$/i.test(outPath)
+    ? readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8').replace(
+        /<script id="model" type="application\/json">[\s\S]*?<\/script>/,
+        () => '<script id="model" type="application/json">' + json.replace(/</g, '\\u003c') + '</script>',
+      )
+    : json;
+  writeFileSync(outPath, result, { flag: force ? 'w' : 'wx', mode: 0o600 });
+}
+
+function writeAssessSummary(stdout, stderr, outLabel, model, task, skipped) {
+  stdout(
+    `${outLabel} · ${model.files.length} changed files · ${model.impacts.length} possible caller paths · ${model.stats.diagnostics.length} syntax diagnostics · ${skipped.length} excluded changes\n`,
+  );
+  const advice = assess(model, checklist(model, task), { viewed: [], results: {}, ai: model.ai });
+  stdout(advice.label + ' · ' + advice.reason + '\n');
+  for (const c of advice.cases) {
+    stdout(
+      '  ' +
+        c.row.requirementId +
+        ' · ' +
+        (c.scenario?.testId || c.row.text) +
+        ' · ' +
+        (c.before ?? '—') +
+        ' → ' +
+        (c.actual ?? '—') +
+        ' · ' +
+        c.reason +
+        '\n',
+    );
+  }
+  for (const item of advice.items.slice(0, 5)) {
+    stdout('  ' + (item.location || '') + ' · ' + item.title + ' · ' + item.action + '\n');
+  }
+  if (skipped.length) stderr('Outside analysis: ' + skipped.slice(0, 10).join(', ') + '\n');
+  if (!model.files.length) stderr('No supported changes. Check refs, scope and committed files.\n');
+}
+
+export async function runCli(argv, opts = {}) {
+  const cwd = opts.cwd || process.cwd();
+  const env = opts.env || process.env;
+  const signal = opts.signal;
+  const stdout = opts.stdout || ((s) => process.stdout.write(s));
+  const rawStderr = opts.stderr || ((s) => process.stderr.write(s));
+  const stderr = (text) => rawStderr(sanitizeCliText(text, env));
+  const fetcher = opts.fetcher;
+  const transport = opts.transport;
+
+  try {
+    const singleStrings = Object.fromEntries(
+      [
+        'base',
+        'head',
+        'task',
+        'checks',
+        'evidence',
+        'repository',
+        'repo',
+        'dir',
+        'title',
+        'pr',
+        'out',
+        'ai',
+        'model',
+        'models',
+        'max-requests',
+        'max-packet-chars',
+        'max-payload-bytes',
+        'selection',
+        'format',
+        'confirm-plan',
+        'retry-from',
+      ].map((k) => [k, { type: 'string' }]),
+    );
+    const multiStrings = Object.fromEntries(
+      ['file', 'exclude', 'approve-context'].map((k) => [k, { type: 'string', multiple: true }]),
+    );
+
+    let v;
+    try {
+      v = parseArgs({
+        args: argv,
+        options: {
+          ...singleStrings,
+          ...multiStrings,
+          'preview-ai': { type: 'boolean' },
+          'show-packets': { type: 'boolean' },
+          direct: { type: 'boolean' },
+          force: { type: 'boolean' },
+          help: { type: 'boolean', short: 'h' },
+        },
+      }).values;
+    } catch (err) {
+      throw new CliError(2, err.message);
+    }
+
+    if (v.help) {
+      stdout(USAGE + '\n');
+      return 0;
+    }
+
+    if (v.models !== undefined) {
+      if (Object.keys(v).length !== 1) throw new CliError(2, 'Use --models PROVIDER on its own.');
+      let prov;
+      try {
+        prov = providerName(v.models);
+      } catch (err) {
+        throw new CliError(2, err.message);
+      }
+      const models = await listModels(prov, { env, fetcher, signal });
+      stdout(models.length ? models.join('\n') + '\n' : '');
+      return 0;
+    }
+
+    const format = v.format ?? 'json';
+    if (format !== 'json' && format !== 'text') {
+      throw new CliError(2, 'Use --format json or --format text.');
+    }
+
+    const isPreview = Boolean(v['preview-ai']);
+    if (!v.ai && 'model' in v) {
+      throw new CliError(2, 'Choose --ai PROVIDER with --model ID.');
+    }
+    if (!v.ai && !isPreview && ('confirm-plan' in v || 'retry-from' in v)) {
+      throw new CliError(2, 'Use --confirm-plan / --retry-from with --ai PROVIDER --model ID.');
+    }
+    if (
+      !v.ai &&
+      !isPreview &&
+      ['max-requests', 'max-packet-chars', 'max-payload-bytes', 'show-packets'].some((k) => k in v)
+    ) {
+      throw new CliError(2, 'Choose --ai PROVIDER with --model ID, or use --preview-ai.');
+    }
+
+    let provider = null;
+    let chosen = null;
+    if (v.ai !== undefined) {
+      try {
+        provider = providerName(v.ai);
+        chosen = modelName(provider, v.model);
+      } catch (err) {
+        throw new CliError(2, err.message);
+      }
+    }
+
+    const outLabel = v.out || 'review.html';
+    if ((!isPreview || v.out !== undefined) && !/\.(html|json)$/i.test(outLabel)) {
+      throw new CliError(2, 'Use .html or .json');
+    }
+    const outPath = resolvePath(cwd, outLabel);
+
+    const approveSpecs = (v['approve-context'] || []).map(parseApproveContextSpec);
+    const selectionPath = v.selection ? resolvePath(cwd, v.selection) : null;
+    const selectionData = loadSelectionData(selectionPath);
+    const retryPath = v['retry-from'] ? resolvePath(cwd, v['retry-from']) : null;
+    const prevAi = provider && !isPreview ? loadRetryState(retryPath) : null;
+
+    if (!isPreview && !v.force && existsSync(outPath)) {
+      throw new CliError(2, 'Report exists. Choose a new --out or use --force.');
+    }
+
+    const repo = resolvePath(cwd, v.repo || '.');
+    const base = v.base || 'main';
+    const head = v.head || 'HEAD';
+    const taskPath = v.task ? resolvePath(cwd, v.task) : null;
+    let task = '';
+    if (taskPath) {
+      try {
+        task = readFileSync(taskPath, 'utf8');
+      } catch (err) {
+        const code = typeof err?.code === 'string' ? ` (${err.code})` : '';
+        throw new CliError(2, `Cannot read --task file${code}.`);
+      }
+    }
+
+    const cliFiles = v.file || [];
+    const cliExcludes = v.exclude || [];
+    const limits = {};
+    if (v['max-requests'] !== undefined) limits.maxRequests = parseNumericLimit(v['max-requests']);
+    if (v['max-packet-chars'] !== undefined) {
+      limits.maxPacketChars = parseNumericLimit(v['max-packet-chars']);
+    }
+    if (v['max-payload-bytes'] !== undefined) {
+      limits.maxPayloadBytes = parseNumericLimit(v['max-payload-bytes']);
+    }
+
+    const snap = snapshots(repo, base, head, v.dir, Boolean(v.direct));
+    const buildModel = (s, currentTask = task) => {
+      let checks = [];
+      if (v.checks) {
+        const checksData = readJsonFile(resolvePath(cwd, v.checks), '--checks');
+        try {
+          checks = validateChecks(checksData, s.headSha);
+        } catch (err) {
+          throw new CliError(2, err.message);
+        }
+      }
+      const m = analyze(s.base, s.head, {
+        title: v.title || 'Review ' + head,
+        repo: v.repository || basename(repo),
+        pr: v.pr,
+        task: currentTask,
+        base,
+        head,
+        baseSha: s.baseSha,
+        headSha: s.headSha,
+        dir: v.dir,
+        skipped: s.skipped,
+        checks,
+      });
+      if (v.evidence) {
+        const evData = readJsonFile(resolvePath(cwd, v.evidence), '--evidence');
+        try {
+          m.evidence = validateEvidence(evData, m);
+        } catch (err) {
+          throw new CliError(2, err.message);
+        }
+      }
+      return m;
+    };
+
+    const model = buildModel(snap);
+
+    if (!provider && !isPreview) {
+      writeReportOutput(outPath, model, Boolean(v.force));
+      writeAssessSummary(stdout, stderr, outLabel, model, task, snap.skipped);
+      return 0;
+    }
+
+    const selection = buildSelection(model, task, cliFiles, cliExcludes, approveSpecs, selectionData);
+
+    if (isPreview) {
+      const plan = planReview(model, task, selection, limits);
+      const previewPayload = {
+        provider: provider || null,
+        model: chosen || null,
+        git: {
+          repo: model.metadata.repo,
+          base,
+          head,
+          baseSha: snap.baseSha,
+          headSha: snap.headSha,
+          mode: v.direct ? 'direct' : 'merge-base',
+          dir: v.dir || '',
+          skipped: snap.skipped,
+        },
+        ...plan,
+        instructions,
+      };
+      if (format === 'text') {
+        stdout(formatPreviewText(previewPayload, { showPackets: Boolean(v['show-packets']) }));
+      } else {
+        stdout(JSON.stringify(previewPayload, null, 2) + '\n');
+      }
+      return plan.planStatus === 'blocked' ? 3 : 0;
+    }
+
+    const getCurrentState = async () => {
+      const liveRange = resolveRange(repo, base, head, Boolean(v.direct));
+      const liveTask = taskPath ? readFileSync(taskPath, 'utf8') : '';
+      const liveSelectionData = selectionPath ? loadSelectionData(selectionPath) : null;
+      const rangeSame = liveRange.baseSha === snap.baseSha && liveRange.headSha === snap.headSha;
+      const taskSame = liveTask === task;
+      const selSame = JSON.stringify(liveSelectionData) === JSON.stringify(selectionData);
+      if (rangeSame && taskSame && selSame) {
+        return { report: model, task, selection, limits };
+      }
+      const liveSnap = snapshots(repo, base, head, v.dir, Boolean(v.direct));
+      const liveModel = buildModel(liveSnap, liveTask);
+      const liveSelection = buildSelection(
+        liveModel,
+        liveTask,
+        cliFiles,
+        cliExcludes,
+        approveSpecs,
+        liveSelectionData,
+      );
+      return { report: liveModel, task: liveTask, selection: liveSelection, limits };
+    };
+
+    const baseTransport = typeof transport === 'function' ? transport : generate;
+    const loggedTransport = async (prov, mod, pkt, runOpts) => {
+      stderr(sanitizeCliText(`${prov} · ${mod} · ${pkt.part}/${pkt.total}\n`, env));
+      return await baseTransport(prov, mod, pkt, runOpts);
+    };
+
+    const runOpts = {
+      report: model,
+      task,
+      selection,
+      limits,
+      expectedPlanId: v['confirm-plan'],
+      provider,
+      model: chosen,
+      transport: loggedTransport,
+      signal,
+      env,
+      fetcher,
+      getCurrentState,
+    };
+
+    if (prevAi) {
+      const prePlan = planReview(model, task, selection, limits);
+      const prevProv = providerName(prevAi.provider);
+      const prevMod = modelName(prevProv, prevAi.model);
+      if (
+        prePlan.planStatus === 'ready' &&
+        !prePlan.blockedBeforeNetwork &&
+        typeof v['confirm-plan'] === 'string' &&
+        v['confirm-plan'] === prePlan.planId &&
+        prevAi.planId === prePlan.planId &&
+        prevProv === provider &&
+        prevMod === chosen
+      ) {
+        validateRetryAgainstPlan(prevAi, prePlan);
+      }
+    }
+
+    const ai = prevAi ? await retryPlannedReview(prevAi, runOpts) : await runPlannedReview(runOpts);
+    const { exitCode, category } = classifyCliOutcome(ai, {
+      signalAborted: Boolean(signal?.aborted),
+    });
+
+    if (shouldWriteAiOutput(ai)) {
+      model.ai = ai;
+      writeReportOutput(outPath, model, Boolean(v.force));
+      writeAssessSummary(stdout, stderr, outLabel, model, task, snap.skipped);
+      if (exitCode !== 0) {
+        const reasons =
+          Array.isArray(ai.incompleteReasons) && ai.incompleteReasons.length
+            ? ` · reasons=${ai.incompleteReasons.join(',')}`
+            : '';
+        stderr(
+          sanitizeCliText(
+            `DiffFox [${category}]: plan=${ai.planId} · runStatus=${ai.runStatus} · deliveryStatus=${ai.deliveryStatus} · completed=${ai.completedParts.length}/${ai.partOutcomes.length}${reasons}\n`,
+            env,
+          ),
+        );
+      }
+      return exitCode;
+    }
+
+    const detail =
+      ai.blockReason ||
+      (ai.revokedMidRun ? 'revoked_mid_run' : '') ||
+      (ai.liveStateUnavailable ? 'live_state_unavailable' : '') ||
+      ai.deliveryStatus;
+    const nextHint = ai.nextPlan?.planId ? ` · confirm=${ai.nextPlan.planId}` : '';
+    const errCodes = (ai.partOutcomes || [])
+      .map((p) => p.errorCode)
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(',');
+    const errHint = errCodes ? ` · codes=${errCodes}` : '';
+    const errMsg = (ai.partOutcomes || []).map((p) => p.error).find(Boolean);
+    stderr(
+      sanitizeCliText(
+        `DiffFox [${category}]: plan=${ai.planId} · runStatus=${ai.runStatus} · reason=${detail}${errHint}${nextHint}${errMsg ? ' · ' + errMsg : ''}\n`,
+        env,
+      ),
+    );
+    return exitCode;
+  } catch (err) {
+    let exitCode = 1;
+    if (err instanceof CliError) {
+      exitCode = err.exitCode;
+    } else if (
+      err?.code === 'EEXIST' ||
+      err?.code === 'git_missing_object' ||
+      err?.code === 'git_error' ||
+      err?.code === 'cli_error' ||
+      String(err?.code || '').startsWith('ERR_PARSE_ARGS_')
+    ) {
+      exitCode = 2;
+    }
+    const rawMsg =
+      err?.code === 'EEXIST'
+        ? 'Report exists. Choose a new --out or use --force.'
+        : err?.message || 'Unknown error';
+    stderr(sanitizeCliText(`DiffFox: ${rawMsg}\n`, env));
+    return exitCode;
+  }
+}

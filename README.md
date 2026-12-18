@@ -71,14 +71,22 @@ Start DiffFox from a trusted checkout with `npm ci` and `npm start`. Open [the l
 2. Enter the task and choose changed files under **Phạm vi review**. **Xem trước** lets you inspect each part before sending. **Chạy AI review** sends one request per part. You can stop future requests or retry the failed part. Requests already sent may incur charges. Only a complete run replaces previous results.
 3. Verify the quotes and reasoning in **Xem đề xuất**. Medium and high severity findings require human review. Low severity suggestions are optional. A human-confirmed failure remains a blocker across reruns in the same review. Editing the task invalidates earlier model output. The model cannot check off tasks, claim test results or approve the PR.
 
-List models or run the same flow against Git with an explicit provider and model. Replace the example ID with one from your own installation. Remove `--preview-ai` to make the calls and write the report. CLI reviews all included changes, with an initial limit of five requests. Use `--dir` or set `--max-requests N` after reviewing the plan. If you use a local env file, pass `--env-file=.env` immediately after `node`.
+List models or inspect scope offline first with `--preview-ai` (no API key, no network calls, and no Git remote fetches). Preview defaults to `--format json` (or use `--format text` and `--show-packets` to inspect approved payloads on `stdout`). Limit changed files with `--file`, exclude paths with `--exclude` (always wins), approve specific caller/callee snippets with `--approve-context "<nodeId>#(old|current)[:L<start>-L<end>]"`, or pass `--selection file.json` and `--max-requests` / `--max-packet-chars` / `--max-payload-bytes`. To send, use the **exact same scope** and pass the full `planId` from preview to `--confirm-plan`:
 
 ```sh
 node bin/difffox.mjs --models ollama
 node bin/difffox.mjs --repo ../project --base main --head HEAD \
-  --task task.md --ai ollama --model qwen2.5-coder:7b \
-  --preview-ai --out review.html
+  --task task.md --exclude secrets/ \
+  --approve-context "billing.ts::renewPlan#current:L2-L5" \
+  --preview-ai --format text
+node bin/difffox.mjs --repo ../project --base main --head HEAD \
+  --task task.md --exclude secrets/ \
+  --approve-context "billing.ts::renewPlan#current:L2-L5" \
+  --ai ollama --model qwen2.5-coder:7b \
+  --confirm-plan plan:sha256:9f8e7d6c5b4a3210 --out review.html
 ```
+
+Partial/shallow clones must fetch commits and blobs locally first (DiffFox blocks Git lazy-fetch). Use `--retry-from review.json` to reuse verified packet results from a partial or interrupted run when the `planId`, `provider` and `model` still match. Exit codes: `0` ok, `1` failed/IO, `2` CLI/Git/retry error, `3` blocked before network, `4` completed with incomplete evidence, `5` partial failure (`--out` kept for completed parts), `6` cancelled/revoked mid-run. If you use a local env file, pass `--env-file=.env` immediately after `node`.
 
 The static site and portable HTML also offer **Dùng thủ công**. Copy the prompt to an approved AI tool, then paste each JSON response. The provider and model for manual imports are self-reported. For automated use from a trusted HTTPS viewer, run `npm start -- --pair https://your-viewer.example`. For a trusted local HTML file use `npm start -- --pair file`. Paste only the temporary pairing code into DiffFox. Pairing grants access to the configured providers for the life of the local server. Keep the code private. Stop the server to revoke it. Some browsers block local requests, in which case use the local UI directly.
 
