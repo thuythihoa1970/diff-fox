@@ -12,6 +12,12 @@ import { DELIVERY_STATUSES, computeTaskVersion, planReview } from './plan.mjs';
 import { generate, listModels } from './providers.mjs';
 import { checklist } from './review.mjs';
 import { packetHash, retryPlannedReview, runPlannedReview, sanitizeOutgoingPacket } from './run.mjs';
+import {
+  FORBIDDEN_AI_EXPORT_KEYS,
+  collectEffectiveRevokedScope,
+  sanitizeAiForExport,
+} from './session.mjs';
+import { redactSecrets } from './shared.mjs';
 
 export const USAGE = `DiffFox 0.5 · local Git review for TypeScript and JavaScript
 difffox --repo ./project --base main --head HEAD --task task.md --out review.html
@@ -56,23 +62,10 @@ class CliError extends Error {
 }
 
 export function sanitizeCliText(text, env = {}) {
-  let msg = typeof text === 'string' ? text : String(text || '');
-  if (env && typeof env === 'object') {
-    for (const [key, val] of Object.entries(env)) {
-      if (typeof val !== 'string') continue;
-      if (!/(KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH|CREDENTIAL|COOKIE)/i.test(key)) continue;
-      const trimmed = val.trim();
-      if (trimmed.length >= 4) {
-        msg = msg.split(trimmed).join('[REDACTED]');
-      }
-    }
-  }
-  return msg
-    .replace(/sk-[A-Za-z0-9._-]{4,}/g, '[REDACTED]')
-    .replace(/AIza[A-Za-z0-9_-]{4,}/g, '[REDACTED]')
-    .replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [REDACTED]')
-    .replace(/CANARY_MOCK_KEY_[A-Za-z0-9_-]*/g, '[REDACTED]')
-    .replace(/CANARY_PAIRING_TOKEN_[A-Za-z0-9_-]*/g, '[REDACTED]');
+  return redactSecrets(typeof text === 'string' ? text : String(text || ''), {
+    env,
+    secretEnvOnly: true,
+  });
 }
 
 export function parseApproveContextSpec(spec) {
@@ -225,6 +218,24 @@ function loadRetryState(retryPath) {
     prevAi.planStatus !== 'ready'
   ) {
     throw new CliError(2, '--retry-from file holds a blocked, unready, or revoked run and cannot be reused.');
+  }
+  if (Array.isArray(parsed.session?.redactions) && parsed.session.redactions.length > 0) {
+    throw new CliError(2, '--retry-from file contains redacted history and cannot be reused (readOnlyHistory).');
+  }
+  if (prevAi.retryReusable === false || prevAi.verificationMode === 'readOnlyHistory') {
+    throw new CliError(2, '--retry-from file is marked readOnlyHistory and cannot be reused.');
+  }
+  if (
+    prevAi.manual === true ||
+    prevAi.deliveryStatus === 'imported_manual' ||
+    prevAi.deliveryStatus === 'copied_manual'
+  ) {
+    throw new CliError(2, '--retry-from file holds a manual review and cannot be reused for API retry.');
+  }
+  for (const forbidden of FORBIDDEN_AI_EXPORT_KEYS) {
+    if (Object.hasOwn(prevAi, forbidden) && prevAi[forbidden] !== undefined) {
+      throw new CliError(2, `--retry-from file contains forbidden field (${forbidden}).`);
+    }
   }
   if (typeof prevAi.provider !== 'string' || typeof prevAi.model !== 'string') {
     throw new CliError(2, '--retry-from file is missing provider or model.');
@@ -884,7 +895,7 @@ export async function runCli(argv, opts = {}) {
     });
 
     if (shouldWriteAiOutput(ai)) {
-      model.ai = ai;
+      model.ai = sanitizeAiForExport(ai, collectEffectiveRevokedScope({ ai }), { env });
       writeReportOutput(outPath, model, Boolean(v.force));
       writeAssessSummary(stdout, stderr, outLabel, model, task, snap.skipped);
       if (exitCode !== 0) {

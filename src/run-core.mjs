@@ -3,7 +3,7 @@ import { DEFAULT_LIMITS, DELIVERY_STATUSES, planReview } from './plan.mjs';
 import { contentHash } from './context.mjs';
 import { combinePlannedReview, instructions, verifyPacketReview } from './ai.mjs';
 import { modelName, providerName } from './models.mjs';
-import { utf8ByteLength } from './shared.mjs';
+import { redactSecrets, utf8ByteLength } from './shared.mjs';
 
 export const ALLOWED_PACKET_KEYS = Object.freeze(['part', 'total', 'requirements', 'files', 'context']);
 
@@ -223,22 +223,8 @@ export function makeExecutionKey(planId, provider, model) {
 }
 
 function sanitizeErrorMessage(err, env = {}) {
-  let msg = typeof err?.message === 'string' ? err.message : String(err || 'Lỗi không xác định.');
-  if (env && typeof env === 'object') {
-    for (const val of Object.values(env)) {
-      if (typeof val !== 'string') continue;
-      const trimmed = val.trim();
-      if (trimmed.length >= 4) {
-        msg = msg.split(trimmed).join('[REDACTED]');
-      }
-    }
-  }
-  msg = msg
-    .replace(/sk-[A-Za-z0-9._-]{4,}/g, '[REDACTED]')
-    .replace(/AIza[A-Za-z0-9_-]{4,}/g, '[REDACTED]')
-    .replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [REDACTED]')
-    .replace(/CANARY_MOCK_KEY_[A-Za-z0-9_-]*/g, '[REDACTED]')
-    .replace(/CANARY_PAIRING_TOKEN_[A-Za-z0-9_-]*/g, '[REDACTED]');
+  const raw = typeof err?.message === 'string' ? err.message : String(err || 'Lỗi không xác định.');
+  const msg = redactSecrets(raw, { env, redactLocalPaths: true });
   return (
     msg
       .replace(/[\r\n]+/g, ' ')
@@ -273,6 +259,7 @@ function buildCancelledOutcome(plan, pkt, hash, providerId, modelId, error = nul
     model: modelId,
     packetHash: hash,
     deliveryStatus: 'cancelled_before_send',
+    providerState: 'not_called',
     attempted: 0,
     valid: 0,
     rejected: 0,
@@ -371,6 +358,43 @@ export async function executePlannedReview({
       ? previousResult.planId
       : null;
 
+  const priorDisclosures = [];
+  if (previousResult && typeof previousResult === 'object') {
+    const rawPrior = Array.isArray(previousResult.allSentDisclosures)
+      ? previousResult.allSentDisclosures
+      : Array.isArray(previousResult.sentDisclosure)
+        ? previousResult.sentDisclosure
+        : [];
+    for (const d of rawPrior) {
+      if (!d || typeof d !== 'object') continue;
+      priorDisclosures.push({
+        ...d,
+        files: Array.isArray(d.files) ? d.files.map((f) => ({ ...f })) : [],
+        context: Array.isArray(d.context)
+          ? d.context.map((c) => ({ ...c, span: c.span ? { ...c.span } : { startLine: 1, endLine: 1 } }))
+          : [],
+      });
+    }
+  }
+  const attachDisclosures = (combined, sentDisclosure = [], reusedDisclosures = []) => {
+    const cloneList = (arr) =>
+      arr.map((d) => ({
+        ...d,
+        files: Array.isArray(d.files) ? d.files.map((f) => ({ ...f })) : [],
+        context: Array.isArray(d.context)
+          ? d.context.map((c) => ({ ...c, span: c.span ? { ...c.span } : { startLine: 1, endLine: 1 } }))
+          : [],
+      }));
+    const sent = cloneList(sentDisclosure);
+    const reused = cloneList(reusedDisclosures);
+    const prior = cloneList(priorDisclosures);
+    combined.sentDisclosure = sent;
+    combined.reusedDisclosures = reused;
+    combined.priorSessionDisclosures = prior;
+    combined.allSentDisclosures = [...prior, ...sent];
+    return combined;
+  };
+
   let invalidatedPreviousPlan = null;
   if (isRetry && prevPlanId && prevPlanId !== freshPlan.planId) {
     invalidatedPreviousPlan = {
@@ -383,75 +407,85 @@ export async function executePlannedReview({
 
   // Unified fail-closed gate for both runPlannedReview and retryPlannedReview.
   if (freshPlan.planStatus !== 'ready' || freshPlan.blockedBeforeNetwork) {
-    return combinePlannedReview(freshPlan, [], {
-      provider: providerId,
-      model: modelId,
-      task,
-      executionKey,
-      blockReason: freshPlan.blockReason || 'blocked',
-      invalidatedPreviousPlan,
-      nextPlan: null,
-    });
+    return attachDisclosures(
+      combinePlannedReview(freshPlan, [], {
+        provider: providerId,
+        model: modelId,
+        task,
+        executionKey,
+        blockReason: freshPlan.blockReason || 'blocked',
+        invalidatedPreviousPlan,
+        nextPlan: null,
+      }),
+    );
   }
 
   const prevAuthorized = isRetry && isAuthorizedPreviousResult(previousResult);
 
   if (typeof expectedPlanId !== 'string' || !expectedPlanId.trim()) {
-    return combinePlannedReview(freshPlan, [], {
-      provider: providerId,
-      model: modelId,
-      task,
-      executionKey,
-      blockReason: 'plan_confirmation_required',
-      invalidatedPreviousPlan,
-      nextPlan: freshPlan,
-    });
+    return attachDisclosures(
+      combinePlannedReview(freshPlan, [], {
+        provider: providerId,
+        model: modelId,
+        task,
+        executionKey,
+        blockReason: 'plan_confirmation_required',
+        invalidatedPreviousPlan,
+        nextPlan: freshPlan,
+      }),
+    );
   }
 
   if (freshPlan.planId !== expectedPlanId) {
-    return combinePlannedReview(freshPlan, [], {
-      provider: providerId,
-      model: modelId,
-      task,
-      executionKey,
-      blockReason: 'plan_changed_reconfirmation_required',
-      invalidatedPreviousPlan: {
-        planId: prevPlanId ?? expectedPlanId,
-        provider: previousResult?.provider ?? null,
-        model: previousResult?.model ?? null,
-        reason: 'plan_changed_reconfirmation_required',
-      },
-      nextPlan: freshPlan,
-    });
+    return attachDisclosures(
+      combinePlannedReview(freshPlan, [], {
+        provider: providerId,
+        model: modelId,
+        task,
+        executionKey,
+        blockReason: 'plan_changed_reconfirmation_required',
+        invalidatedPreviousPlan: {
+          planId: prevPlanId ?? expectedPlanId,
+          provider: previousResult?.provider ?? null,
+          model: previousResult?.model ?? null,
+          reason: 'plan_changed_reconfirmation_required',
+        },
+        nextPlan: freshPlan,
+      }),
+    );
   }
 
   if (requireExecutionKey && (typeof expectedExecutionKey !== 'string' || !expectedExecutionKey.trim())) {
-    return combinePlannedReview(freshPlan, [], {
-      provider: providerId,
-      model: modelId,
-      task,
-      executionKey,
-      blockReason: 'plan_confirmation_required',
-      invalidatedPreviousPlan,
-      nextPlan: freshPlan,
-    });
+    return attachDisclosures(
+      combinePlannedReview(freshPlan, [], {
+        provider: providerId,
+        model: modelId,
+        task,
+        executionKey,
+        blockReason: 'plan_confirmation_required',
+        invalidatedPreviousPlan,
+        nextPlan: freshPlan,
+      }),
+    );
   }
 
   if (expectedExecutionKey !== undefined && expectedExecutionKey !== null && expectedExecutionKey !== executionKey) {
-    return combinePlannedReview(freshPlan, [], {
-      provider: providerId,
-      model: modelId,
-      task,
-      executionKey,
-      blockReason: 'provider_or_model_changed',
-      invalidatedPreviousPlan: {
-        planId: prevPlanId ?? expectedPlanId,
-        provider: previousResult?.provider ?? null,
-        model: previousResult?.model ?? null,
-        reason: 'provider_or_model_changed',
-      },
-      nextPlan: freshPlan,
-    });
+    return attachDisclosures(
+      combinePlannedReview(freshPlan, [], {
+        provider: providerId,
+        model: modelId,
+        task,
+        executionKey,
+        blockReason: 'provider_or_model_changed',
+        invalidatedPreviousPlan: {
+          planId: prevPlanId ?? expectedPlanId,
+          provider: previousResult?.provider ?? null,
+          model: previousResult?.model ?? null,
+          reason: 'provider_or_model_changed',
+        },
+        nextPlan: freshPlan,
+      }),
+    );
   }
 
   // Prevent mixing outputs from two providers/models sharing the same planId on retry.
@@ -468,20 +502,22 @@ export async function executePlannedReview({
         sameSource = false;
       }
       if (!sameSource) {
-        return combinePlannedReview(freshPlan, [], {
-          provider: providerId,
-          model: modelId,
-          task,
-          executionKey,
-          blockReason: 'provider_or_model_changed',
-          invalidatedPreviousPlan: {
-            planId: prevPlanId,
-            provider: previousResult.provider ?? null,
-            model: previousResult.model ?? null,
-            reason: 'provider_or_model_changed',
-          },
-          nextPlan: freshPlan,
-        });
+        return attachDisclosures(
+          combinePlannedReview(freshPlan, [], {
+            provider: providerId,
+            model: modelId,
+            task,
+            executionKey,
+            blockReason: 'provider_or_model_changed',
+            invalidatedPreviousPlan: {
+              planId: prevPlanId,
+              provider: previousResult.provider ?? null,
+              model: previousResult.model ?? null,
+              reason: 'provider_or_model_changed',
+            },
+            nextPlan: freshPlan,
+          }),
+        );
       }
     } else if (prevPlanId && prevPlanId !== freshPlan.planId) {
       invalidatedPreviousPlan = {
@@ -503,15 +539,17 @@ export async function executePlannedReview({
       pktHashes.push(contentHash(JSON.stringify(clean)));
     }
   } catch (err) {
-    return combinePlannedReview(freshPlan, [], {
-      provider: providerId,
-      model: modelId,
-      task,
-      executionKey,
-      blockReason: err?.code || 'invalid_packet',
-      invalidatedPreviousPlan,
-      nextPlan: null,
-    });
+    return attachDisclosures(
+      combinePlannedReview(freshPlan, [], {
+        provider: providerId,
+        model: modelId,
+        task,
+        executionKey,
+        blockReason: err?.code || 'invalid_packet',
+        invalidatedPreviousPlan,
+        nextPlan: null,
+      }),
+    );
   }
 
   const reusableByPart = new Map();
@@ -525,6 +563,7 @@ export async function executePlannedReview({
           ...structuredClone(prevPart),
           provider: providerId,
           model: modelId,
+          providerState: 'called',
           reused: true,
         });
       }
@@ -624,7 +663,27 @@ export async function executePlannedReview({
   };
 
   const outcomes = [];
+  const runDisclosures = [];
+  const reusedDisclosures = [];
   const pushOutcome = (outcome, meta = null) => {
+    const rec = !outcome?.reused ? runDisclosures.find((d) => d.part === outcome.part) : null;
+    if (rec) {
+      const pState =
+        meta?.providerState && ['not_called', 'called', 'unknown'].includes(meta.providerState)
+          ? meta.providerState
+          : outcome.providerState || 'unknown';
+      rec.deliveryStatus = outcome.deliveryStatus;
+      rec.errorCode = outcome.errorCode ?? null;
+      rec.providerState = pState;
+      rec.providerCalled = pState === 'called' ? true : pState === 'not_called' ? false : null;
+      rec.localServerRejected = Boolean(meta?.localServerRejected || outcome.deliveryStatus === 'not_sent');
+      rec.providerDelivery =
+        pState === 'not_called'
+          ? 'not_sent_to_provider'
+          : pState === 'unknown'
+            ? 'unknown'
+            : outcome.deliveryStatus;
+    }
     outcomes.push(outcome);
     onPacketSettled?.(outcome, meta);
   };
@@ -658,13 +717,17 @@ export async function executePlannedReview({
 
   if (signal?.aborted) {
     markRemainingCancelled(0, 'Đã dừng review trước khi gửi.', 'cancelled_before_send');
-    return combinePlannedReview(freshPlan, outcomes, {
-      provider: providerId,
-      model: modelId,
-      task,
-      executionKey,
-      invalidatedPreviousPlan,
-    });
+    return attachDisclosures(
+      combinePlannedReview(freshPlan, outcomes, {
+        provider: providerId,
+        model: modelId,
+        task,
+        executionKey,
+        invalidatedPreviousPlan,
+      }),
+      runDisclosures,
+      reusedDisclosures,
+    );
   }
 
   for (let i = 0; i < sanitizedPackets.length; i++) {
@@ -692,9 +755,83 @@ export async function executePlannedReview({
 
     const cached = reusableByPart.get(pkt.part);
     if (cached) {
+      const priorMatch = [...priorDisclosures]
+        .reverse()
+        .find(
+          (d) =>
+            d.planId === freshPlan.planId &&
+            d.part === pkt.part &&
+            d.packetHash === hash &&
+            (d.providerState === 'called' || d.deliveryStatus === 'completed_valid'),
+        );
+      reusedDisclosures.push(
+        priorMatch
+          ? {
+              ...priorMatch,
+              files: priorMatch.files.map((f) => ({ ...f })),
+              context: priorMatch.context.map((c) => ({ ...c, span: { ...c.span } })),
+              reused: true,
+            }
+          : {
+              planId: freshPlan.planId,
+              provider: providerId,
+              model: modelId,
+              part: pkt.part,
+              total: pkt.total,
+              packetHash: hash,
+              files: (pkt.files || []).map((f) => ({
+                path: f.path,
+                oldCount: f.old?.length || 0,
+                currentCount: f.current?.length || 0,
+              })),
+              context: (pkt.context || []).map((c) => ({
+                id: c.id,
+                path: c.path,
+                side: c.side,
+                span: { ...c.span },
+              })),
+              providerState: 'called',
+              providerCalled: true,
+              providerDelivery: cached.deliveryStatus,
+              deliveryStatus: cached.deliveryStatus,
+              localServerRejected: false,
+              errorCode: null,
+              reused: true,
+            },
+      );
       pushOutcome(cached);
       continue;
     }
+
+    const pktJson = JSON.stringify(pkt);
+    runDisclosures.push({
+      part: pkt.part,
+      total: pkt.total,
+      planId: freshPlan.planId,
+      provider: providerId,
+      model: modelId,
+      packetHash: hash,
+      files: (pkt.files || []).map((f) => ({
+        path: f.path,
+        oldCount: f.old?.length || 0,
+        currentCount: f.current?.length || 0,
+      })),
+      context: (pkt.context || []).map((c) => ({
+        id: c.id,
+        path: c.path,
+        side: c.side,
+        span: { ...c.span },
+      })),
+      chars: pktJson.length,
+      bytes: utf8ByteLength(pktJson),
+      serverDispatched: true,
+      providerState: 'pending',
+      providerCalled: null,
+      providerDelivery: 'pending',
+      deliveryStatus: 'in_flight',
+      localServerRejected: false,
+      errorCode: null,
+    });
 
     onPacketDispatch?.({
       part: pkt.part,
@@ -742,6 +879,7 @@ export async function executePlannedReview({
           model: modelId,
           packetHash: hash,
           deliveryStatus,
+          providerState,
           attempted: 0,
           valid: 0,
           rejected: 0,
@@ -793,6 +931,7 @@ export async function executePlannedReview({
           model: modelId,
           packetHash: hash,
           deliveryStatus: 'aborted_in_flight',
+          providerState: 'called',
           attempted: 0,
           valid: 0,
           rejected: 0,
@@ -836,6 +975,7 @@ export async function executePlannedReview({
           model: modelId,
           packetHash: hash,
           deliveryStatus: 'sent_no_valid_result',
+          providerState: 'called',
           attempted: 0,
           valid: 0,
           rejected: 0,
@@ -866,6 +1006,7 @@ export async function executePlannedReview({
           model: modelId,
           packetHash: hash,
           deliveryStatus: 'sent_no_valid_result',
+          providerState: 'called',
           attempted: 0,
           valid: 0,
           rejected: 0,
@@ -900,6 +1041,7 @@ export async function executePlannedReview({
           model: modelId,
           packetHash: hash,
           deliveryStatus: verified.deliveryStatus,
+          providerState: 'called',
           attempted: verified.attempted,
           valid: verified.valid,
           rejected: verified.rejected,
@@ -941,6 +1083,7 @@ export async function executePlannedReview({
           model: modelId,
           packetHash: hash,
           deliveryStatus: 'sent_no_valid_result',
+          providerState: 'called',
           attempted: 0,
           valid: 0,
           rejected: 0,
@@ -963,17 +1106,21 @@ export async function executePlannedReview({
     }
   }
 
-  return combinePlannedReview(freshPlan, outcomes, {
-    provider: providerId,
-    model: modelId,
-    task,
-    executionKey,
-    revokedMidRun,
-    liveStateUnavailable,
-    liveStateError,
-    invalidatedPreviousPlan,
-    nextPlan: revokedMidRun ? revokedNextPlan : null,
-  });
+  return attachDisclosures(
+    combinePlannedReview(freshPlan, outcomes, {
+      provider: providerId,
+      model: modelId,
+      task,
+      executionKey,
+      revokedMidRun,
+      liveStateUnavailable,
+      liveStateError,
+      invalidatedPreviousPlan,
+      nextPlan: revokedMidRun ? revokedNextPlan : null,
+    }),
+    runDisclosures,
+    reusedDisclosures,
+  );
 }
 
 export async function runPlannedReview(options = {}) {

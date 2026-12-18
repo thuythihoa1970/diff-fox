@@ -75,7 +75,9 @@ Chọn **Ghi bằng chứng** ở tiêu chí chưa có test đính kèm. Ghi ng�
 
 ### Chuyển cho reviewer khác
 
-Chọn **Mở PR → Lưu JSON hiện tại**. Tệp chứa mã, task, dữ liệu CI, người kiểm tra, tham chiếu và vấn đề còn mở. Chỉ chọn kèm ghi chú riêng và bước tái hiện khi được phép chia sẻ. Markdown có lựa chọn ghi chú riêng biệt. Khi nhập lại, người nhận cần đối chiếu nguồn. Khi chuyển tiến độ v0.3 trong cùng trình duyệt, DiffFox giữ bản gốc làm bản sao lưu.
+Chọn **Mở PR → Lưu JSON hiện tại**. Hộp thoại liệt kê rõ các trường được đưa vào và phần bị loại trước khi xuất (`sessionSchema: 2`), gồm mã (trừ phạm vi đã thu hồi/loại trừ), task, dữ liệu CI, quyết định reviewer, vấn đề chưa đóng, trạng thái 5 nhóm của từng gói AI và `verificationScope` chỉ đọc. Khóa API, `Bearer`, mã ghép nối 36 ký tự, đường dẫn máy, `executionKey`/prompt/gói thô, xác nhận (`confirm = false`), bằng chứng (`proofs = {}`) và mã/ghi chú thuộc phạm vi đã thu hồi đều tự động bị khử hoặc lược (vẫn giữ lỗi chặn với nhãn trung tính). Chỉ kèm ghi chú riêng và bước tái hiện ngoài vùng thu hồi khi được chọn.
+
+Nhập tệp JSON chạy hoàn toàn ngoại tuyến (0 gọi mạng, 0 tự cấp quyền ngữ cảnh, từ chối quy tắc `HEAD` không tin cậy hoặc sai lệch `planId`/`packetHash`/trích dẫn mà giữ nguyên phiên đang mở). Phiên v0.5 đủ SHA và chưa lược mở ở trạng thái `verified`; báo cáo cũ v0.1–v0.4, báo cáo thiếu SHA hoặc đã lược mở ở chế độ `readOnlyHistory` kèm giới hạn xác minh và khóa thử lại (`--retry-from` cũng từ chối `readOnlyHistory` với mã thoát `2`). Khi chuyển tiến độ v0.3 trong cùng trình duyệt, DiffFox giữ bản gốc làm bản sao lưu.
 
 ## Chọn AI và model
 

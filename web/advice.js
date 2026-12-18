@@ -53,7 +53,7 @@ function card(item, i, nodes, model) {
   </article>`;
 }
 
-export function board(result, model, nodes, filter = 'all', page = 0, ai) {
+export function board(result, model, nodes, filter = 'all', page = 0, ai, importMeta = null) {
   const { counts: c, items, pending } = result;
   const groups = [
     ['all', 'Tất cả', items.length],
@@ -78,10 +78,14 @@ export function board(result, model, nodes, filter = 'all', page = 0, ai) {
   const scope = checks.length
     ? `${checks.filter((c) => c.status === 'passed').length}/${checks.length} test đạt · ${model.metadata.demo ? 'Dữ liệu chạy trên PR mẫu' : 'Kết quả từ báo cáo đính kèm'}`
     : 'Chưa có kết quả test đính kèm. DiffFox không tự chạy code của PR.';
+  const historyNotice =
+    !ai && importMeta?.mode === 'readOnlyHistory' && importMeta?.verificationLimits?.length
+      ? `<div class="ai-block-banner" role="status"><b>Lịch sử chỉ đọc</b><ul>${importMeta.verificationLimits.map((lim) => `<li>${h(lim)}</li>`).join('')}</ul></div>`
+      : '';
   return `<div class="board">
       <div class="row heading-${result.status}">${ico(verdictIcon[result.status], 22)}<strong>${result.label}</strong></div>
       <p>${h(counts(c)) || h(result.reason)}</p>
-      <small>${h(scope)}</small>${aiResult(ai, model.files.length)}
+      <small>${h(scope)}</small>${historyNotice}${aiResult(ai, model.files.length)}
       ${items.length ? `<div class="filter-bar">${groups.map(([v, t, k]) => btn('filter-advice', t + ' ' + k, '', filter === v ? 'selected' : '', `data-val="${v}" aria-pressed="${filter === v}"`)).join('')}</div>` : ''}
       <div class="proposals">${visible.map(({ item, i }) => card(item, i, nodes, model)).join('')}</div>${controls}
       ${pending.length ? `<div class="remaining"><h3>Việc cần làm trước khi merge</h3><ul>${pending.map((p) => '<li>' + h(p) + '</li>').join('')}</ul></div>` : ''}

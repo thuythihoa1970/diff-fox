@@ -5,6 +5,9 @@ import {
   preserveIssues,
   restoreIssues,
   restoreNotes,
+  describeExportPayload,
+  importSession,
+  mergeRevokedScope,
 } from '../src/session.mjs';
 import { dashboard, showEvidence, evidenceCode } from './evidence.js';
 import { changeTask } from '../src/decisions.mjs';
@@ -58,9 +61,11 @@ function newReview() {
     findings: {},
     ai: model.ai || null,
     retainedAI: [],
+    carried: [],
     evidence: model.evidence || null,
     proofs: {},
     testsFailed: false,
+    outside: false,
     task: meta.task || '',
     results: {},
     links: {},
@@ -69,6 +74,8 @@ function newReview() {
     viewed: [],
     summary: '',
     confirm: false,
+    revokedScope: { excludedPaths: [], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
+    importMeta: null,
   };
 }
 function updateTask(text) {
@@ -83,81 +90,29 @@ function refreshRows() {
   rows = checklist(model, review.task, review.links);
 }
 function load(input, fixture = input === initial && !!initial.metadata.demo) {
-  if (
-    input?.schema !== 1 ||
-    !input.metadata ||
-    !Array.isArray(input.nodes) ||
-    !Array.isArray(input.files) ||
-    !Array.isArray(input.impacts) ||
-    !Array.isArray(input.edges) ||
-    !Array.isArray(input.stats?.diagnostics)
-  )
-    throw new Error('Chọn báo cáo JSON được tạo bởi DiffFox 0.1 đến 0.4.');
-  const dict = new Map(input.nodes.map((n) => [n.id, n]));
-  if (
-    input.nodes.some(
-      (n) =>
-        !Object.hasOwn(states, n.state) ||
-        typeof n.name !== 'string' ||
-        typeof n.path !== 'string' ||
-        !(n.current || n.old),
-    ) ||
-    input.edges.some((e) => !Object.hasOwn(states, e.state) || !dict.has(e.from) || !dict.has(e.to)) ||
-    input.impacts.some(
-      (i) => !dict.has(i.id) || [...(i.old || []), ...(i.current || [])].some((id) => !dict.has(id)),
-    )
-  )
-    throw new Error('Đồ thị không hợp lệ.');
-  if (
-    input.files.some(
-      (f) => typeof f.path !== 'string' || !Number.isInteger(f.added) || !Number.isInteger(f.removed),
-    ) ||
-    input.nodes.some((n) =>
-      [n.old, n.current].some(
-        (v) => v && (!Number.isSafeInteger(v.line) || typeof v.code !== 'string' || !Array.isArray(v.steps)),
-      ),
-    ) ||
-    input.edges.some((e) => [e.current, e.old].some((v) => v && !Array.isArray(v))) ||
-    typeof (input.metadata.task ?? '') !== 'string' ||
-    !Array.isArray(input.metadata.skipped || [])
-  )
-    throw new Error('Định dạng báo cáo không được hỗ trợ.');
-  if (
-    input.metadata.checks != null &&
-    (!Array.isArray(input.metadata.checks) ||
-      input.metadata.checks.some(
-        (c) => !c || typeof c.name !== 'string' || !['passed', 'failed', 'pending'].includes(c.status),
-      ))
-  )
-    throw new Error('Dữ liệu test không hợp lệ.');
-  if (input.stats.contracts != null && !Array.isArray(input.stats.contracts))
-    throw new Error('Dữ liệu phân tích không hợp lệ.');
-  requirements(input.metadata.task || '');
-  if (input.evidence) input.evidence = validateEvidence(input.evidence, input);
-  if (input.ai) input.ai = importReview(input.ai, input, input.metadata.task || '');
-  restoreNotes(input.sharedNotes);
-  restoreIssues(input.openIssues);
-  if (
-    input.observations != null &&
-    (!Array.isArray(input.observations) ||
-      input.observations.some((o) => !o || typeof o.key !== 'string' || typeof o.reference !== 'string'))
-  )
-    throw new Error('Biên bản cũ không hợp lệ.');
-  const computed = findings(input);
-  signals = computed;
-  model = input;
-  meta = input.metadata;
-  nodes = dict;
-  const keys = sessionKeys(input);
-  key = keys.active;
-  review = newReview();
+  const imported = importSession(input);
+  const nextModel = imported.model;
+  const dict = new Map(nextModel.nodes.map((n) => [n.id, n]));
+  const computed = findings(nextModel);
+  const keys = sessionKeys(nextModel);
+  let nextReview = imported.review;
+  let nextTemp = false;
   try {
-    review = localReview(input, review, localStorage, keys);
+    nextReview = localReview(nextModel, nextReview, localStorage, keys);
   } catch {
     message('Không thể đọc tiến độ cũ. Bản lưu trước chưa bị thay đổi.');
-    temporary = true;
+    nextTemp = true;
   }
-  review.fixture = fixture;
+  if (fixture) nextReview.importMeta = null;
+  nextReview.fixture = fixture;
+  if (nextTemp) temporary = true;
+
+  signals = computed;
+  model = nextModel;
+  meta = nextModel.metadata;
+  nodes = dict;
+  key = keys.active;
+  review = nextReview;
   showAllCases = false;
   foldCases = false;
   refreshRows();
@@ -606,7 +561,12 @@ async function run(kind, button) {
         message('Đã nhập kết quả. Hãy kiểm tra nguồn từng lượt chạy.');
         return;
       }
-      if (dialog.open && button.isConnected) finish(report);
+      if (dialog.open && button.isConnected) {
+        finish(report);
+        if (review.importMeta?.mode === 'readOnlyHistory') {
+          message('Đã nhập ở chế độ lịch sử chỉ đọc. Hãy kiểm tra giới hạn xác minh.');
+        }
+      }
       return;
     }
     const paste = kind === 'paste';
@@ -761,7 +721,7 @@ function showAdvice(filter = 'all', page = 0) {
     : 'all';
   modal(
     'Đề xuất trước khi merge',
-    board(result, model, nodes, adviceFilter, page, review.ai),
+    board(result, model, nodes, adviceFilter, page, review.ai, review.importMeta),
     btn('dismiss', 'Quay lại review', '', 'outline') +
       btn('export', 'Tổng kết review', 'ClipboardCheck', 'primary'),
   );
@@ -916,7 +876,12 @@ document.addEventListener('click', async (e) => {
         report: model,
         task: review.task,
         existing: review.ai,
+        revokedScope: review.revokedScope,
         modal,
+        onRevoke: (scope) => {
+          mergeRevokedScope(review, scope);
+          save();
+        },
         apply: (ai) => {
           requirements(ai.task);
           updateTask(ai.task);
@@ -1027,13 +992,28 @@ document.addEventListener('click', async (e) => {
       close();
       load(initial);
       break;
-    case 'json-out':
+    case 'json-out': {
+      const renderExportDesc = (withNotes) => {
+        const desc = describeExportPayload(model, review, recommendation(), withNotes);
+        return `<p><b>Dữ liệu đưa vào tệp:</b></p><ul>${desc.included.map((x) => `<li>${h(x)}</li>`).join('')}</ul>
+          <p><b>Dữ liệu bị loại / khử tự động:</b></p><ul>${desc.excluded.map((x) => `<li>${h(x)}</li>`).join('')}</ul>
+          <small>${h(desc.redactedSummary)}</small>`;
+      };
       modal(
         'Xuất báo cáo JSON',
-        `<p>Tệp chứa mã nguồn, task, dữ liệu CI, thông tin biên bản và vấn đề chưa đóng. Người nhận cần tự xác minh lại. Chỉ chia sẻ với người có quyền xem.</p><label class="tick"><input id="share-json" type="checkbox">Kèm ghi chú riêng và các bước tái hiện của reviewer</label>`,
+        `<p>Tệp chứa mã nguồn (trừ vùng đã thu hồi), task, dữ liệu CI, trạng thái gói và vấn đề chưa đóng. Người nhận cần tự xác minh lại; nhập tệp không tự cấp quyền hay gọi mạng.</p>
+        <div id="json-export-summary">${renderExportDesc(false)}</div>
+        <label class="tick"><input id="share-json" type="checkbox">Kèm ghi chú riêng và các bước tái hiện của reviewer (ngoài vùng đã thu hồi)</label>`,
         btn('dismiss', 'Huỷ', '', 'outline') + btn('download-json', 'Lưu JSON', 'Download', 'primary'),
       );
+      if ($('#share-json')) {
+        $('#share-json').onchange = (ev) => {
+          const box = $('#json-export-summary');
+          if (box) box.innerHTML = renderExportDesc(Boolean(ev.target.checked));
+        };
+      }
       break;
+    }
     case 'download-json':
       saveAs(
         JSON.stringify(portable(model, review, recommendation(), $('#share-json').checked)),

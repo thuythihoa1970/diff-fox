@@ -25,6 +25,65 @@ export function taskLines(task) {
 export const ignored = (path) =>
   /(^|\/)(\.git|node_modules|dist|out|build|coverage|\.next|\.nuxt|vendor|\.cache)(\/|$)/.test(path);
 
+export function normalizeRelativePath(p) {
+  if (typeof p !== 'string' || !p) return '';
+  return p.replace(/^(?:\.\/)+/, '').replace(/\/+/g, '/');
+}
+
+const SECRET_ENV_KEY_RE = /(KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH|CREDENTIAL|COOKIE)/i;
+
+// Browser-safe secret and local path redactor for exports, logs, and error messages.
+export function redactSecrets(text, opts = {}) {
+  if (typeof text !== 'string') return text;
+  let out = text;
+  const literals = [];
+  if (Array.isArray(opts.secrets)) {
+    for (const s of opts.secrets) {
+      if (typeof s === 'string' && s.trim().length >= 4) literals.push(s.trim());
+    }
+  }
+  if (opts.env && typeof opts.env === 'object') {
+    const secretEnvOnly = Boolean(opts.secretEnvOnly);
+    for (const [k, val] of Object.entries(opts.env)) {
+      if (typeof val !== 'string') continue;
+      if (secretEnvOnly && !SECRET_ENV_KEY_RE.test(k)) continue;
+      const trimmed = val.trim();
+      if (trimmed.length >= 4) literals.push(trimmed);
+    }
+  }
+  if (literals.length > 0) {
+    for (const secret of [...new Set(literals)].sort((a, b) => b.length - a.length)) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  out = out
+    .replace(/sk-[A-Za-z0-9._-]{4,}/g, '[REDACTED]')
+    .replace(/AIza[A-Za-z0-9_-]{4,}/g, '[REDACTED]')
+    .replace(/gh[pousr]_[A-Za-z0-9_]{10,}/g, '[REDACTED]')
+    .replace(/Bearer\s+[^\s,;'"`]+/gi, 'Bearer [REDACTED]')
+    .replace(/X-DiffFox\s*[:=]\s*[^\s,;'"`]+/gi, 'X-DiffFox: [REDACTED]')
+    .replace(/(?<![a-fA-F0-9])[a-f0-9]{36}(?![a-fA-F0-9])/g, '[REDACTED]')
+    .replace(/CANARY_MOCK_KEY_[A-Za-z0-9_-]*/g, '[REDACTED]')
+    .replace(/CANARY_PAIRING_TOKEN_[A-Za-z0-9_-]*/g, '[REDACTED]');
+  if (opts.redactLocalPaths === true) {
+    out = out.replace(/(?:file:\/\/)?(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^\s'",;)}\]]+/g, '[LOCAL_PATH]');
+  }
+  return out;
+}
+
+export function redactDeep(value, opts = {}) {
+  if (typeof value === 'string') return redactSecrets(value, opts);
+  if (Array.isArray(value)) return value.map((item) => redactDeep(item, opts));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) out[k] = redactDeep(v, opts);
+    }
+    return out;
+  }
+  return value;
+}
+
 const utf8Encoder = new TextEncoder();
 
 export function utf8ByteLength(text) {

@@ -8,9 +8,12 @@ import {
   runPlannedReview,
   sanitizeOutgoingPacket,
 } from '../src/run-core.mjs';
-import { combinePlannedReview, verifyPacketReview } from '../src/ai.mjs';
+import { classifyPacketOutcomeState, combinePlannedReview, verifyPacketReview } from '../src/ai.mjs';
 import { modelName, providerName } from '../src/models.mjs';
+import { normalizeRevokedScope } from '../src/session.mjs';
 import { ignored, utf8ByteLength } from '../src/shared.mjs';
+
+export { classifyPacketOutcomeState };
 
 const MISSING_DETAIL_LABELS = Object.freeze({
   not_in_report_nodes: 'Không có nút nguồn trong báo cáo phân tích',
@@ -364,10 +367,20 @@ export function createAiSessionState({
   model = null,
   limits = {},
   existing = null,
+  revokedScope = null,
 } = {}) {
   const reportFiles = Array.isArray(report?.files) ? report.files : [];
   const initProvider = providerName(provider);
   const initModel = modelName(initProvider, model);
+  const seedRevoked = normalizeRevokedScope({
+    excludedPaths: [
+      ...(revokedScope?.excludedPaths || []),
+      ...(Array.isArray(existing?.selection?.excludedPaths) ? existing.selection.excludedPaths : []),
+    ],
+    revokedPaths: revokedScope?.revokedPaths || [],
+    revokedSnippetIds: revokedScope?.revokedSnippetIds || [],
+    revokedSpans: revokedScope?.revokedSpans || [],
+  });
 
   const rawPriorDisclosures = Array.isArray(existing?.allSentDisclosures)
     ? existing.allSentDisclosures
@@ -398,7 +411,7 @@ export function createAiSessionState({
     model: initModel,
     limits: normalizeLimits(limits),
     changedPaths: reportFiles.map((f) => f.path).filter((p) => typeof p === 'string' && !ignored(p)),
-    excludedPaths: [],
+    excludedPaths: [...seedRevoked.excludedPaths],
     approvedContexts: [],
     confirmedPlanId: null,
     confirmedExecutionKey: null,
@@ -406,8 +419,9 @@ export function createAiSessionState({
     manualParts: new Map(),
     copiedParts: new Set(),
     invalidatedManualPlanId: null,
-    revokedPaths: new Set(),
-    revokedSnippetIds: new Set(),
+    revokedPaths: new Set(seedRevoked.revokedPaths),
+    revokedSnippetIds: new Set(seedRevoked.revokedSnippetIds),
+    revokedSpans: seedRevoked.revokedSpans.map((sp) => ({ ...sp })),
     runSeq: initialRunSeq,
     latestAppliedRunToken: initialRunSeq,
     inFlightRun: null,
@@ -543,6 +557,25 @@ export function createAiSessionState({
     return recompute(true);
   }
 
+  function recordRevokedSnippet(entryOrId) {
+    const id = typeof entryOrId === 'string' ? entryOrId : entryOrId?.id;
+    if (typeof id === 'string' && id) state.revokedSnippetIds.add(id);
+    const entry =
+      typeof entryOrId === 'object' && entryOrId
+        ? entryOrId
+        : state.approvedContexts.find((a) => a.id === id) ||
+          state.plan?.manifest?.items?.find((i) => i.id === id);
+    if (entry?.span && Number.isSafeInteger(entry.span.startLine) && Number.isSafeInteger(entry.span.endLine)) {
+      state.revokedSpans.push({
+        path: entry.path || (entry.nodeId?.includes('::') ? entry.nodeId.split('::')[0] : null),
+        nodeId: entry.nodeId ?? null,
+        side: entry.side ?? null,
+        startLine: entry.span.startLine,
+        endLine: entry.span.endLine,
+      });
+    }
+  }
+
   function toggleExcludedPath(path, excluded) {
     if (typeof path !== 'string' || !path) return state.plan;
     const exSet = new Set(state.excludedPaths);
@@ -550,7 +583,7 @@ export function createAiSessionState({
       exSet.add(path);
       state.revokedPaths.add(path);
       const removedApprovals = state.approvedContexts.filter((a) => a.path === path);
-      for (const a of removedApprovals) state.revokedSnippetIds.add(a.id);
+      for (const a of removedApprovals) recordRevokedSnippet(a);
       state.approvedContexts = state.approvedContexts.filter((a) => a.path !== path);
     } else {
       exSet.delete(path);
@@ -570,7 +603,7 @@ export function createAiSessionState({
       state.approvedContexts = [...rest, entry];
     } else {
       if (state.approvedContexts.some((a) => a.id === snippetId)) {
-        state.revokedSnippetIds.add(snippetId);
+        recordRevokedSnippet(snippetId);
       }
       state.approvedContexts = state.approvedContexts.filter((a) => a.id !== snippetId);
     }
@@ -578,7 +611,7 @@ export function createAiSessionState({
   }
 
   function clearApprovedContexts() {
-    for (const a of state.approvedContexts) state.revokedSnippetIds.add(a.id);
+    for (const a of state.approvedContexts) recordRevokedSnippet(a);
     state.approvedContexts = [];
     return recompute(true);
   }
@@ -590,7 +623,7 @@ export function createAiSessionState({
     const nextTv = computeTaskVersion(str);
     state.task = str;
     if (prevTv !== nextTv && state.approvedContexts.length > 0) {
-      for (const a of state.approvedContexts) state.revokedSnippetIds.add(a.id);
+      for (const a of state.approvedContexts) recordRevokedSnippet(a);
       state.approvedContexts = [];
     }
     return recompute(true);
@@ -768,6 +801,7 @@ export function createAiSessionState({
       model: state.model,
       packetHash: packetHash(cleanPacket),
       deliveryStatus: 'imported_manual',
+      providerState: 'not_called',
       attempted: verified.attempted,
       valid: verified.valid,
       rejected: verified.rejected,
@@ -1078,6 +1112,13 @@ export function createAiSessionState({
       lastResult: state.lastResult,
     }),
     getSelection,
+    getRevokedScope: () =>
+      normalizeRevokedScope({
+        excludedPaths: state.excludedPaths,
+        revokedPaths: [...state.revokedPaths],
+        revokedSnippetIds: [...state.revokedSnippetIds],
+        revokedSpans: state.revokedSpans,
+      }),
     getExecutionKey: () => state.executionKey,
     getChangedFileRows,
     getContextRows,
