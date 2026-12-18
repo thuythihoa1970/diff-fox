@@ -369,6 +369,28 @@ export function createAiSessionState({
   const initProvider = providerName(provider);
   const initModel = modelName(initProvider, model);
 
+  const rawPriorDisclosures = Array.isArray(existing?.allSentDisclosures)
+    ? existing.allSentDisclosures
+    : Array.isArray(existing?.sentDisclosure)
+      ? existing.sentDisclosure
+      : [];
+  const seededDisclosures = rawPriorDisclosures
+    .filter((d) => d && typeof d === 'object')
+    .map((d) => ({
+      ...d,
+      files: Array.isArray(d.files) ? d.files.map((f) => ({ ...f })) : [],
+      context: Array.isArray(d.context)
+        ? d.context.map((c) => ({
+            ...c,
+            span: c.span ? { ...c.span } : { startLine: 1, endLine: 1 },
+          }))
+        : [],
+    }));
+  const initialRunSeq = seededDisclosures.reduce(
+    (maxTok, d) => (Number.isSafeInteger(d.runToken) && d.runToken > maxTok ? d.runToken : maxTok),
+    0,
+  );
+
   const state = {
     report,
     task: typeof task === 'string' ? task : '',
@@ -386,10 +408,10 @@ export function createAiSessionState({
     invalidatedManualPlanId: null,
     revokedPaths: new Set(),
     revokedSnippetIds: new Set(),
-    runSeq: 0,
-    latestAppliedRunToken: 0,
+    runSeq: initialRunSeq,
+    latestAppliedRunToken: initialRunSeq,
     inFlightRun: null,
-    sentDisclosures: [],
+    sentDisclosures: seededDisclosures,
     lastResult: existing || null,
     plan: null,
     collected: null,
@@ -778,7 +800,13 @@ export function createAiSessionState({
       executionKey: state.executionKey,
       manual: true,
     });
+    const myToken = ++state.runSeq;
+    state.latestAppliedRunToken = myToken;
+    combined.runToken = myToken;
     combined.sentDisclosure = [];
+    combined.reusedDisclosures = [];
+    combined.allSentDisclosures = getSentDisclosure();
+    combined.priorSessionDisclosures = getSentDisclosure().filter((d) => d.runToken !== myToken);
     state.lastResult = combined;
     return combined;
   }
@@ -819,7 +847,14 @@ export function createAiSessionState({
         signal,
         timeoutMs,
       };
-      return isRetry ? retryPlannedReview(previousResult, args) : runPlannedReview(args);
+      const blockedRes = isRetry
+        ? await retryPlannedReview(previousResult, args)
+        : await runPlannedReview(args);
+      blockedRes.sentDisclosure = [];
+      blockedRes.reusedDisclosures = [];
+      blockedRes.allSentDisclosures = getSentDisclosure();
+      blockedRes.priorSessionDisclosures = getSentDisclosure();
+      return blockedRes;
     }
 
     const myToken = ++state.runSeq;
@@ -941,9 +976,69 @@ export function createAiSessionState({
       const result = isRetry
         ? await retryPlannedReview(previousResult, runArgs)
         : await runPlannedReview(runArgs);
+      const reusedDisclosures = [];
+      for (const o of result.partOutcomes || []) {
+        if (!o?.reused) continue;
+        const match = [...state.sentDisclosures]
+          .reverse()
+          .find(
+            (d) =>
+              d.runToken !== myToken &&
+              d.planId === result.planId &&
+              d.part === o.part &&
+              d.packetHash === o.packetHash &&
+              (d.providerState === 'called' || d.deliveryStatus === 'completed_valid'),
+          );
+        if (match) {
+          reusedDisclosures.push({
+            ...match,
+            files: match.files.map((f) => ({ ...f })),
+            context: match.context.map((c) => ({ ...c, span: { ...c.span } })),
+            reused: true,
+            reusedFromRunToken: match.runToken,
+            reusedInRunToken: myToken,
+          });
+        } else {
+          const pkt = state.plan?.packets?.find((p) => p.part === o.part);
+          reusedDisclosures.push({
+            id: `${previousResult?.runToken ?? 'prev'}:${o.part}`,
+            runToken: previousResult?.runToken ?? null,
+            planId: result.planId,
+            executionKey: result.executionKey ?? null,
+            provider: result.provider,
+            model: result.model,
+            part: o.part,
+            total: o.total,
+            packetHash: o.packetHash ?? null,
+            files: (pkt?.files || []).map((f) => ({
+              path: f.path,
+              oldCount: f.old?.length || 0,
+              currentCount: f.current?.length || 0,
+            })),
+            context: (pkt?.context || []).map((c) => ({
+              id: c.id,
+              path: c.path,
+              side: c.side,
+              span: { ...c.span },
+            })),
+            providerState: 'called',
+            providerCalled: true,
+            providerDelivery: o.deliveryStatus,
+            deliveryStatus: o.deliveryStatus,
+            localServerRejected: false,
+            errorCode: null,
+            reused: true,
+            reusedFromRunToken: previousResult?.runToken ?? null,
+            reusedInRunToken: myToken,
+          });
+        }
+      }
+
       result.runToken = myToken;
       result.sentDisclosure = getSentDisclosure(myToken);
+      result.reusedDisclosures = reusedDisclosures;
       result.allSentDisclosures = getSentDisclosure();
+      result.priorSessionDisclosures = getSentDisclosure().filter((d) => d.runToken !== myToken);
 
       const supersededByNewerRun =
         state.latestAppliedRunToken > myToken ||

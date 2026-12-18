@@ -181,22 +181,21 @@ function disclosureProviderState(d) {
   return 'unknown';
 }
 
-export function renderSentDisclosureHtml(disclosures = []) {
-  if (!Array.isArray(disclosures) || disclosures.length === 0) {
-    return '<div class="ai-disclosure"><small>Chưa có gói nào được gửi ra ngoài máy cục bộ.</small></div>';
-  }
-  const called = disclosures.filter((d) => disclosureProviderState(d) === 'called');
-  const pending = disclosures.filter((d) => disclosureProviderState(d) === 'pending');
-  const unknown = disclosures.filter((d) => disclosureProviderState(d) === 'unknown');
-  const notCalled = disclosures.filter((d) => disclosureProviderState(d) === 'not_called');
-  const formatItems = (list) =>
-    list
+export function renderSentDisclosureHtml(disclosures = [], opts = {}) {
+  const list = Array.isArray(disclosures) ? disclosures : [];
+  const reusedDisclosures = Array.isArray(opts?.reusedDisclosures) ? opts.reusedDisclosures : [];
+  const priorDisclosures = Array.isArray(opts?.priorDisclosures) ? opts.priorDisclosures : [];
+  const manual = Boolean(opts?.manual);
+
+  const renderItems = (items, includeRunPrefix = false) =>
+    items
       .map((d) => {
         const files = (d.files || []).map((f) => h(f.path)).join(', ') || 'Không có tệp';
         const ctxs =
           (d.context || []).map((c) => `${h(c.path)} (${h(c.side)} L${c.span.startLine}-L${c.span.endLine})`).join(', ') ||
           'Không có ngữ cảnh bổ sung';
         const st = disclosureProviderState(d);
+        const runTag = includeRunPrefix && Number.isSafeInteger(d.runToken) ? `Lượt #${d.runToken} · ` : '';
         const statusText =
           st === 'not_called'
             ? `Máy chủ cục bộ từ chối trước provider (${h(d.errorCode || 'not_sent')} · not_sent · 0 lượt gọi provider)`
@@ -205,15 +204,55 @@ export function renderSentDisclosureHtml(disclosures = []) {
               : st === 'unknown'
                 ? `${h(d.provider)} / ${h(d.model)} · ${h(d.deliveryStatus || 'transport_unknown')} (chưa xác định)`
                 : `${h(d.provider)} / ${h(d.model)} · ${h(d.deliveryStatus)}`;
-        return `<li><b>Gói ${d.part}/${d.total}</b> · ${statusText}<br><small>Tệp: ${files} · Ngữ cảnh: ${ctxs}</small></li>`;
+        return `<li><b>${runTag}Gói ${d.part}/${d.total}</b> · ${statusText}<br><small>Tệp: ${files} · Ngữ cảnh: ${ctxs}</small></li>`;
       })
       .join('');
-  return `<div class="ai-disclosure">
-    ${called.length ? `<p><b>Dữ liệu đã chuyển cho provider (${called.length} gói):</b></p><ul>${formatItems(called)}</ul>` : '<p><b>Dữ liệu đã chuyển cho provider:</b> 0 gói.</p>'}
-    ${pending.length ? `<p><b>Đang chờ phản hồi (${pending.length} gói — chưa xác nhận đã tới provider):</b></p><ul>${formatItems(pending)}</ul>` : ''}
-    ${unknown.length ? `<p><b>Chưa xác định đã tới provider hay chưa (${unknown.length} gói — mất kết nối hoặc hủy giữa chừng):</b></p><ul>${formatItems(unknown)}</ul>` : ''}
-    ${notCalled.length ? `<p><b>Chắc chắn chưa gọi provider — máy chủ cục bộ chặn trước khi gửi (${notCalled.length} gói · 0 lượt gọi provider):</b></p><ul>${formatItems(notCalled)}</ul>` : ''}
-  </div>`;
+
+  const renderBucketHtml = (items, includeRunPrefix = false) => {
+    const called = items.filter((d) => disclosureProviderState(d) === 'called');
+    const pending = items.filter((d) => disclosureProviderState(d) === 'pending');
+    const unknown = items.filter((d) => disclosureProviderState(d) === 'unknown');
+    const notCalled = items.filter((d) => disclosureProviderState(d) === 'not_called');
+    return `${called.length ? `<p><b>Dữ liệu đã chuyển cho provider (${called.length} gói):</b></p><ul>${renderItems(called, includeRunPrefix)}</ul>` : '<p><b>Dữ liệu đã chuyển cho provider:</b> 0 gói.</p>'}
+    ${pending.length ? `<p><b>Đang chờ phản hồi (${pending.length} gói — chưa xác nhận đã tới provider):</b></p><ul>${renderItems(pending, includeRunPrefix)}</ul>` : ''}
+    ${unknown.length ? `<p><b>Chưa xác định đã tới provider hay chưa (${unknown.length} gói — mất kết nối hoặc hủy giữa chừng):</b></p><ul>${renderItems(unknown, includeRunPrefix)}</ul>` : ''}
+    ${notCalled.length ? `<p><b>Chắc chắn chưa gọi provider — máy chủ cục bộ chặn trước khi gửi (${notCalled.length} gói · 0 lượt gọi provider):</b></p><ul>${renderItems(notCalled, includeRunPrefix)}</ul>` : ''}`;
+  };
+
+  if (list.length === 0 && reusedDisclosures.length === 0 && priorDisclosures.length === 0) {
+    if (manual) {
+      return '<div class="ai-disclosure"><p><b>Lượt hiện tại (nhập thủ công):</b> DiffFox không gọi API trong lượt này.</p></div>';
+    }
+    return '<div class="ai-disclosure"><small>Chưa có gói nào được gửi qua API trong phiên này.</small></div>';
+  }
+
+  const currentHtml =
+    list.length > 0
+      ? renderBucketHtml(list, false)
+      : manual
+        ? '<p><b>Lượt hiện tại (nhập thủ công):</b> DiffFox không gọi API trong lượt này.</p>'
+        : '<p><b>Lượt hiện tại:</b> Không phát thêm gói API mới trong lượt này (0 lượt gọi mới).</p>';
+
+  const reusedHtml = reusedDisclosures.length
+    ? `<div class="ai-disclosure-reused"><p><b>Gói tái sử dụng từ lượt trước (${reusedDisclosures.length} gói · không gửi lại):</b></p><ul>${reusedDisclosures
+        .map((d) => {
+          const files = (d.files || []).map((f) => h(f.path)).join(', ') || 'Không có tệp';
+          const ctxs =
+            (d.context || []).map((c) => `${h(c.path)} (${h(c.side)} L${c.span.startLine}-L${c.span.endLine})`).join(', ') ||
+            'Không có ngữ cảnh bổ sung';
+          const fromTag = Number.isSafeInteger(d.reusedFromRunToken)
+            ? `tái sử dụng từ lượt #${d.reusedFromRunToken}`
+            : 'tái sử dụng từ lượt trước';
+          return `<li><b>Gói ${d.part}/${d.total}</b> · ${fromTag} · ${h(d.provider)} / ${h(d.model)}<br><small>Tệp: ${files} · Ngữ cảnh: ${ctxs}</small></li>`;
+        })
+        .join('')}</ul></div>`
+    : '';
+
+  const priorHtml = priorDisclosures.length
+    ? `<details class="ai-disclosure-history" open><summary><b>Lịch sử phát dữ liệu các lượt trước trong phiên (${priorDisclosures.length} gói)</b></summary>${renderBucketHtml(priorDisclosures, true)}</details>`
+    : '';
+
+  return `<div class="ai-disclosure">${currentHtml}${reusedHtml}${priorHtml}</div>`;
 }
 
 export function renderRevokeControlsHtml(changedRows = [], ctxRows = []) {
@@ -284,7 +323,18 @@ export function aiResult(ai, total) {
     <small>${files.length} tệp · ${isV05 ? `${completedCount}/${totalParts} gói` : `${summaries.length} lượt`} · ${issues.length} nhận xét khớp dòng mã${ai.rejected ? ' · ' + ai.rejected + ' bị loại' : ''}${ai.deliveryStatus ? ' · ' + h(ai.deliveryStatus) : ''}</small>
     ${outcome && isV05 ? `<p>${h(outcome.detail)}</p>` : ''}
     ${isV05 && (omittedFiles || omittedCtx || crossDeps) ? `<small>Chưa bao phủ: ${omittedFiles} tệp loại/ngoài phạm vi · ${omittedCtx} đoạn ngữ cảnh chưa gửi · ${crossDeps} phụ thuộc xuyên gói.</small>` : ''}
-    ${isV05 && Array.isArray(ai.sentDisclosure) ? renderSentDisclosureHtml(ai.sentDisclosure) : ''}
+    ${
+      isV05 &&
+      (Array.isArray(ai.sentDisclosure) ||
+        Array.isArray(ai.reusedDisclosures) ||
+        Array.isArray(ai.priorSessionDisclosures))
+        ? renderSentDisclosureHtml(ai.sentDisclosure || [], {
+            manual: Boolean(ai.manual),
+            reusedDisclosures: ai.reusedDisclosures || [],
+            priorDisclosures: ai.priorSessionDisclosures || [],
+          })
+        : ''
+    }
     ${summaries.map((s, i) => `<details ${i === 0 ? 'open' : ''}><summary>${summaries.length > 1 ? 'Phần ' + (s.part || i + 1) + ' · ' : ''}Luồng xử lý và ảnh hưởng</summary><p>${h(s.summary)}</p><p>${h(s.impact)}</p></details>`).join('')}
     <details><summary>Tệp trong prompt (${files.length})</summary><div class="ai-path-list">${files.map((f) => '<code>' + h(f) + '</code>').join('')}</div></details>
     <small>${total > files.length ? total - files.length + ' tệp thay đổi nằm ngoài phạm vi. ' : ''}Các phần được đọc riêng. Đã kiểm tra vị trí trích dẫn. Reviewer cần xác minh lập luận của model.</small>
@@ -692,6 +742,9 @@ export function configureAI({ report, task, existing, modal, apply }) {
     const changedRows = session.getChangedFileRows().filter((f) => f.selected);
     const ctxRows = session.getContextRows().filter((c) => c.selected);
     const disclosures = runInfo ? session.getSentDisclosure(runInfo.runToken) : session.getSentDisclosure();
+    const priorDisclosures = runInfo
+      ? session.getSentDisclosure().filter((d) => d.runToken !== runInfo.runToken)
+      : [];
 
     page(
       'Đang review',
@@ -705,7 +758,7 @@ export function configureAI({ report, task, existing, modal, apply }) {
           ${renderRevokeControlsHtml(changedRows, ctxRows)}
         </div>
       </div>
-      ${renderSentDisclosureHtml(disclosures)}
+      ${renderSentDisclosureHtml(disclosures, { priorDisclosures })}
       <small>Thu hồi hoặc dừng sẽ chặn các gói tiếp theo. Các gói đã gửi đi được liệt kê rõ ở trên.</small>
       </div>`,
       button('stop', 'Dừng', 'X', 'danger'),
@@ -733,7 +786,11 @@ export function configureAI({ report, task, existing, modal, apply }) {
       ${result.blockReason ? `<div class="ai-block-banner">${h(describeBlockReason(result.blockReason))}</div>` : ''}
       ${result.revokedMidRun ? '<p class="warning-text">Đã thu hồi hoặc thay đổi phạm vi giữa chừng: các phản hồi cũ không được áp dụng cho phạm vi mới; các lỗi đã xác nhận trước đó vẫn được giữ nguyên.</p>' : ''}
       ${failedMessages.length ? `<div class="ai-errors-list">${failedMessages.map((m) => `<p class="error">${h(m)}</p>`).join('')}</div>` : ''}
-      ${renderSentDisclosureHtml(disclosures)}
+      ${renderSentDisclosureHtml(disclosures, {
+        manual: Boolean(result.manual),
+        reusedDisclosures: result.reusedDisclosures || [],
+        priorDisclosures: result.priorSessionDisclosures || [],
+      })}
       </div>`,
       button('edit', result.revokedMidRun ? 'Xem lại kế hoạch mới & xác nhận' : 'Cấu hình lại') +
         (canViewPartial ? button('apply-partial', 'Xem kết quả dở dang', 'Eye', 'outline') : '') +

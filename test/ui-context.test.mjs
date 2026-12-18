@@ -1102,3 +1102,130 @@ test('DF-506.8 · UI transport & disclosure distinguish pending, 403/413 not_cal
   assert.match(netHtml, /Dữ liệu đã chuyển cho provider:<\/b> 0 gói/);
   assert.match(netHtml, /Chưa xác định đã tới provider hay chưa/);
 });
+
+test('DF-506.9 · preserves prior session disclosure across revoke->manual and shows reused packets separately on partial retry', async () => {
+  // Scenario 1: Send Packet 1 -> revoke b.ts while in-flight -> Packet 1 returns valid -> complete via manual for a.ts
+  const { report, task, limits } = makeTwoPacketReport();
+  const session1 = createAiSessionState({
+    report,
+    task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits,
+  });
+  assert.equal(session1.getSanitizedPackets().length, 2);
+  session1.confirmCurrentPlan();
+
+  const p1Deferred = makeDeferred();
+  const p1Dispatched = makeDeferred();
+  let calls1 = 0;
+  const run1Promise = session1.runApiReview({
+    transport: async (_p, _m, pkt) => {
+      calls1++;
+      if (pkt.part === 1) {
+        p1Dispatched.resolve(pkt);
+        return await p1Deferred.promise;
+      }
+      return makeValidReplyForPacket(pkt);
+    },
+  });
+
+  const sentPkt1 = await p1Dispatched.promise;
+  session1.toggleChangedFile('b.ts', false);
+  p1Deferred.resolve(makeValidReplyForPacket(sentPkt1));
+  const run1Cancelled = await run1Promise;
+  assert.equal(calls1, 1);
+  assert.equal(run1Cancelled.runStatus, 'cancelled');
+  assert.equal(run1Cancelled.revokedMidRun, true);
+  assert.equal(run1Cancelled.sentDisclosure.length, 1);
+  assert.equal(run1Cancelled.sentDisclosure[0].providerState, 'called');
+  assert.equal(run1Cancelled.sentDisclosure[0].files[0].path, 'a.ts');
+
+  // Switch to manual for narrowed plan (a.ts only): verify b.ts / MARKER_B absent
+  const narrowedPlanId = session1.getState().plan.planId;
+  const narrowedPkt = session1.getSanitizedPackets()[0];
+  const narrowedPrompt = session1.getPromptForPart(0);
+  assert.equal(narrowedPrompt.includes(narrowedPlanId), true);
+  assert.equal(narrowedPrompt.includes('"part":1'), true);
+  assert.equal(narrowedPrompt.includes('b.ts'), false);
+  assert.equal(narrowedPrompt.includes('MARKER_B'), false);
+
+  session1.importManualPart(0, makeValidReplyForPacket(narrowedPkt, { planId: narrowedPlanId, part: 1 }));
+  const manualAfterRevoke = session1.finalizeManualReview();
+  assert.equal(calls1, 1);
+  assert.deepEqual(manualAfterRevoke.files, ['a.ts']);
+  assert.equal(manualAfterRevoke.deliveryStatus, 'imported_manual');
+  assert.equal(manualAfterRevoke.sentDisclosure.length, 0);
+  assert.equal(manualAfterRevoke.priorSessionDisclosures.length, 1);
+  assert.equal(manualAfterRevoke.priorSessionDisclosures[0].part, 1);
+  assert.equal(manualAfterRevoke.priorSessionDisclosures[0].providerState, 'called');
+
+  const manualHtml = aiResult(manualAfterRevoke, report.files.length);
+  assert.equal(manualHtml.includes('Chưa có gói nào được gửi ra ngoài máy cục bộ'), false);
+  assert.equal(manualHtml.includes('Chưa có gói nào được gửi qua API trong phiên này'), false);
+  assert.match(manualHtml, /DiffFox không gọi API trong lượt này/);
+  assert.match(manualHtml, /Lịch sử phát dữ liệu các lượt trước trong phiên \(1 gói\)/);
+  assert.match(manualHtml, /Lượt #1 · Gói 1\/2/);
+  assert.match(manualHtml, /a\.ts/);
+  assert.equal(manualHtml.includes('MARKER_B'), false);
+
+  // Standalone manual session (0 prior API calls) also avoids claiming nothing left the machine
+  const standaloneManualHtml = renderSentDisclosureHtml([], { manual: true });
+  assert.match(standaloneManualHtml, /DiffFox không gọi API trong lượt này/);
+  assert.equal(standaloneManualHtml.includes('Chưa có gói nào được gửi ra ngoài máy cục bộ'), false);
+
+  // Scenario 2: Partial run (Packet 1 ok, Packet 2 timeout) -> Retry reuses Packet 1 (0 resend) & dispatches only Packet 2
+  const session2 = createAiSessionState({
+    report,
+    task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits,
+  });
+  session2.confirmCurrentPlan();
+  let calls2 = 0;
+  const partialRes = await session2.runApiReview({
+    transport: async (_p, _m, pkt) => {
+      calls2++;
+      if (pkt.part === 2) {
+        const err = new Error('ETIMEDOUT');
+        err.code = 'timeout';
+        err.deliveryStatus = 'transport_unknown';
+        throw err;
+      }
+      return makeValidReplyForPacket(pkt);
+    },
+  });
+  assert.equal(calls2, 2);
+  assert.equal(partialRes.runStatus, 'partial');
+  assert.deepEqual(partialRes.completedParts, [1]);
+  assert.deepEqual(partialRes.failedParts, [2]);
+  assert.equal(partialRes.sentDisclosure.length, 2);
+  assert.equal(partialRes.sentDisclosure[0].providerState, 'called');
+  assert.equal(partialRes.sentDisclosure[1].providerState, 'unknown');
+
+  session2.confirmCurrentPlan();
+  const retriedRes = await session2.retryApiReview(partialRes, {
+    transport: async (_p, _m, pkt) => {
+      calls2++;
+      return makeValidReplyForPacket(pkt);
+    },
+  });
+  assert.equal(calls2, 3); // Packet 1 was NOT re-sent
+  assert.equal(retriedRes.runStatus, 'completed');
+  assert.equal(retriedRes.partOutcomes[0].reused, true);
+  assert.equal(retriedRes.partOutcomes[1].reused, false);
+  assert.equal(retriedRes.sentDisclosure.length, 1);
+  assert.equal(retriedRes.sentDisclosure[0].part, 2);
+  assert.equal(retriedRes.sentDisclosure[0].providerState, 'called');
+  assert.equal(retriedRes.reusedDisclosures.length, 1);
+  assert.equal(retriedRes.reusedDisclosures[0].part, 1);
+  assert.equal(retriedRes.reusedDisclosures[0].reused, true);
+  assert.equal(retriedRes.reusedDisclosures[0].reusedFromRunToken, partialRes.runToken);
+  assert.equal(retriedRes.priorSessionDisclosures.length, 2);
+
+  const retryHtml = aiResult(retriedRes, report.files.length);
+  assert.match(retryHtml, /Dữ liệu đã chuyển cho provider \(1 gói\)/);
+  assert.match(retryHtml, /Gói tái sử dụng từ lượt trước \(1 gói · không gửi lại\)/);
+  assert.match(retryHtml, /Lịch sử phát dữ liệu các lượt trước trong phiên \(2 gói\)/);
+});
