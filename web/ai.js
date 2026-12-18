@@ -1,5 +1,6 @@
 import { providers, preferences, modelName } from '../src/models.mjs';
 import {
+  classifyPacketOutcomeState,
   classifyRunOutcome,
   createAiSessionState,
   describeBlockReason,
@@ -159,22 +160,37 @@ async function api(data, signal, code = pairing) {
 }
 
 function disclosureProviderState(d) {
-  if (['pending', 'not_called', 'called', 'unknown'].includes(d?.providerState)) {
-    return d.providerState;
+  const ds = d?.deliveryStatus;
+  if (ds === 'in_flight' || (d?.providerState === 'pending' && !ds)) {
+    return 'pending';
+  }
+  if (ds === 'transport_unknown') {
+    return 'unknown';
+  }
+  if (ds === 'completed_valid') {
+    return 'called';
   }
   if (
-    d?.providerCalled === false ||
-    d?.localServerRejected === true ||
-    d?.deliveryStatus === 'not_sent' ||
-    d?.deliveryStatus === 'cancelled_before_send'
+    ds === 'not_sent' ||
+    ds === 'cancelled_before_send' ||
+    ds === 'imported_manual' ||
+    ds === 'copied_manual'
   ) {
     return 'not_called';
   }
-  if (
-    d?.deliveryStatus === 'transport_unknown' ||
-    d?.deliveryStatus === 'aborted_in_flight' ||
-    d?.providerCalled === null
-  ) {
+  if (ds === 'aborted_in_flight') {
+    return d?.providerState === 'called' ? 'called' : 'unknown';
+  }
+  if (ds === 'sent_no_valid_result') {
+    return d?.providerState === 'unknown' ? 'unknown' : 'called';
+  }
+  if (['pending', 'not_called', 'called', 'unknown'].includes(d?.providerState)) {
+    return d.providerState;
+  }
+  if (d?.providerCalled === false || d?.localServerRejected === true) {
+    return 'not_called';
+  }
+  if (d?.providerCalled === null) {
     return 'unknown';
   }
   if (d?.providerCalled === true) return 'called';
@@ -314,6 +330,24 @@ export function aiResult(ai, total) {
   const omittedFiles = (ai.manifest?.files || []).filter((f) => f.planStatus !== 'planned').length;
   const omittedCtx = (ai.summary?.snippets?.omitted || 0) + (ai.summary?.snippets?.blocked || 0);
   const crossDeps = (ai.manifest?.crossPacketDependencies || []).length;
+  const stateCounts = { called: 0, not_called: 0, unknown: 0, reused: 0, imported_manual: 0, copied_manual: 0 };
+  if (isV05 && Array.isArray(ai.partOutcomes)) {
+    for (const o of ai.partOutcomes) {
+      const st = classifyPacketOutcomeState(o);
+      stateCounts[st] = (stateCounts[st] || 0) + 1;
+    }
+  }
+  const stateSummary = [
+    stateCounts.called && `${stateCounts.called} đã gửi provider`,
+    stateCounts.not_called && `${stateCounts.not_called} chưa gửi`,
+    stateCounts.unknown && `${stateCounts.unknown} chưa rõ tới provider`,
+    stateCounts.reused && `${stateCounts.reused} dùng lại`,
+    stateCounts.imported_manual && `${stateCounts.imported_manual} nhập thủ công`,
+    stateCounts.copied_manual && `${stateCounts.copied_manual} đã chép prompt`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const vLimits = Array.isArray(ai.verificationLimits) ? ai.verificationLimits : [];
 
   return `<section class="ai-report">
     <div class="row wrap">${ico('Sparkles')}<b>${ai.manual ? 'Phản hồi tự nhập' : 'AI review'} · ${h(providers[ai.provider]?.label || ai.provider)}</b>
@@ -321,8 +355,14 @@ export function aiResult(ai, total) {
       ${outcome ? `<span class="ai-badge ${outcome.tone}">${h(outcome.label)}</span>` : ''}
     </div>
     <small>${files.length} tệp · ${isV05 ? `${completedCount}/${totalParts} gói` : `${summaries.length} lượt`} · ${issues.length} nhận xét khớp dòng mã${ai.rejected ? ' · ' + ai.rejected + ' bị loại' : ''}${ai.deliveryStatus ? ' · ' + h(ai.deliveryStatus) : ''}</small>
+    ${stateSummary ? `<small>Trạng thái gói: ${h(stateSummary)}</small>` : ''}
     ${outcome && isV05 ? `<p>${h(outcome.detail)}</p>` : ''}
     ${isV05 && (omittedFiles || omittedCtx || crossDeps) ? `<small>Chưa bao phủ: ${omittedFiles} tệp loại/ngoài phạm vi · ${omittedCtx} đoạn ngữ cảnh chưa gửi · ${crossDeps} phụ thuộc xuyên gói.</small>` : ''}
+    ${
+      ai.verificationMode === 'readOnlyHistory' || vLimits.length
+        ? `<div class="ai-block-banner" role="status"><b>Lịch sử chỉ đọc (đã khóa thử lại gói cũ)</b><ul>${vLimits.map((lim) => `<li>${h(lim)}</li>`).join('')}</ul></div>`
+        : ''
+    }
     ${
       isV05 &&
       (Array.isArray(ai.sentDisclosure) ||
@@ -341,13 +381,14 @@ export function aiResult(ai, total) {
   </section>`;
 }
 
-export function configureAI({ report, task, existing, modal, apply }) {
+export function configureAI({ report, task, existing, revokedScope = null, modal, apply, onRevoke }) {
   const session = createAiSessionState({
     report,
     task,
     provider: id(),
     model: current(),
     existing,
+    revokedScope,
   });
   let manual = false,
     packetIndex = 0,
@@ -505,18 +546,21 @@ export function configureAI({ report, task, existing, modal, apply }) {
     for (const el of dialog.querySelectorAll('[data-changed-path]')) {
       el.onchange = () => {
         session.toggleChangedFile(el.dataset.changedPath, el.checked);
+        if (!el.checked) onRevoke?.(session.getRevokedScope());
         refreshEditScope();
       };
     }
     for (const el of dialog.querySelectorAll('[data-exclude-path]')) {
       el.onchange = () => {
         session.toggleExcludedPath(el.dataset.excludePath, el.checked);
+        if (el.checked) onRevoke?.(session.getRevokedScope());
         refreshEditScope();
       };
     }
     for (const el of dialog.querySelectorAll('[data-ctx-id]')) {
       el.onchange = () => {
         session.toggleContextSnippet(el.dataset.ctxId, el.checked);
+        if (!el.checked) onRevoke?.(session.getRevokedScope());
         refreshEditScope();
       };
     }
@@ -769,7 +813,10 @@ export function configureAI({ report, task, existing, modal, apply }) {
     inFlightMode = false;
     const outcome = classifyRunOutcome(result);
     const disclosures = result.sentDisclosure || session.getSentDisclosure();
-    const canRetry = result.runStatus === 'partial' || (result.runStatus === 'cancelled' && !result.revokedMidRun);
+    const retryLocked = result.retryReusable === false || result.verificationMode === 'readOnlyHistory';
+    const canRetry =
+      !retryLocked &&
+      (result.runStatus === 'partial' || (result.runStatus === 'cancelled' && !result.revokedMidRun));
     const canViewPartial = result.runStatus === 'partial' && Array.isArray(result.completedParts) && result.completedParts.length > 0;
     const failedMessages = (result.partOutcomes || [])
       .filter((p) => p.error)
@@ -829,6 +876,7 @@ export function configureAI({ report, task, existing, modal, apply }) {
       return;
     }
     if (result.runStatus === 'completed' && !result.revokedMidRun && !result.liveStateUnavailable) {
+      onRevoke?.(session.getRevokedScope());
       apply(result);
       return;
     }
@@ -860,9 +908,11 @@ export function configureAI({ report, task, existing, modal, apply }) {
     } else if (action === 'all' || action === 'none') {
       syncSettingsFromDom();
       session.setAllChangedFiles(action === 'all');
+      if (action === 'none') onRevoke?.(session.getRevokedScope());
       refreshEditScope();
     } else if (action === 'clear-ctx') {
       session.clearApprovedContexts();
+      onRevoke?.(session.getRevokedScope());
       refreshEditScope();
     } else if (action === 'preview' || action === 'manual') {
       syncSettingsFromDom();
@@ -878,9 +928,11 @@ export function configureAI({ report, task, existing, modal, apply }) {
       cancelAI();
     } else if (action === 'revoke-file') {
       session.toggleChangedFile(val, false);
+      onRevoke?.(session.getRevokedScope());
       if (inFlightMode) renderRunning();
     } else if (action === 'revoke-ctx') {
       session.toggleContextSnippet(val, false);
+      onRevoke?.(session.getRevokedScope());
       if (inFlightMode) renderRunning();
     } else if (action === 'copy') {
       try {
@@ -909,6 +961,7 @@ export function configureAI({ report, task, existing, modal, apply }) {
     } else if (action === 'apply-partial') {
       const prev = session.getState().lastResult;
       if (prev && prev.runStatus === 'partial') {
+        onRevoke?.(session.getRevokedScope());
         apply(prev);
       }
     } else if (action === 'import') {
@@ -916,6 +969,7 @@ export function configureAI({ report, task, existing, modal, apply }) {
       const totalPkts = session.getSanitizedPackets().length;
       if (packetIndex === totalPkts - 1) {
         const combined = session.finalizeManualReview();
+        onRevoke?.(session.getRevokedScope());
         apply(combined);
       } else {
         packetIndex++;

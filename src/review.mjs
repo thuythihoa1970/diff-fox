@@ -1,4 +1,5 @@
 import { assess, tiers } from './advice.mjs';
+import { classifyPacketOutcomeState } from './ai.mjs';
 import { revisionOf, requirements } from './evidence.mjs';
 
 export const locationOf = (node) =>
@@ -100,6 +101,9 @@ export function markdown(model, rows, review, decision, summary = '', signals) {
   out.push('');
   if (review.ai) {
     const ai = review.ai;
+    const isV05 = ai.runStatus !== undefined;
+    const totalParts = Array.isArray(ai.partOutcomes) ? ai.partOutcomes.length : ai.summaries.length;
+    const completedCount = Array.isArray(ai.completedParts) ? ai.completedParts.length : ai.summaries.length;
     out.push(
       '**' +
         (ai.manual ? 'Phản hồi tự nhập' : 'AI review') +
@@ -109,11 +113,46 @@ export function markdown(model, rows, review, decision, summary = '', signals) {
         clean(ai.model) +
         '**',
       '',
-      ai.files.length + ' tệp · ' + ai.summaries.length + ' lượt · ' + ai.rejected + ' nhận xét bị loại',
+      ai.files.length +
+        ' tệp · ' +
+        (isV05 ? completedCount + '/' + totalParts + ' gói · ' + clean(ai.runStatus) + ' · ' + clean(ai.deliveryStatus) : ai.summaries.length + ' lượt') +
+        ' · ' +
+        ai.rejected +
+        ' nhận xét bị loại',
       '',
     );
+    if (isV05 && Array.isArray(ai.partOutcomes) && ai.partOutcomes.length) {
+      const counts = { called: 0, not_called: 0, unknown: 0, reused: 0, imported_manual: 0, copied_manual: 0 };
+      for (const o of ai.partOutcomes) {
+        const st = classifyPacketOutcomeState(o);
+        counts[st] = (counts[st] || 0) + 1;
+      }
+      const partsSummary = [
+        counts.called && 'đã gửi provider: ' + counts.called,
+        counts.not_called && 'chưa gửi: ' + counts.not_called,
+        counts.unknown && 'chưa rõ tới provider: ' + counts.unknown,
+        counts.reused && 'dùng lại: ' + counts.reused,
+        counts.imported_manual && 'nhập thủ công: ' + counts.imported_manual,
+        counts.copied_manual && 'đã chép prompt: ' + counts.copied_manual,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      if (partsSummary) out.push('- Trạng thái gói: ' + clean(partsSummary));
+      if (Array.isArray(ai.incompleteReasons) && ai.incompleteReasons.length) {
+        out.push('- Chưa hoàn tất: ' + clean(ai.incompleteReasons.join(', ')));
+      }
+      out.push('');
+    }
     for (const part of ai.summaries) out.push('- ' + clean(part.summary), '  - ' + clean(part.impact));
     out.push('', 'Reviewer cần kiểm tra lập luận và ảnh hưởng do model nêu.', '');
+  }
+  const vLimits = review.ai?.verificationLimits?.length
+    ? review.ai.verificationLimits
+    : review.importMeta?.verificationLimits || [];
+  if (vLimits.length) {
+    out.push('**Giới hạn xác minh (lịch sử chỉ đọc)**', '');
+    for (const lim of vLimits) out.push('- ' + clean(lim));
+    out.push('');
   }
   for (const item of advice.items) {
     if (item.row) continue;

@@ -54,7 +54,9 @@ node bin/difffox.mjs --repo ../project --base main --head HEAD \
 
 ### Sharing a review
 
-**Mở PR → Lưu JSON hiện tại** exports code, task, run data, reviewer attribution, references and open issues. Review before sharing. Private notes and manual steps are opt-in for JSON. Markdown has its own opt-in for private notes. Recipients recheck evidence before approval. The original v0.3 browser entry is kept as a backup when progress migrates. Reopening that same input in the same browser may restore local work.
+**Mở PR → Lưu JSON hiện tại** lists what is included vs omitted before export (`sessionSchema: 2`), exporting code (excluding any revoked/excluded scope), task, CI data, reviewer decisions, open issues, 5-state AI packet outcomes, and read-only `verificationScope`. Secrets (API keys, Bearer tokens, 36-char pairing codes, local paths), execution keys, raw prompts/packets, confirmations (`confirm = false`), proofs (`proofs = {}`), and revoked-scope code/notes are automatically redacted while keeping neutral blocking markers. Private notes and manual steps outside revoked scopes remain opt-in.
+
+Importing a JSON session runs strictly offline (0 network calls, 0 auto-approved contexts, and rejects untrusted `HEAD` rules or tampered `planId`/`packetHash`/citations without disturbing the currently open session). Complete v0.5 sessions with full commit SHAs and no redactions open as `verified`; legacy v0.1–v0.4 reports, SHA-less reports, and redacted exports open in `readOnlyHistory` mode with explicit verification limits and retry disabled (`--retry-from` also rejects `readOnlyHistory` with exit code `2`). The original v0.3 browser entry is kept as a backup when progress migrates.
 
 ## Optional AI review
 

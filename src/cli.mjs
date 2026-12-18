@@ -12,6 +12,11 @@ import { DELIVERY_STATUSES, computeTaskVersion, planReview } from './plan.mjs';
 import { generate, listModels } from './providers.mjs';
 import { checklist } from './review.mjs';
 import { packetHash, retryPlannedReview, runPlannedReview, sanitizeOutgoingPacket } from './run.mjs';
+import {
+  FORBIDDEN_AI_EXPORT_KEYS,
+  sanitizeReportForOutput,
+} from './session.mjs';
+import { redactSecrets } from './shared.mjs';
 
 export const USAGE = `DiffFox 0.5 · local Git review for TypeScript and JavaScript
 difffox --repo ./project --base main --head HEAD --task task.md --out review.html
@@ -56,23 +61,10 @@ class CliError extends Error {
 }
 
 export function sanitizeCliText(text, env = {}) {
-  let msg = typeof text === 'string' ? text : String(text || '');
-  if (env && typeof env === 'object') {
-    for (const [key, val] of Object.entries(env)) {
-      if (typeof val !== 'string') continue;
-      if (!/(KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH|CREDENTIAL|COOKIE)/i.test(key)) continue;
-      const trimmed = val.trim();
-      if (trimmed.length >= 4) {
-        msg = msg.split(trimmed).join('[REDACTED]');
-      }
-    }
-  }
-  return msg
-    .replace(/sk-[A-Za-z0-9._-]{4,}/g, '[REDACTED]')
-    .replace(/AIza[A-Za-z0-9_-]{4,}/g, '[REDACTED]')
-    .replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [REDACTED]')
-    .replace(/CANARY_MOCK_KEY_[A-Za-z0-9_-]*/g, '[REDACTED]')
-    .replace(/CANARY_PAIRING_TOKEN_[A-Za-z0-9_-]*/g, '[REDACTED]');
+  return redactSecrets(typeof text === 'string' ? text : String(text || ''), {
+    env,
+    secretEnvOnly: true,
+  });
 }
 
 export function parseApproveContextSpec(spec) {
@@ -225,6 +217,24 @@ function loadRetryState(retryPath) {
     prevAi.planStatus !== 'ready'
   ) {
     throw new CliError(2, '--retry-from file holds a blocked, unready, or revoked run and cannot be reused.');
+  }
+  if (Array.isArray(parsed.session?.redactions) && parsed.session.redactions.length > 0) {
+    throw new CliError(2, '--retry-from file contains redacted history and cannot be reused (readOnlyHistory).');
+  }
+  if (prevAi.retryReusable === false || prevAi.verificationMode === 'readOnlyHistory') {
+    throw new CliError(2, '--retry-from file is marked readOnlyHistory and cannot be reused.');
+  }
+  if (
+    prevAi.manual === true ||
+    prevAi.deliveryStatus === 'imported_manual' ||
+    prevAi.deliveryStatus === 'copied_manual'
+  ) {
+    throw new CliError(2, '--retry-from file holds a manual review and cannot be reused for API retry.');
+  }
+  for (const forbidden of FORBIDDEN_AI_EXPORT_KEYS) {
+    if (Object.hasOwn(prevAi, forbidden) && prevAi[forbidden] !== undefined) {
+      throw new CliError(2, `--retry-from file contains forbidden field (${forbidden}).`);
+    }
   }
   if (typeof prevAi.provider !== 'string' || typeof prevAi.model !== 'string') {
     throw new CliError(2, '--retry-from file is missing provider or model.');
@@ -559,8 +569,9 @@ export function formatPreviewText(preview, { showPackets = false } = {}) {
   return lines.join('\n') + '\n';
 }
 
-function writeReportOutput(outPath, model, force) {
-  const json = JSON.stringify(model);
+function writeReportOutput(outPath, model, force, env = {}) {
+  const cleanModel = sanitizeReportForOutput(model, { env });
+  const json = JSON.stringify(cleanModel);
   const result = /\.html$/i.test(outPath)
     ? readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8').replace(
         /<script id="model" type="application\/json">[\s\S]*?<\/script>/,
@@ -568,16 +579,18 @@ function writeReportOutput(outPath, model, force) {
       )
     : json;
   writeFileSync(outPath, result, { flag: force ? 'w' : 'wx', mode: 0o600 });
+  return cleanModel;
 }
 
-function writeAssessSummary(stdout, stderr, outLabel, model, task, skipped) {
-  stdout(
+function writeAssessSummary(stdout, stderr, outLabel, model, task, skipped, env = {}) {
+  const out = (text) => stdout(sanitizeCliText(text, env));
+  out(
     `${outLabel} · ${model.files.length} changed files · ${model.impacts.length} possible caller paths · ${model.stats.diagnostics.length} syntax diagnostics · ${skipped.length} excluded changes\n`,
   );
   const advice = assess(model, checklist(model, task), { viewed: [], results: {}, ai: model.ai });
-  stdout(advice.label + ' · ' + advice.reason + '\n');
+  out(advice.label + ' · ' + advice.reason + '\n');
   for (const c of advice.cases) {
-    stdout(
+    out(
       '  ' +
         c.row.requirementId +
         ' · ' +
@@ -592,7 +605,7 @@ function writeAssessSummary(stdout, stderr, outLabel, model, task, skipped) {
     );
   }
   for (const item of advice.items.slice(0, 5)) {
-    stdout('  ' + (item.location || '') + ' · ' + item.title + ' · ' + item.action + '\n');
+    out('  ' + (item.location || '') + ' · ' + item.title + ' · ' + item.action + '\n');
   }
   if (skipped.length) stderr('Outside analysis: ' + skipped.slice(0, 10).join(', ') + '\n');
   if (!model.files.length) stderr('No supported changes. Check refs, scope and committed files.\n');
@@ -784,8 +797,8 @@ export async function runCli(argv, opts = {}) {
     const model = buildModel(snap);
 
     if (!provider && !isPreview) {
-      writeReportOutput(outPath, model, Boolean(v.force));
-      writeAssessSummary(stdout, stderr, outLabel, model, task, snap.skipped);
+      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env);
+      writeAssessSummary(stdout, stderr, outLabel, cleanModel, cleanModel.metadata.task, snap.skipped, env);
       return 0;
     }
 
@@ -885,8 +898,8 @@ export async function runCli(argv, opts = {}) {
 
     if (shouldWriteAiOutput(ai)) {
       model.ai = ai;
-      writeReportOutput(outPath, model, Boolean(v.force));
-      writeAssessSummary(stdout, stderr, outLabel, model, task, snap.skipped);
+      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env);
+      writeAssessSummary(stdout, stderr, outLabel, cleanModel, cleanModel.metadata.task, snap.skipped, env);
       if (exitCode !== 0) {
         const reasons =
           Array.isArray(ai.incompleteReasons) && ai.incompleteReasons.length

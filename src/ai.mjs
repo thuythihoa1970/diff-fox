@@ -673,6 +673,148 @@ function aggregateDeliveryStatusForParts(statuses) {
   return 'not_sent';
 }
 
+export function inferProviderState(outcome) {
+  const ds = outcome?.deliveryStatus;
+  if (ds === 'not_sent' || ds === 'cancelled_before_send' || ds === 'imported_manual' || ds === 'copied_manual') {
+    return 'not_called';
+  }
+  if (ds === 'completed_valid') {
+    return 'called';
+  }
+  if (ds === 'transport_unknown') {
+    return 'unknown';
+  }
+  if (ds === 'aborted_in_flight') {
+    return outcome?.providerState === 'called' ? 'called' : 'unknown';
+  }
+  if (ds === 'sent_no_valid_result') {
+    return outcome?.providerState === 'unknown' ? 'unknown' : 'called';
+  }
+  if (outcome?.providerState && ['called', 'not_called', 'unknown'].includes(outcome.providerState)) {
+    return outcome.providerState;
+  }
+  return 'unknown';
+}
+
+// Classify a packet outcome into one of the five export/disclosure buckets.
+export function classifyPacketOutcomeState(outcome) {
+  if (outcome?.reused === true && (!outcome.deliveryStatus || outcome.deliveryStatus === 'completed_valid')) {
+    return 'reused';
+  }
+  const ds = outcome?.deliveryStatus;
+  if (ds === 'imported_manual') return 'imported_manual';
+  if (ds === 'copied_manual') return 'copied_manual';
+  const ps = inferProviderState(outcome);
+  if (ps === 'not_called') return 'not_called';
+  if (ps === 'unknown') return 'unknown';
+  return 'called';
+}
+
+// Pure recomputation of run status, delivery status, and completion flags shared by combine and import verification.
+export function computePlannedRunMetrics({
+  planStatus = 'ready',
+  blockedBeforeNetwork = false,
+  blockReason = null,
+  partOutcomes = [],
+  manifest = null,
+  summary = null,
+  rejected = 0,
+  revokedMidRun = false,
+  liveStateUnavailable = false,
+  manual = false,
+} = {}) {
+  const outcomes = Array.isArray(partOutcomes) ? partOutcomes : [];
+  const total = outcomes.length;
+  const completedParts = [];
+  const failedParts = [];
+  const unprocessedParts = [];
+  const isCompletedPart = (status) => status === 'completed_valid' || status === 'imported_manual';
+
+  for (const outcome of outcomes) {
+    if (isCompletedPart(outcome.deliveryStatus)) {
+      completedParts.push(outcome.part);
+    } else if (
+      outcome.deliveryStatus === 'not_sent' ||
+      outcome.deliveryStatus === 'cancelled_before_send' ||
+      outcome.deliveryStatus === 'copied_manual'
+    ) {
+      unprocessedParts.push(outcome.part);
+    } else {
+      failedParts.push(outcome.part);
+    }
+  }
+
+  let runStatus;
+  if (blockReason || planStatus !== 'ready' || blockedBeforeNetwork) {
+    runStatus = 'blocked';
+  } else if (revokedMidRun || liveStateUnavailable) {
+    runStatus = 'cancelled';
+  } else if (total > 0 && completedParts.length === total) {
+    runStatus = 'completed';
+  } else if (completedParts.length > 0) {
+    runStatus = 'partial';
+  } else if (
+    unprocessedParts.length === total &&
+    outcomes.some((o) => o.deliveryStatus === 'cancelled_before_send')
+  ) {
+    runStatus = 'cancelled';
+  } else if (failedParts.length === 0 && unprocessedParts.length === total) {
+    runStatus = 'cancelled';
+  } else {
+    runStatus = 'failed';
+  }
+
+  let deliveryStatus;
+  if (runStatus === 'blocked') {
+    deliveryStatus = 'not_sent';
+  } else if (runStatus === 'completed') {
+    const hasManual = outcomes.some((o) => o.deliveryStatus === 'imported_manual');
+    const allManual = outcomes.length > 0 && outcomes.every((o) => o.deliveryStatus === 'imported_manual');
+    deliveryStatus = allManual || (manual && hasManual) ? 'imported_manual' : 'completed_valid';
+  } else {
+    deliveryStatus = aggregateDeliveryStatusForParts(outcomes.map((o) => o.deliveryStatus));
+  }
+
+  const omittedFilesCount = (manifest?.files || []).filter((f) => f.planStatus !== 'planned').length;
+  const omittedSnippetsCount = (summary?.snippets?.omitted || 0) + (summary?.snippets?.blocked || 0);
+  const crossPacketDepsCount = (manifest?.crossPacketDependencies || []).length;
+  const hasPartialScope = omittedFilesCount > 0 || omittedSnippetsCount > 0 || crossPacketDepsCount > 0;
+
+  const incompleteReasons = [];
+  if (blockReason) incompleteReasons.push(blockReason);
+  if (revokedMidRun) incompleteReasons.push('revoked_mid_run');
+  if (liveStateUnavailable) incompleteReasons.push('live_state_unavailable');
+  if (failedParts.length > 0) incompleteReasons.push('failed_packets');
+  if (unprocessedParts.length > 0) incompleteReasons.push('unprocessed_packets');
+  if (rejected > 0) incompleteReasons.push('rejected_citations');
+  if (omittedFilesCount > 0 || omittedSnippetsCount > 0) incompleteReasons.push('omitted_scope');
+  if (crossPacketDepsCount > 0) incompleteReasons.push('cross_packet_dependencies');
+
+  const allPacketsValid =
+    !revokedMidRun &&
+    !liveStateUnavailable &&
+    !blockReason &&
+    planStatus === 'ready' &&
+    total > 0 &&
+    completedParts.length === total &&
+    failedParts.length === 0 &&
+    unprocessedParts.length === 0;
+  const complete =
+    allPacketsValid && !hasPartialScope && rejected === 0 && !revokedMidRun && !liveStateUnavailable;
+
+  return {
+    completedParts,
+    failedParts,
+    unprocessedParts,
+    runStatus,
+    deliveryStatus,
+    hasPartialScope,
+    incompleteReasons,
+    allPacketsValid,
+    complete,
+  };
+}
+
 export function combinePlannedReview(plan, outcomes = [], opts = {}) {
   if (!plan || typeof plan !== 'object' || typeof plan.planId !== 'string' || !Array.isArray(plan.packets)) {
     throw aiError('Kế hoạch review không hợp lệ.', 'invalid_plan', 'not_sent');
@@ -723,6 +865,7 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
         model: modelId,
         packetHash: rawOutcome.packetHash ?? null,
         deliveryStatus: rawOutcome.deliveryStatus,
+        providerState: inferProviderState(rawOutcome),
         attempted: rawOutcome.attempted ?? 0,
         valid: rawOutcome.valid ?? 0,
         rejected: rawOutcome.rejected ?? 0,
@@ -747,6 +890,7 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
         model: modelId,
         packetHash: null,
         deliveryStatus: 'not_sent',
+        providerState: 'not_called',
         attempted: 0,
         valid: 0,
         rejected: 0,
@@ -769,24 +913,7 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
   const blockReason =
     opts.blockReason ?? (plan.planStatus !== 'ready' ? (plan.blockReason ?? 'blocked') : null);
 
-  const completedParts = [];
-  const failedParts = [];
-  const unprocessedParts = [];
   const isCompletedPart = (status) => status === 'completed_valid' || status === 'imported_manual';
-  for (const outcome of partOutcomes) {
-    if (isCompletedPart(outcome.deliveryStatus)) {
-      completedParts.push(outcome.part);
-    } else if (
-      outcome.deliveryStatus === 'not_sent' ||
-      outcome.deliveryStatus === 'cancelled_before_send' ||
-      outcome.deliveryStatus === 'copied_manual'
-    ) {
-      unprocessedParts.push(outcome.part);
-    } else {
-      failedParts.push(outcome.part);
-    }
-  }
-
   const issues = [];
   const summaries = [];
   const seen = new Set();
@@ -808,37 +935,6 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
 
   const rejectedDetails = partOutcomes.flatMap((o) => o.rejectedDetails.map((d) => ({ part: o.part, ...d })));
   const rejected = partOutcomes.reduce((sum, o) => sum + o.rejected, 0);
-
-  let runStatus;
-  if (blockReason || plan.planStatus !== 'ready' || plan.blockedBeforeNetwork) {
-    runStatus = 'blocked';
-  } else if (revokedMidRun || liveStateUnavailable) {
-    runStatus = 'cancelled';
-  } else if (total > 0 && completedParts.length === total) {
-    runStatus = 'completed';
-  } else if (completedParts.length > 0) {
-    runStatus = 'partial';
-  } else if (
-    unprocessedParts.length === total &&
-    partOutcomes.some((o) => o.deliveryStatus === 'cancelled_before_send')
-  ) {
-    runStatus = 'cancelled';
-  } else if (failedParts.length === 0 && unprocessedParts.length === total) {
-    runStatus = 'cancelled';
-  } else {
-    runStatus = 'failed';
-  }
-
-  let deliveryStatus;
-  if (runStatus === 'blocked') {
-    deliveryStatus = 'not_sent';
-  } else if (runStatus === 'completed') {
-    const hasManual = partOutcomes.some((o) => o.deliveryStatus === 'imported_manual');
-    const allManual = partOutcomes.length > 0 && partOutcomes.every((o) => o.deliveryStatus === 'imported_manual');
-    deliveryStatus = allManual || (opts.manual && hasManual) ? 'imported_manual' : 'completed_valid';
-  } else {
-    deliveryStatus = aggregateDeliveryStatusForParts(partOutcomes.map((o) => o.deliveryStatus));
-  }
 
   const manifest = plan.manifest ? structuredClone(plan.manifest) : null;
   const summary = plan.summary ? structuredClone(plan.summary) : null;
@@ -869,32 +965,18 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
     }
   }
 
-  const omittedFilesCount = (manifest?.files || []).filter((f) => f.planStatus !== 'planned').length;
-  const omittedSnippetsCount = (summary?.snippets?.omitted || 0) + (summary?.snippets?.blocked || 0);
-  const crossPacketDepsCount = (manifest?.crossPacketDependencies || []).length;
-  const hasPartialScope = omittedFilesCount > 0 || omittedSnippetsCount > 0 || crossPacketDepsCount > 0;
-
-  const incompleteReasons = [];
-  if (blockReason) incompleteReasons.push(blockReason);
-  if (revokedMidRun) incompleteReasons.push('revoked_mid_run');
-  if (liveStateUnavailable) incompleteReasons.push('live_state_unavailable');
-  if (failedParts.length > 0) incompleteReasons.push('failed_packets');
-  if (unprocessedParts.length > 0) incompleteReasons.push('unprocessed_packets');
-  if (rejected > 0) incompleteReasons.push('rejected_citations');
-  if (omittedFilesCount > 0 || omittedSnippetsCount > 0) incompleteReasons.push('omitted_scope');
-  if (crossPacketDepsCount > 0) incompleteReasons.push('cross_packet_dependencies');
-
-  const allPacketsValid =
-    !revokedMidRun &&
-    !liveStateUnavailable &&
-    !blockReason &&
-    plan.planStatus === 'ready' &&
-    total > 0 &&
-    completedParts.length === total &&
-    failedParts.length === 0 &&
-    unprocessedParts.length === 0;
-  const complete =
-    allPacketsValid && !hasPartialScope && rejected === 0 && !revokedMidRun && !liveStateUnavailable;
+  const metrics = computePlannedRunMetrics({
+    planStatus: plan.planStatus,
+    blockedBeforeNetwork: Boolean(plan.blockedBeforeNetwork || blockReason),
+    blockReason,
+    partOutcomes,
+    manifest,
+    summary,
+    rejected,
+    revokedMidRun,
+    liveStateUnavailable,
+    manual: Boolean(opts.manual),
+  });
 
   return {
     provider: providerId,
@@ -915,8 +997,8 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
     planStatus: plan.planStatus,
     blockedBeforeNetwork: Boolean(plan.blockedBeforeNetwork || blockReason),
     blockReason,
-    runStatus,
-    deliveryStatus,
+    runStatus: metrics.runStatus,
+    deliveryStatus: metrics.deliveryStatus,
     revokedMidRun,
     liveStateUnavailable,
     liveStateError,
@@ -924,13 +1006,13 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
     nextPlan: opts.nextPlan ?? null,
     rejectedDetails,
     partOutcomes,
-    completedParts,
-    failedParts,
-    unprocessedParts,
-    allPacketsValid,
-    complete,
-    incompleteReasons,
-    hasPartialScope,
+    completedParts: metrics.completedParts,
+    failedParts: metrics.failedParts,
+    unprocessedParts: metrics.unprocessedParts,
+    allPacketsValid: metrics.allPacketsValid,
+    complete: metrics.complete,
+    incompleteReasons: metrics.incompleteReasons,
+    hasPartialScope: metrics.hasPartialScope,
     manifest,
     summary,
   };
