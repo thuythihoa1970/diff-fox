@@ -8,7 +8,7 @@ import { collectContext, extractSpanSource, makeSnippetId } from './context.mjs'
 import { validateEvidence } from './evidence.mjs';
 import { resolveRange, snapshots } from './git.mjs';
 import { modelName, providerName } from './models.mjs';
-import { computeTaskVersion, planReview } from './plan.mjs';
+import { DELIVERY_STATUSES, computeTaskVersion, planReview } from './plan.mjs';
 import { generate, listModels } from './providers.mjs';
 import { checklist } from './review.mjs';
 import { retryPlannedReview, runPlannedReview } from './run.mjs';
@@ -86,7 +86,7 @@ export function parseApproveContextSpec(spec) {
   if (!match || !match[1].trim()) {
     throw new CliError(
       2,
-      `Invalid --approve-context spec "${spec}": expected "<nodeId>#(old|current)[:L<start>-L<end>]".`,
+      'Invalid --approve-context spec: expected "<nodeId>#(old|current)[:L<start>-L<end>]".',
     );
   }
   const nodeId = match[1].trim();
@@ -101,7 +101,7 @@ export function parseApproveContextSpec(spec) {
       startLine < 1 ||
       endLine < startLine
     ) {
-      throw new CliError(2, `Invalid line range in --approve-context spec "${spec}".`);
+      throw new CliError(2, 'Invalid line range in --approve-context spec.');
     }
     span = { startLine, endLine };
   }
@@ -171,12 +171,17 @@ function readJsonFile(filePath, label) {
   try {
     raw = readFileSync(filePath, 'utf8');
   } catch (err) {
-    throw new CliError(2, `Cannot read ${label} file: ${err.message}`);
+    const code = typeof err?.code === 'string' ? ` (${err.code})` : '';
+    throw new CliError(2, `Cannot read ${label} file${code}.`);
   }
   try {
     return JSON.parse(raw);
   } catch (err) {
-    throw new CliError(2, `Invalid JSON in ${label} file: ${err.message}`);
+    const locMatch = String(err?.message || '').match(
+      /\b(?:at position \d+(?: \(line \d+ column \d+\))?|line \d+ column \d+)\b/i,
+    );
+    const loc = locMatch ? ` (${locMatch[0]})` : '';
+    throw new CliError(2, `Invalid JSON in ${label} file${loc}.`);
   }
 }
 
@@ -204,6 +209,7 @@ function loadRetryState(retryPath) {
   if (
     !prevAi ||
     typeof prevAi !== 'object' ||
+    Array.isArray(prevAi) ||
     typeof prevAi.planId !== 'string' ||
     !prevAi.planId.trim() ||
     !Array.isArray(prevAi.partOutcomes) ||
@@ -216,9 +222,80 @@ function loadRetryState(retryPath) {
     prevAi.liveStateUnavailable === true ||
     prevAi.blockedBeforeNetwork === true ||
     prevAi.runStatus === 'blocked' ||
-    (prevAi.planStatus !== undefined && prevAi.planStatus !== 'ready')
+    prevAi.planStatus !== 'ready'
   ) {
-    throw new CliError(2, '--retry-from file holds a blocked or revoked run and cannot be reused.');
+    throw new CliError(2, '--retry-from file holds a blocked, unready, or revoked run and cannot be reused.');
+  }
+  if (typeof prevAi.provider !== 'string' || typeof prevAi.model !== 'string') {
+    throw new CliError(2, '--retry-from file is missing provider or model.');
+  }
+  let normProvider;
+  let normModel;
+  try {
+    normProvider = providerName(prevAi.provider);
+    normModel = modelName(normProvider, prevAi.model);
+  } catch {
+    throw new CliError(2, '--retry-from file contains an invalid provider or model.');
+  }
+
+  const expectedTotal = prevAi.partOutcomes.length;
+  const seenParts = new Set();
+  for (const item of prevAi.partOutcomes) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new CliError(2, '--retry-from file contains an invalid partOutcomes entry.');
+    }
+    if (
+      !Number.isSafeInteger(item.part) ||
+      item.part < 1 ||
+      item.part > expectedTotal ||
+      seenParts.has(item.part)
+    ) {
+      throw new CliError(2, '--retry-from file contains invalid or duplicate part numbers.');
+    }
+    seenParts.add(item.part);
+    if (!Number.isSafeInteger(item.total) || item.total !== expectedTotal) {
+      throw new CliError(2, '--retry-from file contains mismatched part total.');
+    }
+    if (typeof item.planId !== 'string' || item.planId !== prevAi.planId) {
+      throw new CliError(2, '--retry-from file contains a part with mismatched planId.');
+    }
+    if (typeof item.deliveryStatus !== 'string' || !DELIVERY_STATUSES.includes(item.deliveryStatus)) {
+      throw new CliError(2, '--retry-from file contains an invalid part deliveryStatus.');
+    }
+    if (typeof item.provider !== 'string' || typeof item.model !== 'string') {
+      throw new CliError(2, '--retry-from file contains a part missing provider or model.');
+    }
+    let itemProvider;
+    let itemModel;
+    try {
+      itemProvider = providerName(item.provider);
+      itemModel = modelName(itemProvider, item.model);
+    } catch {
+      throw new CliError(2, '--retry-from file contains an invalid part provider or model.');
+    }
+    if (itemProvider !== normProvider || itemModel !== normModel) {
+      throw new CliError(2, '--retry-from file mixes providers or models across parts.');
+    }
+    if (
+      item.deliveryStatus === 'completed_valid' &&
+      (typeof item.packetHash !== 'string' ||
+        !item.packetHash.trim() ||
+        !Array.isArray(item.issues) ||
+        typeof item.summary !== 'string' ||
+        typeof item.impact !== 'string')
+    ) {
+      throw new CliError(2, '--retry-from file contains an incomplete completed_valid part.');
+    }
+  }
+  if (seenParts.size !== expectedTotal) {
+    throw new CliError(2, '--retry-from file is missing partOutcomes entries.');
+  }
+  if (
+    prevAi.completedParts !== undefined &&
+    (!Array.isArray(prevAi.completedParts) ||
+      prevAi.completedParts.some((p) => !Number.isSafeInteger(p) || p < 1 || p > expectedTotal))
+  ) {
+    throw new CliError(2, '--retry-from file contains invalid completedParts.');
   }
   return prevAi;
 }
@@ -461,7 +538,8 @@ export async function runCli(argv, opts = {}) {
   const env = opts.env || process.env;
   const signal = opts.signal;
   const stdout = opts.stdout || ((s) => process.stdout.write(s));
-  const stderr = opts.stderr || ((s) => process.stderr.write(s));
+  const rawStderr = opts.stderr || ((s) => process.stderr.write(s));
+  const stderr = (text) => rawStderr(sanitizeCliText(text, env));
   const fetcher = opts.fetcher;
   const transport = opts.transport;
 
@@ -587,7 +665,8 @@ export async function runCli(argv, opts = {}) {
       try {
         task = readFileSync(taskPath, 'utf8');
       } catch (err) {
-        throw new CliError(2, `Cannot read --task file: ${err.message}`);
+        const code = typeof err?.code === 'string' ? ` (${err.code})` : '';
+        throw new CliError(2, `Cannot read --task file${code}.`);
       }
     }
 
@@ -603,7 +682,7 @@ export async function runCli(argv, opts = {}) {
     }
 
     const snap = snapshots(repo, base, head, v.dir, Boolean(v.direct));
-    const buildModel = (s) => {
+    const buildModel = (s, currentTask = task) => {
       let checks = [];
       if (v.checks) {
         const checksData = readJsonFile(resolvePath(cwd, v.checks), '--checks');
@@ -617,7 +696,7 @@ export async function runCli(argv, opts = {}) {
         title: v.title || 'Review ' + head,
         repo: v.repository || basename(repo),
         pr: v.pr,
-        task,
+        task: currentTask,
         base,
         head,
         baseSha: s.baseSha,
@@ -684,8 +763,7 @@ export async function runCli(argv, opts = {}) {
         return { report: model, task, selection, limits };
       }
       const liveSnap = snapshots(repo, base, head, v.dir, Boolean(v.direct));
-      const liveModel = buildModel(liveSnap);
-      liveModel.metadata.task = liveTask;
+      const liveModel = buildModel(liveSnap, liveTask);
       const liveSelection = buildSelection(
         liveModel,
         liveTask,

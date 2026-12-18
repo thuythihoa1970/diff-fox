@@ -1212,24 +1212,100 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
   );
   assert.equal(existsSync(outLiveUnavail), false);
 
-  // 4d-3: --retry-from rejects revoked/blocked/unavailable files with exit 2 and 0 network calls.
+  // 4d-3: --retry-from rejects revoked/blocked/unavailable and corrupt/incomplete reports with exit 2 and 0 calls.
   writeFileSync(taskFile, '[REQ-01] Check fnA and fnB\n');
-  for (const badState of [
-    { revokedMidRun: true, planStatus: 'ready' },
-    { liveStateUnavailable: true, planStatus: 'ready' },
-    { blockedBeforeNetwork: true, runStatus: 'blocked', planStatus: 'blocked' },
-  ]) {
-    const badRetryFile = join(cwd, 'bad-retry.json');
-    writeFileSync(
-      badRetryFile,
-      JSON.stringify({
-        ai: {
-          planId: liveTwoPlan.planId,
-          partOutcomes: [{ part: 1, deliveryStatus: 'completed_valid' }],
-          ...badState,
-        },
-      }),
-    );
+  const validP1 = {
+    part: 1,
+    total: 1,
+    planId: liveTwoPlan.planId,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    packetHash: 'sha256:0123456789abcdef',
+    deliveryStatus: 'completed_valid',
+    summary: 'ok',
+    impact: 'ok',
+    issues: [],
+  };
+  const corruptRetryPayloads = [
+    {
+      name: 'revokedMidRun',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'ready',
+        revokedMidRun: true,
+        partOutcomes: [validP1],
+      },
+    },
+    {
+      name: 'liveStateUnavailable',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'ready',
+        liveStateUnavailable: true,
+        partOutcomes: [validP1],
+      },
+    },
+    {
+      name: 'blockedBeforeNetwork',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'blocked',
+        runStatus: 'blocked',
+        blockedBeforeNetwork: true,
+        partOutcomes: [validP1],
+      },
+    },
+    {
+      name: 'missingPlanStatusAndProviderModel',
+      ai: {
+        planId: liveTwoPlan.planId,
+        partOutcomes: [{ part: 1, deliveryStatus: 'completed_valid' }],
+      },
+    },
+    {
+      name: 'nullPartOutcome',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'ready',
+        partOutcomes: [null],
+      },
+    },
+    {
+      name: 'duplicatePartNumbers',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'ready',
+        partOutcomes: [
+          { ...validP1, part: 1, total: 2 },
+          { ...validP1, part: 1, total: 2 },
+        ],
+      },
+    },
+    {
+      name: 'completedValidMissingPacketHash',
+      ai: {
+        planId: liveTwoPlan.planId,
+        provider: 'openai',
+        model: 'gpt-5.4-mini',
+        planStatus: 'ready',
+        partOutcomes: [{ ...validP1, packetHash: '' }],
+      },
+    },
+  ];
+  for (const payload of corruptRetryPayloads) {
+    const badRetryFile = join(cwd, `bad-retry-${payload.name}.json`);
+    const badOutPath = join(cwd, `never-written-${payload.name}.json`);
+    writeFileSync(badRetryFile, JSON.stringify({ ai: payload.ai }));
     let calls = 0;
     const code = await runCli(
       [
@@ -1237,6 +1313,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         cwd,
         '--task',
         taskFile,
+        '--max-packet-chars',
+        '420',
         '--ai',
         'openai',
         '--model',
@@ -1246,7 +1324,7 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         '--retry-from',
         badRetryFile,
         '--out',
-        join(cwd, 'never-written.json'),
+        badOutPath,
       ],
       {
         cwd,
@@ -1259,9 +1337,276 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         },
       },
     );
-    assert.equal(code, 2);
+    assert.equal(code, 2, `corrupt retry ${payload.name} should exit 2`);
     assert.equal(calls, 0);
+    assert.equal(existsSync(badOutPath), false);
   }
+});
+
+test('Review P1-2 & TC3: stderr never leaks malformed JSON content or env secrets in skipped filenames; --selection + HEAD/task/selection invalidation on send & retry', async (t) => {
+  const fakeEnvSecret = 'fake-env-val-7391';
+  const cwd = makeTempRepo(
+    t,
+    {
+      'a.ts': `export function fnA() { const p = '${'a'.repeat(30)}'; return p.length + 1; }\n`,
+      'b.ts': `export function fnB() { const p = '${'b'.repeat(30)}'; return p.length + 2; }\n`,
+      [`skip-${fakeEnvSecret}.sql`]: 'SELECT 1;\n',
+    },
+    {
+      'a.ts': `export function fnA() { const p = '${'a'.repeat(30)}'; return p.length + 10; }\n`,
+      'b.ts': `export function fnB() { const p = '${'b'.repeat(30)}'; return p.length + 20; }\n`,
+      [`skip-${fakeEnvSecret}.sql`]: 'SELECT 2;\n',
+    },
+  );
+  const taskFile = join(cwd, 'task.md');
+  const initialTask = '[REQ-01] Check fnA and fnB\n';
+  writeFileSync(taskFile, initialTask);
+
+  const selectionFile = join(cwd, 'selection.json');
+  const initialSelection = JSON.stringify({ changedPaths: ['a.ts', 'b.ts'], excludedPaths: [] });
+  writeFileSync(selectionFile, initialSelection);
+
+  // P1-2a: Malformed --selection and --retry-from JSON with custom canary marker must NOT leak content into stderr.
+  const privateMarker = 'CUSTOM_PRIVATE_SOURCE_MARKER_948271';
+  const brokenSelection = join(cwd, 'broken-selection.json');
+  writeFileSync(brokenSelection, `{"secret":"${privateMarker}"`);
+  let netCalls = 0;
+  const noNet = async () => {
+    netCalls++;
+    throw new Error('Network must not be called');
+  };
+  const ioBadSel = createMemoryIO();
+  assert.equal(
+    await runCli(['--repo', cwd, '--task', taskFile, '--selection', brokenSelection, '--preview-ai'], {
+      cwd,
+      env: cleanNoKeyEnv(),
+      stdout: ioBadSel.stdout,
+      stderr: ioBadSel.stderr,
+      fetcher: noNet,
+    }),
+    2,
+  );
+  assert.equal(ioBadSel.getErr().includes(privateMarker), false);
+  assert.equal(netCalls, 0);
+
+  const brokenRetry = join(cwd, 'broken-retry.json');
+  writeFileSync(brokenRetry, `{${privateMarker}: true`);
+  const ioBadRetry = createMemoryIO();
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--retry-from',
+        brokenRetry,
+        '--out',
+        join(cwd, 'no-bad-retry.json'),
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: ioBadRetry.stdout,
+        stderr: ioBadRetry.stderr,
+        fetcher: noNet,
+      },
+    ),
+    2,
+  );
+  assert.equal(ioBadRetry.getErr().includes(privateMarker), false);
+  assert.equal(netCalls, 0);
+
+  // P1-2b: Skipped filename containing fake env secret value is redacted in stderr Outside analysis warning.
+  const ioSkipWarn = createMemoryIO();
+  assert.equal(
+    await runCli(['--repo', cwd, '--task', taskFile, '--out', join(cwd, 'non-ai.json')], {
+      cwd,
+      env: cleanNoKeyEnv({ CUSTOM_FAKE_KEY: fakeEnvSecret }),
+      stdout: ioSkipWarn.stdout,
+      stderr: ioSkipWarn.stderr,
+    }),
+    0,
+  );
+  assert.equal(ioSkipWarn.getErr().includes(fakeEnvSecret), false);
+  assert.match(ioSkipWarn.getErr(), /Outside analysis:.*\[REDACTED\]/);
+
+  // TC3: Preview with --selection, build valid partial report (exit 5), then mutate selection/task/HEAD.
+  const ioPrev = createMemoryIO();
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--selection',
+        selectionFile,
+        '--max-packet-chars',
+        '420',
+        '--preview-ai',
+      ],
+      { cwd, env: cleanNoKeyEnv(), stdout: ioPrev.stdout, stderr: ioPrev.stderr, fetcher: noNet },
+    ),
+    0,
+  );
+  const twoPlan = JSON.parse(ioPrev.getOut());
+  assert.equal(twoPlan.packets.length, 2);
+
+  const partialPath = join(cwd, 'partial-tc3.json');
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--selection',
+        selectionFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        twoPlan.planId,
+        '--out',
+        partialPath,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async (_url, options) => {
+          const pkt = JSON.parse(JSON.parse(options.body).input);
+          if (pkt.part === 2) return new Response('err', { status: 500 });
+          return makeMockOpenAiResponse(twoPlan.planId, 1, 'P1 valid');
+        },
+      },
+    ),
+    5,
+  );
+
+  const assertBlockedSendAndRetry = async (label) => {
+    for (const mode of ['send', 'retry']) {
+      const freshOut = join(cwd, `blocked-${label}-${mode}.json`);
+      const args = [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--selection',
+        selectionFile,
+        '--max-packet-chars',
+        '420',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        twoPlan.planId,
+        ...(mode === 'retry' ? ['--retry-from', partialPath] : []),
+        '--out',
+        freshOut,
+      ];
+      const code = await runCli(args, {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: noNet,
+      });
+      assert.equal(code, 3, `${label} (${mode}) must block with exit 3`);
+      assert.equal(netCalls, 0);
+      assert.equal(existsSync(freshOut), false);
+    }
+  };
+
+  // Mutation 1: selection.json changed -> restore
+  writeFileSync(selectionFile, JSON.stringify({ changedPaths: ['a.ts'], excludedPaths: [] }));
+  await assertBlockedSendAndRetry('selection-changed');
+  writeFileSync(selectionFile, initialSelection);
+
+  // Mutation 2: task.md changed -> restore
+  writeFileSync(taskFile, '[REQ-01] Updated task requirement\n');
+  await assertBlockedSendAndRetry('task-changed');
+  writeFileSync(taskFile, initialTask);
+
+  // Mutation 3: HEAD changed
+  writeFileSync(
+    join(cwd, 'a.ts'),
+    `export function fnA() { const p = '${'a'.repeat(30)}'; return p.length + 11; }\n`,
+  );
+  gitExec(cwd, 'add', 'a.ts');
+  gitExec(cwd, 'commit', '-qm', 'head changed for tc3');
+  await assertBlockedSendAndRetry('head-changed');
+
+  // Mid-run deselection via --selection between packet 1 and packet 2 -> 1 call, exit 6, no --out written.
+  const ioMidPrev = createMemoryIO();
+  assert.equal(
+    await runCli(
+      [
+        '--repo',
+        cwd,
+        '--task',
+        taskFile,
+        '--selection',
+        selectionFile,
+        '--max-packet-chars',
+        '420',
+        '--preview-ai',
+      ],
+      { cwd, env: cleanNoKeyEnv(), stdout: ioMidPrev.stdout, stderr: ioMidPrev.stderr, fetcher: noNet },
+    ),
+    0,
+  );
+  const midPlan = JSON.parse(ioMidPrev.getOut());
+  assert.equal(midPlan.packets.length, 2);
+
+  const midOut = join(cwd, 'midrun-deselect.json');
+  let midCalls = 0;
+  const midCode = await runCli(
+    [
+      '--repo',
+      cwd,
+      '--task',
+      taskFile,
+      '--selection',
+      selectionFile,
+      '--max-packet-chars',
+      '420',
+      '--ai',
+      'openai',
+      '--model',
+      'gpt-5.4-mini',
+      '--confirm-plan',
+      midPlan.planId,
+      '--out',
+      midOut,
+    ],
+    {
+      cwd,
+      env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+      stdout: createMemoryIO().stdout,
+      stderr: createMemoryIO().stderr,
+      fetcher: async (_url, options) => {
+        midCalls++;
+        const pkt = JSON.parse(JSON.parse(options.body).input);
+        assert.equal(pkt.part, 1);
+        writeFileSync(selectionFile, JSON.stringify({ changedPaths: ['a.ts'], excludedPaths: [] }));
+        return makeMockOpenAiResponse(midPlan.planId, 1, 'P1 before mid-run deselection');
+      },
+    },
+  );
+  assert.equal(midCalls, 1);
+  assert.equal(midCode, 6);
+  assert.equal(existsSync(midOut), false);
 });
 
 test('Helpers: parseApproveContextSpec & sanitizeCliText', () => {
