@@ -100,14 +100,22 @@ Chọn **Dùng thủ công** để sao chép prompt sang công cụ AI được 
 
 ### Dùng AI qua CLI
 
-Thay đường dẫn, nhánh, task và model theo dự án. Lệnh dưới chỉ hiển thị nội dung dự kiến. Bỏ `--preview-ai` để gửi và tạo báo cáo. CLI dùng mọi tệp thay đổi thuộc phạm vi phân tích. Mặc định tối đa 5 lượt. Nếu cần, giới hạn bằng `--dir` hoặc đổi `--max-requests N`. Để đọc `.env`, thêm `--env-file=.env` ngay sau `node`.
+Trước khi gửi, chạy `--preview-ai` hoàn toàn ngoại tuyến (không cần API key, không gọi mạng, không tự fetch Git remote) để kiểm tra `base`/`HEAD`, tệp chọn (`--file`), đường dẫn loại trừ (`--exclude`, luôn thắng), ngữ cảnh được duyệt tường minh (`--approve-context "<nodeId>#(old|current)[:L<start>-L<end>]"`), phần bị loại và ngân sách (`--max-requests`, `--max-packet-chars`, `--max-payload-bytes`). Dùng `--format text` (kèm `--show-packets` nếu muốn xem nội dung gói trên `stdout`) hoặc `--format json`. Khi gửi qua `--ai`, dùng **đúng cùng phạm vi** và truyền `planId` đầy đủ từ preview vào `--confirm-plan`:
 
 ```sh
 node bin/difffox.mjs --models ollama
 node bin/difffox.mjs --repo ../project --base main --head HEAD \
-  --task task.md --ai ollama --model qwen2.5-coder:7b \
-  --preview-ai --out review.html
+  --task task.md --exclude secrets/ \
+  --approve-context "billing.ts::renewPlan#current:L2-L5" \
+  --preview-ai --format text
+node bin/difffox.mjs --repo ../project --base main --head HEAD \
+  --task task.md --exclude secrets/ \
+  --approve-context "billing.ts::renewPlan#current:L2-L5" \
+  --ai ollama --model qwen2.5-coder:7b \
+  --confirm-plan plan:sha256:9f8e7d6c5b4a3210 --out review.html
 ```
+
+Nếu dùng partial/shallow clone, hãy fetch đủ commit và blob cục bộ trước vì DiffFox chặn Git tự tải ngầm. Dùng `--retry-from review.json` để tái sử dụng các gói đã đạt từ lần chạy lỗi từng phần hoặc bị hủy khi `planId`, `provider` và `model` không đổi. Quy ước mã thoát: `0` đạt đủ, `1` lỗi toàn bộ/IO, `2` lỗi CLI/thiếu object Git/retry hỏng, `3` bị chặn trước mạng, `4` xong nhưng thiếu bằng chứng, `5` lỗi từng phần (giữ gói đạt), `6` đã hủy hoặc mất quyền giữa chừng. Để đọc `.env`, thêm `--env-file=.env` ngay sau `node`.
 
 **Dữ liệu cần kiểm tra** gồm task, đường dẫn, mã trước và sau của các tệp đã chọn cùng tên một số hàm gọi liên quan, kể cả tên hàm ngoài các tệp đã chọn. DiffFox không tự xóa bí mật trong code hoặc task. Hãy xác nhận bạn được phép chia sẻ trước khi gửi. Nếu cần giữ dữ liệu trên máy, kiểm tra model Ollama có chạy hoàn toàn cục bộ hay không. Báo cáo, nội dung sao chép, phần xem trước trên terminal và bộ nhớ trình duyệt có thể chứa mã và kết quả AI.
 

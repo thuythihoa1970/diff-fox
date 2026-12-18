@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -67,6 +67,21 @@ test('Git CLI uses merge base, skips non-JS changes and never runs the PR', (t) 
       execFileSync(process.execPath, [...preview.slice(0, -1), '--out', 'out.html'], { cwd, stdio: 'pipe' }),
     /Report exists/,
   );
+  const noFetchTransport =
+    'data:text/javascript,' +
+    encodeURIComponent(`
+    globalThis.fetch=async ()=>{throw new Error('Must not call network without --confirm-plan');};`);
+  const unconfirmed = spawnSync(
+    process.execPath,
+    ['--import', noFetchTransport, ...preview.slice(0, -1), '--out', 'ai-unconfirmed.html'],
+    {
+      cwd,
+      encoding: 'utf8',
+      env: { ...process.env, OPENAI_API_KEY: 'mock-test-secret' },
+    },
+  );
+  assert.equal(unconfirmed.status, 3);
+  assert.ok(!existsSync(join(cwd, 'ai-unconfirmed.html')));
   const transport =
     'data:text/javascript,' +
     encodeURIComponent(`
@@ -76,11 +91,15 @@ test('Git CLI uses merge base, skips non-JS changes and never runs the PR', (t) 
       const text=JSON.stringify({summary:'Review </script><simulated>',impact:'Check price',findings:[]});
       return Response.json({output:[{content:[{type:'output_text',text}]}]});
     };`);
-  execFileSync(process.execPath, ['--import', transport, ...preview.slice(0, -1), '--out', 'ai.html'], {
-    cwd,
-    stdio: 'pipe',
-    env: { ...process.env, OPENAI_API_KEY: 'mock-test-secret' },
-  });
+  execFileSync(
+    process.execPath,
+    ['--import', transport, ...preview.slice(0, -1), '--confirm-plan', plan.planId, '--out', 'ai.html'],
+    {
+      cwd,
+      stdio: 'pipe',
+      env: { ...process.env, OPENAI_API_KEY: 'mock-test-secret' },
+    },
+  );
   const aiHTML = readFileSync(join(cwd, 'ai.html'), 'utf8');
   assert.doesNotMatch(aiHTML, /mock-test-secret|<\/script><simulated>/);
   const ai = JSON.parse(
