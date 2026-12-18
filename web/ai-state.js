@@ -697,7 +697,7 @@ export function createAiSessionState({
   function getPromptForPart(partIndex) {
     const pkt = state.sanitizedPackets[partIndex];
     if (!pkt) return null;
-    return formatPromptForPacket(pkt, state.plan.limits);
+    return formatPromptForPacket(pkt, state.plan.limits, { planId: state.plan.planId });
   }
 
   function markManualCopied(partIndex) {
@@ -718,16 +718,20 @@ export function createAiSessionState({
     const verified = verifyPacketReview(rawText, cleanPacket, {
       expectedPlanId: state.plan.planId,
       expectedPart: cleanPacket.part,
+      requirePlanId: true,
+      requirePart: true,
       allPackets: state.sanitizedPackets,
       revokedSnippetIds: state.revokedSnippetIds,
       revokedPaths: state.revokedPaths,
     });
     if (verified.stalePlan) {
-      throw new Error('Phản hồi thuộc planId cũ (stale_plan). Hãy sao chép lại prompt mới.');
+      throw new Error(
+        'Phản hồi thiếu hoặc sai planId (stale_plan). Hãy sao chép lại prompt mới kèm đúng planId.',
+      );
     }
     if (verified.partMismatch) {
       throw new Error(
-        `Phản hồi lệch chỉ số gói (cross_packet_citation); cần phần ${cleanPacket.part}.`,
+        `Phản hồi thiếu hoặc lệch chỉ số gói (cross_packet_citation); cần "part": ${cleanPacket.part}.`,
       );
     }
     if (verified.allRejected || verified.deliveryStatus !== 'completed_valid') {
@@ -874,8 +878,9 @@ export function createAiSessionState({
           chars: json.length,
           bytes: utf8ByteLength(json),
           serverDispatched: true,
-          providerCalled: true,
-          providerDelivery: 'in_flight',
+          providerState: 'pending',
+          providerCalled: null,
+          providerDelivery: 'pending',
           deliveryStatus: 'in_flight',
           localServerRejected: false,
           errorCode: null,
@@ -889,22 +894,37 @@ export function createAiSessionState({
           disclosures: getSentDisclosure(myToken),
         });
       },
-      onPacketSettled: (outcome) => {
+      onPacketSettled: (outcome, meta = null) => {
         const rec = state.sentDisclosures.find(
           (d) => d.runToken === myToken && d.part === outcome.part,
         );
         if (rec) {
+          const validMetaState =
+            meta?.providerState && ['not_called', 'called', 'unknown'].includes(meta.providerState)
+              ? meta.providerState
+              : null;
+          const providerState =
+            validMetaState ||
+            (outcome.deliveryStatus === 'not_sent' || outcome.deliveryStatus === 'cancelled_before_send'
+              ? 'not_called'
+              : outcome.deliveryStatus === 'transport_unknown' ||
+                  outcome.deliveryStatus === 'aborted_in_flight'
+                ? 'unknown'
+                : 'called');
           rec.deliveryStatus = outcome.deliveryStatus;
           rec.errorCode = outcome.errorCode ?? null;
-          if (outcome.deliveryStatus === 'not_sent') {
-            rec.providerCalled = false;
-            rec.localServerRejected = true;
-            rec.providerDelivery = 'not_sent_to_provider';
-          } else {
-            rec.providerCalled = true;
-            rec.localServerRejected = false;
-            rec.providerDelivery = outcome.deliveryStatus;
-          }
+          rec.providerState = providerState;
+          rec.providerCalled =
+            providerState === 'called' ? true : providerState === 'not_called' ? false : null;
+          rec.localServerRejected = Boolean(
+            meta?.localServerRejected || outcome.deliveryStatus === 'not_sent',
+          );
+          rec.providerDelivery =
+            providerState === 'not_called'
+              ? 'not_sent_to_provider'
+              : providerState === 'unknown'
+                ? 'unknown'
+                : outcome.deliveryStatus;
         }
         onProgress?.({
           phase: 'settled',

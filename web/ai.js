@@ -42,75 +42,190 @@ export function cancelAI() {
   ctrl = null;
 }
 
-async function api(data, signal, code = pairing) {
-  if (!same && !code) throw new Error('Ghép nối với DiffFox cục bộ hoặc chọn cách dùng thủ công.');
+export async function requestLocalApi(data, signal, opts = {}) {
+  const { code = pairing, sameOrigin = same, baseUrl = base, fetcher = fetch } = opts;
+  if (!sameOrigin && !code) {
+    const err = new Error('Ghép nối với DiffFox cục bộ hoặc chọn cách dùng thủ công.');
+    err.code = 'pairing_required';
+    err.deliveryStatus = 'not_sent';
+    err.providerState = 'not_called';
+    err.providerCalled = false;
+    err.localServerRejected = true;
+    throw err;
+  }
   let response;
   try {
-    response = await fetch(base + '/api/ai', {
+    response = await fetcher(baseUrl + '/api/ai', {
       method: 'POST',
       signal,
       credentials: 'omit',
       cache: 'no-store',
       redirect: 'error',
       referrerPolicy: 'no-referrer',
-      headers: { 'Content-Type': 'application/json', 'X-DiffFox': same ? 'local' : code },
+      headers: { 'Content-Type': 'application/json', 'X-DiffFox': sameOrigin ? 'local' : code },
       body: JSON.stringify(data),
     });
   } catch {
     if (signal?.aborted) {
       const abortErr = new Error('Đã huỷ yêu cầu.');
       abortErr.name = 'AbortError';
+      abortErr.code = 'aborted_in_flight';
       abortErr.deliveryStatus = 'aborted_in_flight';
+      abortErr.providerState = 'unknown';
+      abortErr.providerCalled = null;
+      abortErr.localServerRejected = false;
       throw abortErr;
     }
-    throw new Error('Không kết nối được. Chạy npm start, rồi mở http://127.0.0.1:4173 trong trình duyệt.');
+    const netErr = new Error(
+      'Không kết nối được. Chạy npm start, rồi mở http://127.0.0.1:4173 trong trình duyệt.',
+    );
+    netErr.code = 'local_connection_error';
+    netErr.deliveryStatus = 'transport_unknown';
+    netErr.providerState = 'unknown';
+    netErr.providerCalled = null;
+    netErr.localServerRejected = false;
+    throw netErr;
   }
   let result;
   try {
     result = await response.json();
   } catch {
-    throw new Error('Dùng bản chạy bằng npm start hoặc ghép nối với dịch vụ cục bộ.');
+    const parseErr = new Error('Dùng bản chạy bằng npm start hoặc ghép nối với dịch vụ cục bộ.');
+    parseErr.status = response.status;
+    parseErr.code = 'invalid_local_response';
+    parseErr.deliveryStatus = 'transport_unknown';
+    parseErr.providerState = 'unknown';
+    parseErr.providerCalled = null;
+    parseErr.localServerRejected = false;
+    throw parseErr;
   }
   if (!response.ok) {
     const err = new Error(result?.error || 'Kết nối không thành công.');
     err.status = response.status;
     err.code = result?.code || 'http_' + response.status;
-    err.providerCalled = result?.providerCalled;
-    if (result?.deliveryStatus) {
-      err.deliveryStatus = result.deliveryStatus;
-    } else if (response.status === 400 && result?.providerCalled === false) {
-      err.deliveryStatus = 'not_sent';
+    let providerState;
+    if (response.status === 403 || response.status === 413) {
+      providerState = 'not_called';
+    } else if (['not_called', 'called', 'unknown'].includes(result?.providerState)) {
+      providerState = result.providerState;
+    } else if (result?.deliveryStatus === 'not_sent' || result?.providerCalled === false) {
+      providerState = 'not_called';
+    } else if (
+      result?.deliveryStatus === 'transport_unknown' ||
+      result?.deliveryStatus === 'aborted_in_flight'
+    ) {
+      providerState = 'unknown';
+    } else if (result?.providerCalled === true) {
+      providerState = 'called';
     } else {
-      err.deliveryStatus = 'sent_no_valid_result';
+      providerState = 'unknown';
     }
+    err.providerState = providerState;
+    err.providerCalled = providerState === 'called' ? true : providerState === 'not_called' ? false : null;
+    err.localServerRejected = providerState === 'not_called';
+    err.deliveryStatus =
+      providerState === 'not_called'
+        ? 'not_sent'
+        : result?.deliveryStatus || (providerState === 'unknown' ? 'transport_unknown' : 'sent_no_valid_result');
     throw err;
   }
   return result;
+}
+
+export function createLocalApiTransport(session, apiOpts = {}) {
+  return async (prov, mod, packet, opts = {}) => {
+    const res = await requestLocalApi(
+      {
+        action: 'review',
+        packetVersion: 'context-v1',
+        provider: prov,
+        model: mod,
+        limits: {
+          maxPacketChars: opts?.maxPacketChars ?? session.getState().limits.maxPacketChars,
+          maxPayloadBytes: opts?.maxPayloadBytes ?? session.getState().limits.maxPayloadBytes,
+          maxRequests: session.getState().limits.maxRequests,
+        },
+        packet,
+      },
+      opts?.signal,
+      apiOpts,
+    );
+    return res.text;
+  };
+}
+
+async function api(data, signal, code = pairing) {
+  return requestLocalApi(data, signal, { code });
+}
+
+function disclosureProviderState(d) {
+  if (['pending', 'not_called', 'called', 'unknown'].includes(d?.providerState)) {
+    return d.providerState;
+  }
+  if (
+    d?.providerCalled === false ||
+    d?.localServerRejected === true ||
+    d?.deliveryStatus === 'not_sent' ||
+    d?.deliveryStatus === 'cancelled_before_send'
+  ) {
+    return 'not_called';
+  }
+  if (
+    d?.deliveryStatus === 'transport_unknown' ||
+    d?.deliveryStatus === 'aborted_in_flight' ||
+    d?.providerCalled === null
+  ) {
+    return 'unknown';
+  }
+  if (d?.providerCalled === true) return 'called';
+  return 'unknown';
 }
 
 export function renderSentDisclosureHtml(disclosures = []) {
   if (!Array.isArray(disclosures) || disclosures.length === 0) {
     return '<div class="ai-disclosure"><small>Chưa có gói nào được gửi ra ngoài máy cục bộ.</small></div>';
   }
-  const sentToProvider = disclosures.filter((d) => d.providerCalled !== false);
-  const blockedLocal = disclosures.filter((d) => d.providerCalled === false);
+  const called = disclosures.filter((d) => disclosureProviderState(d) === 'called');
+  const pending = disclosures.filter((d) => disclosureProviderState(d) === 'pending');
+  const unknown = disclosures.filter((d) => disclosureProviderState(d) === 'unknown');
+  const notCalled = disclosures.filter((d) => disclosureProviderState(d) === 'not_called');
   const formatItems = (list) =>
     list
       .map((d) => {
         const files = (d.files || []).map((f) => h(f.path)).join(', ') || 'Không có tệp';
         const ctxs =
-          (d.context || []).map((c) => `${h(c.path)} (${c.side} L${c.span.startLine}-L${c.span.endLine})`).join(', ') ||
+          (d.context || []).map((c) => `${h(c.path)} (${h(c.side)} L${c.span.startLine}-L${c.span.endLine})`).join(', ') ||
           'Không có ngữ cảnh bổ sung';
-        const statusText = d.localServerRejected
-          ? `Máy chủ cục bộ từ chối trước provider (${h(d.errorCode || '400')} · not_sent · 0 lượt gọi provider)`
-          : `${h(d.provider)} / ${h(d.model)} · ${h(d.deliveryStatus)}`;
+        const st = disclosureProviderState(d);
+        const statusText =
+          st === 'not_called'
+            ? `Máy chủ cục bộ từ chối trước provider (${h(d.errorCode || 'not_sent')} · not_sent · 0 lượt gọi provider)`
+            : st === 'pending'
+              ? `${h(d.provider)} / ${h(d.model)} · đang chờ phản hồi`
+              : st === 'unknown'
+                ? `${h(d.provider)} / ${h(d.model)} · ${h(d.deliveryStatus || 'transport_unknown')} (chưa xác định)`
+                : `${h(d.provider)} / ${h(d.model)} · ${h(d.deliveryStatus)}`;
         return `<li><b>Gói ${d.part}/${d.total}</b> · ${statusText}<br><small>Tệp: ${files} · Ngữ cảnh: ${ctxs}</small></li>`;
       })
       .join('');
   return `<div class="ai-disclosure">
-    ${sentToProvider.length ? `<p><b>Dữ liệu đã chuyển cho provider (${sentToProvider.length} gói):</b></p><ul>${formatItems(sentToProvider)}</ul>` : '<p><b>Dữ liệu đã chuyển cho provider:</b> 0 gói.</p>'}
-    ${blockedLocal.length ? `<p><b>Yêu cầu tới máy chủ cục bộ bị chặn trước khi gọi provider (${blockedLocal.length}):</b></p><ul>${formatItems(blockedLocal)}</ul>` : ''}
+    ${called.length ? `<p><b>Dữ liệu đã chuyển cho provider (${called.length} gói):</b></p><ul>${formatItems(called)}</ul>` : '<p><b>Dữ liệu đã chuyển cho provider:</b> 0 gói.</p>'}
+    ${pending.length ? `<p><b>Đang chờ phản hồi (${pending.length} gói — chưa xác nhận đã tới provider):</b></p><ul>${formatItems(pending)}</ul>` : ''}
+    ${unknown.length ? `<p><b>Chưa xác định đã tới provider hay chưa (${unknown.length} gói — mất kết nối hoặc hủy giữa chừng):</b></p><ul>${formatItems(unknown)}</ul>` : ''}
+    ${notCalled.length ? `<p><b>Chắc chắn chưa gọi provider — máy chủ cục bộ chặn trước khi gửi (${notCalled.length} gói · 0 lượt gọi provider):</b></p><ul>${formatItems(notCalled)}</ul>` : ''}
   </div>`;
+}
+
+export function renderRevokeControlsHtml(changedRows = [], ctxRows = []) {
+  const buttonLocal = (action, labelHtml, extra = '') =>
+    btn('ai-local', labelHtml, 'X', 'outline tiny', extra).replace(
+      'data-action="ai-local"',
+      'data-ai="' + action + '"',
+    );
+  return (
+    changedRows.map((f) => buttonLocal('revoke-file', 'Thu hồi ' + h(f.path), attr(f.path))).join('') +
+    ctxRows.map((c) => buttonLocal('revoke-ctx', 'Thu hồi ' + h(c.symbol), attr(c.id))).join('')
+  );
 }
 
 export function renderPlanSummaryHtml(session) {
@@ -244,7 +359,7 @@ export function configureAI({ report, task, existing, modal, apply }) {
     const models = discovered.get(id());
     const names = [...new Set([...(models || provider().presets), current()])];
     return `<div class="model-pick">
-      <label>Model cho ${provider().label}
+      <label>Model cho ${h(provider().label)}
        <select id="ai-model">${names.map((m) => `<option value="${h(m)}" ${m === current() && !custom ? 'selected' : ''}>${h(m)}</option>`).join('')}
          <option value="" ${custom ? 'selected' : ''}>Nhập model ID khác…</option></select></label>
       ${button('list', 'Tải danh sách', 'RotateCcw', 'outline')}
@@ -385,7 +500,7 @@ export function configureAI({ report, task, existing, modal, apply }) {
           .map(([k, v]) =>
             button(
               'provider',
-              `<span class="mark-${k}">${ico({ openai: 'Network', anthropic: 'Sun', gemini: 'Sparkles', ollama: 'Server' }[k], 19)}</span>${v.label}`,
+              `<span class="mark-${k}">${ico({ openai: 'Network', anthropic: 'Sun', gemini: 'Sparkles', ollama: 'Server' }[k], 19)}</span>${h(v.label)}`,
               '',
               k === id() ? 'picked' : '',
               attr(k) + ' aria-pressed="' + (k === id()) + '"',
@@ -586,9 +701,8 @@ export function configureAI({ report, task, existing, modal, apply }) {
       <progress id="ai-bar" value="${done}" max="${Math.max(total, 1)}"></progress>
       <div class="ai-scope-group">
         <b>Thu hồi giữa lượt chạy (chặn ngay các gói tiếp theo)</b>
-        <div class="row wrap">
-          ${changedRows.map((f) => button('revoke-file', 'Thu hồi ' + f.path, 'X', 'outline tiny', attr(f.path))).join('')}
-          ${ctxRows.map((c) => button('revoke-ctx', 'Thu hồi ' + c.symbol, 'X', 'outline tiny', attr(c.id))).join('')}
+        <div id="ai-revoke-controls" class="row wrap">
+          ${renderRevokeControlsHtml(changedRows, ctxRows)}
         </div>
       </div>
       ${renderSentDisclosureHtml(disclosures)}
@@ -638,24 +752,7 @@ export function configureAI({ report, task, existing, modal, apply }) {
     lastProgress = null;
     renderRunning();
 
-    const transport = async (prov, mod, packet, opts) => {
-      const res = await api(
-        {
-          action: 'review',
-          packetVersion: 'context-v1',
-          provider: prov,
-          model: mod,
-          limits: {
-            maxPacketChars: opts?.maxPacketChars ?? session.getState().limits.maxPacketChars,
-            maxPayloadBytes: opts?.maxPayloadBytes ?? session.getState().limits.maxPayloadBytes,
-            maxRequests: session.getState().limits.maxRequests,
-          },
-          packet,
-        },
-        opts?.signal || job.signal,
-      );
-      return res.text;
-    };
+    const transport = createLocalApiTransport(session);
 
     const runFn = retryFrom
       ? (opts) => session.retryApiReview(retryFrom, opts)

@@ -22,7 +22,13 @@ import {
   createAiSessionState,
   resolveCitationTarget,
 } from '../web/ai-state.js';
-import { aiResult, renderPlanSummaryHtml, renderSentDisclosureHtml } from '../web/ai.js';
+import {
+  aiResult,
+  createLocalApiTransport,
+  renderPlanSummaryHtml,
+  renderRevokeControlsHtml,
+  renderSentDisclosureHtml,
+} from '../web/ai.js';
 import { CANARIES, leakAndExclusion, roundingPair, sameLineAccessors } from '../fixtures/context.mjs';
 import { meta } from '../fixtures/review.mjs';
 
@@ -265,32 +271,98 @@ test('DF-506.3 · offline 0 network, unified Preview/Manual/Copy/API payloads, m
   const oldPacket = session.getSanitizedPackets()[0];
   const oldPrompt = session.getPromptForPart(0);
   session.markManualCopied(0);
-  assert.equal(oldPrompt, formatPromptForPacket(oldPacket, session.getState().plan.limits));
+  assert.equal(
+    oldPrompt,
+    formatPromptForPacket(oldPacket, session.getState().plan.limits, { planId: oldPlanId }),
+  );
+  assert.equal(oldPrompt.includes(oldPlanId), true);
+  assert.equal(oldPrompt.includes('"part":1'), true);
 
   // Deselect context -> old manual prompt invalidated; new prompt matches new API packet exactly
   session.toggleContextSnippet(renewCur.id, false);
+  const newPlanId = session.getState().plan.planId;
+  assert.notEqual(newPlanId, oldPlanId);
   assert.equal(session.getState().invalidatedManualPlanId, oldPlanId);
   assert.equal(session.getState().manualImportedCount, 0);
   const newPacket = session.getSanitizedPackets()[0];
   const newPrompt = session.getPromptForPart(0);
-  assert.equal(newPrompt, instructions + '\n\n' + JSON.stringify(newPacket));
+  assert.equal(
+    newPrompt,
+    formatPromptForPacket(newPacket, session.getState().plan.limits, { planId: newPlanId }),
+  );
+  assert.equal(newPrompt.includes(newPlanId), true);
+  assert.equal(newPrompt.endsWith('\n\n' + JSON.stringify(newPacket)), true);
+  assert.equal(newPrompt.startsWith(instructions), true);
   assert.deepEqual(Object.keys(newPacket).sort(), [...ALLOWED_PACKET_KEYS].sort());
   assert.equal(newPacket.context.length, 0);
 
-  // Reject stale planId or wrong part or ungrounded citation from old scope
+  // Strict manual rejection: missing or null planId/part MUST fail even with empty findings or matching A citations
+  const pricingOnlyFinding = JSON.parse(makeValidReplyForPacket(newPacket)).findings[0];
+  const missingBothWithFinding = JSON.stringify({
+    summary: 'Old A+B summary',
+    impact: 'Old A+B impact',
+    findings: [pricingOnlyFinding],
+  });
+  const missingBothEmptyFindings = JSON.stringify({
+    summary: 'Old A+B summary',
+    impact: 'Old A+B impact',
+    findings: [],
+  });
+  assert.throws(() => session.importManualPart(0, missingBothWithFinding), /stale_plan/);
+  assert.throws(() => session.importManualPart(0, missingBothEmptyFindings), /stale_plan/);
+
+  // Null / old planId with valid part -> stale_plan (even with findings: [])
   assert.throws(
-    () => session.importManualPart(0, makeValidReplyForPacket(oldPacket, { planId: oldPlanId })),
+    () =>
+      session.importManualPart(
+        0,
+        JSON.stringify({ planId: null, part: 1, summary: 'S', impact: 'I', findings: [] }),
+      ),
     /stale_plan/,
   );
   assert.throws(
-    () => session.importManualPart(0, makeValidReplyForPacket(newPacket, { part: 2 })),
+    () => session.importManualPart(0, makeValidReplyForPacket(oldPacket, { planId: oldPlanId, part: 1 })),
+    /stale_plan/,
+  );
+  assert.throws(
+    () =>
+      session.importManualPart(
+        0,
+        JSON.stringify({ planId: oldPlanId, part: 1, summary: 'S', impact: 'I', findings: [] }),
+      ),
+    /stale_plan/,
+  );
+
+  // Valid planId with missing, null, or mismatched part -> cross_packet_citation (even with findings: [])
+  assert.throws(
+    () =>
+      session.importManualPart(
+        0,
+        JSON.stringify({ planId: newPlanId, summary: 'S', impact: 'I', findings: [] }),
+      ),
     /cross_packet_citation/,
   );
   assert.throws(
     () =>
       session.importManualPart(
         0,
+        JSON.stringify({ planId: newPlanId, part: null, summary: 'S', impact: 'I', findings: [] }),
+      ),
+    /cross_packet_citation/,
+  );
+  assert.throws(
+    () => session.importManualPart(0, makeValidReplyForPacket(newPacket, { planId: newPlanId, part: 2 })),
+    /cross_packet_citation/,
+  );
+
+  // Ungrounded citation from revoked scope (even with newPlanId and part: 1) is rejected
+  assert.throws(
+    () =>
+      session.importManualPart(
+        0,
         JSON.stringify({
+          planId: newPlanId,
+          part: 1,
           summary: 'Old',
           impact: 'Old',
           findings: [
@@ -312,8 +384,8 @@ test('DF-506.3 · offline 0 network, unified Preview/Manual/Copy/API payloads, m
     /path_not_in_packet|all_citations_rejected/,
   );
 
-  // Valid manual import sets deliveryStatus = 'imported_manual'
-  session.importManualPart(0, makeValidReplyForPacket(newPacket));
+  // Valid manual import requires BOTH exact planId and part -> sets deliveryStatus = 'imported_manual'
+  session.importManualPart(0, makeValidReplyForPacket(newPacket, { planId: newPlanId, part: 1 }));
   const manualCombined = session.finalizeManualReview();
   assert.equal(manualCombined.runStatus, 'completed');
   assert.equal(manualCombined.deliveryStatus, 'imported_manual');
@@ -792,4 +864,241 @@ test('DF-506.6 · empty selection, B08 budget exceeded, UI summary HTML, and /ap
   assert.equal(resV04.status, 200);
   assert.deepEqual(resV04.json(), { text: validReply });
   assert.equal(upstreamCalls, 2);
+});
+
+function unescapeHtmlEntities(str) {
+  return str
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, '>')
+    .replace(/&lt;/g, '<')
+    .replace(/&amp;/g, '&');
+}
+
+function parseRevokeButtons(html) {
+  const tagNames = [];
+  for (const m of html.matchAll(/<\/?([a-zA-Z0-9-]+)(?:\s|>)/g)) {
+    tagNames.push(m[1].toLowerCase());
+  }
+  const buttons = [];
+  for (const m of html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)) {
+    const attrsRaw = m[1];
+    const inner = m[2];
+    const dataset = {};
+    for (const am of attrsRaw.matchAll(/data-([a-z0-9-]+)="([^"]*)"/g)) {
+      dataset[am[1]] = unescapeHtmlEntities(am[2]);
+    }
+    const textContent = unescapeHtmlEntities(inner.replace(/<[^>]+>/g, ''));
+    buttons.push({ dataset, textContent });
+  }
+  return { tagNames, buttons };
+}
+
+test('DF-506.7 · revoke button labels escape HTML entities, spawn zero DOM elements, and revoke exact items on click', () => {
+  const maliciousPath = `<img src=x onerror=alert(1)>&"'.ts`;
+  const maliciousSymbol = `fn<T>&<b>x</b>`;
+  const task = 'Kiểm tra thoát HTML trong nút thu hồi.';
+  const rp = roundingPair();
+  const baseReport = rp.direct;
+  const xssReport = {
+    ...baseReport,
+    files: [
+      ...baseReport.files,
+      {
+        path: maliciousPath,
+        added: 1,
+        removed: 0,
+        old: '',
+        current: 'export function safe() { return 1; }',
+      },
+    ],
+    nodes: [
+      ...baseReport.nodes,
+      {
+        id: `${maliciousPath}::${maliciousSymbol}`,
+        name: maliciousSymbol,
+        path: maliciousPath,
+        kind: 'function',
+        state: 'same',
+        test: false,
+        old: { line: 1, code: 'export function safe() { return 0; }', steps: [] },
+        current: { line: 1, code: 'export function safe() { return 1; }', steps: [] },
+      },
+    ],
+  };
+
+  const session = createAiSessionState({
+    report: xssReport,
+    task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+  const changedRows = session.getChangedFileRows().filter((f) => f.selected);
+  const ctxRows = [{ id: `${maliciousPath}::${maliciousSymbol}#current:L1-L1`, symbol: maliciousSymbol }];
+
+  const html = renderRevokeControlsHtml(changedRows, ctxRows);
+  const parsed = parseRevokeButtons(html);
+
+  // Only safe button + icon tags exist; zero injected <img>, <b>, or <script> tags
+  for (const tag of parsed.tagNames) {
+    assert.ok(['button', 'svg', 'path'].includes(tag), `Unexpected injected tag: <${tag}>`);
+  }
+
+  const fileBtn = parsed.buttons.find((b) => b.dataset.val === maliciousPath);
+  const ctxBtn = parsed.buttons.find((b) => b.dataset.val === ctxRows[0].id);
+  assert.ok(fileBtn);
+  assert.ok(ctxBtn);
+  assert.equal(fileBtn.dataset.ai, 'revoke-file');
+  assert.equal(fileBtn.textContent, `Thu hồi ${maliciousPath}`);
+  assert.equal(ctxBtn.dataset.ai, 'revoke-ctx');
+  assert.equal(ctxBtn.textContent, `Thu hồi ${maliciousSymbol}`);
+
+  // Simulate clicking the file revoke button using its dataset.val
+  session.toggleChangedFile(fileBtn.dataset.val, false);
+  const afterFile = session.getChangedFileRows().find((f) => f.path === maliciousPath);
+  assert.equal(afterFile.selected, false);
+  assert.equal(afterFile.reason, 'outside_selection');
+});
+
+test('DF-506.8 · UI transport & disclosure distinguish pending, 403/413 not_called, disconnect unknown, and 200 called', async () => {
+  const rp = roundingPair();
+  let upstreamCalls = 0;
+  let nextReply = makeValidReplyForPacket(planReview(rp.direct, rp.task, { changedPaths: ['pricing.ts'] }).packets[0]);
+  const s = server({
+    env: { OPENAI_API_KEY: 'sk-mock-local-test' },
+    pair: 'b'.repeat(36),
+    allowedOrigin: 'https://allowed.example',
+    fetcher: async () => {
+      upstreamCalls++;
+      return Response.json({ output: [{ content: [{ type: 'output_text', text: nextReply }] }] });
+    },
+  });
+
+  const makeHttpFetcher = (headersOverride = {}, hook = null) => {
+    return async (url, init) => {
+      if (hook) await hook(url, init);
+      const res = await dispatchHttp(s, {
+        method: init.method,
+        url: '/api/ai',
+        headers: { ...init.headers, ...headersOverride },
+        body: init.body,
+      });
+      return new Response(res.text, { status: res.status, headers: res.headers });
+    };
+  };
+
+  // 1. Pending (in-flight) -> providerState: 'pending', providerCalled: null, HTML says Đang chờ phản hồi + 0 gói sent
+  const pendingDeferred = makeDeferred();
+  const pendingDispatched = makeDeferred();
+  const pendingSession = createAiSessionState({
+    report: rp.direct,
+    task: rp.task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+  pendingSession.confirmCurrentPlan();
+  const pendingTransport = createLocalApiTransport(pendingSession, {
+    sameOrigin: true,
+    baseUrl: 'http://127.0.0.1:4173',
+    fetcher: makeHttpFetcher({}, async () => {
+      pendingDispatched.resolve();
+      await pendingDeferred.promise;
+    }),
+  });
+  const pendingRun = pendingSession.runApiReview({ transport: pendingTransport });
+  await pendingDispatched.promise;
+  const inFlightDisclosures = pendingSession.getSentDisclosure();
+  assert.equal(inFlightDisclosures[0].providerState, 'pending');
+  assert.equal(inFlightDisclosures[0].providerCalled, null);
+  const pendingHtml = renderSentDisclosureHtml(inFlightDisclosures);
+  assert.match(pendingHtml, /Dữ liệu đã chuyển cho provider:<\/b> 0 gói/);
+  assert.match(pendingHtml, /Đang chờ phản hồi/);
+  assert.equal(upstreamCalls, 0);
+
+  pendingDeferred.resolve();
+  const okAfterPending = await pendingRun;
+  assert.equal(upstreamCalls, 1);
+  assert.equal(okAfterPending.runStatus, 'completed');
+  assert.equal(okAfterPending.sentDisclosure[0].providerState, 'called');
+  assert.equal(okAfterPending.sentDisclosure[0].providerCalled, true);
+  assert.equal(okAfterPending.sentDisclosure[0].deliveryStatus, 'completed_valid');
+  const calledHtml = renderSentDisclosureHtml(okAfterPending.sentDisclosure);
+  assert.match(calledHtml, /Dữ liệu đã chuyển cho provider \(1 gói\)/);
+
+  // 2. 403 invalid pairing -> 0 provider calls, providerState: 'not_called', providerCalled: false
+  const forbiddenSession = createAiSessionState({
+    report: rp.direct,
+    task: rp.task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+  forbiddenSession.confirmCurrentPlan();
+  const forbiddenTransport = createLocalApiTransport(forbiddenSession, {
+    sameOrigin: false,
+    code: 'c'.repeat(36),
+    baseUrl: 'http://127.0.0.1:4173',
+    fetcher: makeHttpFetcher({ origin: 'https://allowed.example' }),
+  });
+  const forbiddenRes = await forbiddenSession.runApiReview({ transport: forbiddenTransport });
+  assert.equal(upstreamCalls, 1);
+  assert.equal(forbiddenRes.partOutcomes[0].deliveryStatus, 'not_sent');
+  assert.equal(forbiddenRes.sentDisclosure[0].providerState, 'not_called');
+  assert.equal(forbiddenRes.sentDisclosure[0].providerCalled, false);
+  const forbiddenHtml = renderSentDisclosureHtml(forbiddenRes.sentDisclosure);
+  assert.match(forbiddenHtml, /Dữ liệu đã chuyển cho provider:<\/b> 0 gói/);
+  assert.match(forbiddenHtml, /Chắc chắn chưa gọi provider/);
+  assert.match(forbiddenHtml, /0 lượt gọi provider/);
+
+  // 3. 413 oversized >200KB -> 0 provider calls, providerState: 'not_called', providerCalled: false
+  const hugeCode = `export function big() {\n  return "${'x'.repeat(210000)}";\n}`;
+  const hugeReport = analyze(
+    new Map([['big.ts', 'export function big() { return ""; }']]),
+    new Map([['big.ts', hugeCode]]),
+    { ...meta, task: rp.task },
+  );
+  const hugeSession = createAiSessionState({
+    report: hugeReport,
+    task: rp.task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: { maxPacketChars: 300000, maxPayloadBytes: 300000, maxRequests: 5 },
+  });
+  hugeSession.confirmCurrentPlan();
+  const hugeTransport = createLocalApiTransport(hugeSession, {
+    sameOrigin: true,
+    baseUrl: 'http://127.0.0.1:4173',
+    fetcher: makeHttpFetcher(),
+  });
+  const hugeRes = await hugeSession.runApiReview({ transport: hugeTransport });
+  assert.equal(upstreamCalls, 1);
+  assert.equal(hugeRes.partOutcomes[0].deliveryStatus, 'not_sent');
+  assert.equal(hugeRes.sentDisclosure[0].providerState, 'not_called');
+  assert.equal(hugeRes.sentDisclosure[0].providerCalled, false);
+  const hugeHtml = renderSentDisclosureHtml(hugeRes.sentDisclosure);
+  assert.match(hugeHtml, /Dữ liệu đã chuyển cho provider:<\/b> 0 gói/);
+  assert.match(hugeHtml, /Chắc chắn chưa gọi provider/);
+
+  // 4. Connection error / disconnect -> providerState: 'unknown', providerCalled: null, HTML says Chưa xác định
+  const netSession = createAiSessionState({
+    report: rp.direct,
+    task: rp.task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+  netSession.confirmCurrentPlan();
+  const netTransport = createLocalApiTransport(netSession, {
+    sameOrigin: true,
+    baseUrl: 'http://127.0.0.1:4173',
+    fetcher: async () => {
+      throw new TypeError('Failed to fetch');
+    },
+  });
+  const netRes = await netSession.runApiReview({ transport: netTransport });
+  assert.equal(upstreamCalls, 1);
+  assert.equal(netRes.partOutcomes[0].deliveryStatus, 'transport_unknown');
+  assert.equal(netRes.sentDisclosure[0].providerState, 'unknown');
+  assert.equal(netRes.sentDisclosure[0].providerCalled, null);
+  const netHtml = renderSentDisclosureHtml(netRes.sentDisclosure);
+  assert.match(netHtml, /Dữ liệu đã chuyển cho provider:<\/b> 0 gói/);
+  assert.match(netHtml, /Chưa xác định đã tới provider hay chưa/);
 });

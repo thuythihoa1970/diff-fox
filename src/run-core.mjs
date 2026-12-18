@@ -202,9 +202,13 @@ export function sanitizeOutgoingPacket(packet, limits = DEFAULT_LIMITS) {
   return clean;
 }
 
-export function formatPromptForPacket(packet, limits = DEFAULT_LIMITS) {
+export function formatPromptForPacket(packet, limits = DEFAULT_LIMITS, opts = {}) {
   const clean = sanitizeOutgoingPacket(packet, limits);
-  return instructions + '\n\n' + JSON.stringify(clean);
+  const planId = typeof opts?.planId === 'string' && opts.planId.trim() ? opts.planId.trim() : null;
+  const bindingHeader = planId
+    ? `\nInclude exact top-level fields "planId":"${planId}" and "part":${clean.part} in your JSON response (part ${clean.part}/${clean.total}).`
+    : '';
+  return instructions + bindingHeader + '\n\n' + JSON.stringify(clean);
 }
 
 export function packetHash(packet) {
@@ -620,9 +624,9 @@ export async function executePlannedReview({
   };
 
   const outcomes = [];
-  const pushOutcome = (outcome) => {
+  const pushOutcome = (outcome, meta = null) => {
     outcomes.push(outcome);
-    onPacketSettled?.(outcome);
+    onPacketSettled?.(outcome, meta);
   };
   let revokedMidRun = false;
   let revokedNextPlan = null;
@@ -647,6 +651,7 @@ export async function executePlannedReview({
           error,
           errorCode,
         ),
+        { providerState: 'not_called', providerCalled: false, localServerRejected: false },
       );
     }
   };
@@ -714,27 +719,48 @@ export async function executePlannedReview({
       });
     } catch (err) {
       const deliveryStatus = classifyTransportError(err, signal);
-      pushOutcome({
-        part: pkt.part,
-        total: pkt.total,
-        planId: freshPlan.planId,
-        provider: providerId,
-        model: modelId,
-        packetHash: hash,
-        deliveryStatus,
-        attempted: 0,
-        valid: 0,
-        rejected: 0,
-        rejectedDetails: [],
-        summary: '',
-        impact: '',
-        issues: [],
-        error: sanitizeErrorMessage(err, env),
-        errorCode: err?.code || deliveryStatus,
-        reused: false,
-        stalePlan: false,
-        partMismatch: false,
-      });
+      const providerState =
+        err?.providerState && ['not_called', 'called', 'unknown'].includes(err.providerState)
+          ? err.providerState
+          : deliveryStatus === 'not_sent' || deliveryStatus === 'cancelled_before_send'
+            ? 'not_called'
+            : deliveryStatus === 'transport_unknown' || deliveryStatus === 'aborted_in_flight'
+              ? 'unknown'
+              : err?.providerCalled === false
+                ? 'not_called'
+                : err?.providerCalled === true
+                  ? 'called'
+                  : 'unknown';
+      const providerCalled =
+        providerState === 'called' ? true : providerState === 'not_called' ? false : null;
+      pushOutcome(
+        {
+          part: pkt.part,
+          total: pkt.total,
+          planId: freshPlan.planId,
+          provider: providerId,
+          model: modelId,
+          packetHash: hash,
+          deliveryStatus,
+          attempted: 0,
+          valid: 0,
+          rejected: 0,
+          rejectedDetails: [],
+          summary: '',
+          impact: '',
+          issues: [],
+          error: sanitizeErrorMessage(err, env),
+          errorCode: err?.code || deliveryStatus,
+          reused: false,
+          stalePlan: false,
+          partMismatch: false,
+        },
+        {
+          providerState,
+          providerCalled,
+          localServerRejected: Boolean(err?.localServerRejected || providerState === 'not_called'),
+        },
+      );
 
       const postErrCheck = await checkLivePlan();
       if (postErrCheck.unavailable) {
@@ -758,27 +784,30 @@ export async function executePlannedReview({
     }
 
     if (signal?.aborted) {
-      pushOutcome({
-        part: pkt.part,
-        total: pkt.total,
-        planId: freshPlan.planId,
-        provider: providerId,
-        model: modelId,
-        packetHash: hash,
-        deliveryStatus: 'aborted_in_flight',
-        attempted: 0,
-        valid: 0,
-        rejected: 0,
-        rejectedDetails: [],
-        summary: '',
-        impact: '',
-        issues: [],
-        error: 'Đã dừng review.',
-        errorCode: 'aborted_in_flight',
-        reused: false,
-        stalePlan: false,
-        partMismatch: false,
-      });
+      pushOutcome(
+        {
+          part: pkt.part,
+          total: pkt.total,
+          planId: freshPlan.planId,
+          provider: providerId,
+          model: modelId,
+          packetHash: hash,
+          deliveryStatus: 'aborted_in_flight',
+          attempted: 0,
+          valid: 0,
+          rejected: 0,
+          rejectedDetails: [],
+          summary: '',
+          impact: '',
+          issues: [],
+          error: 'Đã dừng review.',
+          errorCode: 'aborted_in_flight',
+          reused: false,
+          stalePlan: false,
+          partMismatch: false,
+        },
+        { providerState: 'called', providerCalled: true, localServerRejected: false },
+      );
       const postAbortCheck = await checkLivePlan();
       if (postAbortCheck.unavailable) {
         liveStateUnavailable = true;
@@ -798,54 +827,60 @@ export async function executePlannedReview({
     if (postCheck.unavailable) {
       liveStateUnavailable = true;
       liveStateError = postCheck.error;
-      pushOutcome({
-        part: pkt.part,
-        total: pkt.total,
-        planId: freshPlan.planId,
-        provider: providerId,
-        model: modelId,
-        packetHash: hash,
-        deliveryStatus: 'sent_no_valid_result',
-        attempted: 0,
-        valid: 0,
-        rejected: 0,
-        rejectedDetails: [],
-        summary: '',
-        impact: '',
-        issues: [],
-        error: postCheck.error,
-        errorCode: 'live_state_unavailable',
-        reused: false,
-        stalePlan: false,
-        partMismatch: false,
-      });
+      pushOutcome(
+        {
+          part: pkt.part,
+          total: pkt.total,
+          planId: freshPlan.planId,
+          provider: providerId,
+          model: modelId,
+          packetHash: hash,
+          deliveryStatus: 'sent_no_valid_result',
+          attempted: 0,
+          valid: 0,
+          rejected: 0,
+          rejectedDetails: [],
+          summary: '',
+          impact: '',
+          issues: [],
+          error: postCheck.error,
+          errorCode: 'live_state_unavailable',
+          reused: false,
+          stalePlan: false,
+          partMismatch: false,
+        },
+        { providerState: 'called', providerCalled: true, localServerRejected: false },
+      );
       markRemainingCancelled(i + 1, postCheck.error, 'live_state_unavailable');
       break;
     }
     if (postCheck.changed) {
       revokedMidRun = true;
       revokedNextPlan = postCheck.livePlan;
-      pushOutcome({
-        part: pkt.part,
-        total: pkt.total,
-        planId: freshPlan.planId,
-        provider: providerId,
-        model: modelId,
-        packetHash: hash,
-        deliveryStatus: 'sent_no_valid_result',
-        attempted: 0,
-        valid: 0,
-        rejected: 0,
-        rejectedDetails: [],
-        summary: '',
-        impact: '',
-        issues: [],
-        error: 'Quyền đã bị thu hồi khi gói đang xử lý.',
-        errorCode: 'revoked_mid_run',
-        reused: false,
-        stalePlan: true,
-        partMismatch: false,
-      });
+      pushOutcome(
+        {
+          part: pkt.part,
+          total: pkt.total,
+          planId: freshPlan.planId,
+          provider: providerId,
+          model: modelId,
+          packetHash: hash,
+          deliveryStatus: 'sent_no_valid_result',
+          attempted: 0,
+          valid: 0,
+          rejected: 0,
+          rejectedDetails: [],
+          summary: '',
+          impact: '',
+          issues: [],
+          error: 'Quyền đã bị thu hồi khi gói đang xử lý.',
+          errorCode: 'revoked_mid_run',
+          reused: false,
+          stalePlan: true,
+          partMismatch: false,
+        },
+        { providerState: 'called', providerCalled: true, localServerRejected: false },
+      );
       markRemainingCancelled(i + 1, 'Quyền đã bị thu hồi giữa chừng.', 'revoked_mid_run');
       break;
     }
@@ -856,65 +891,71 @@ export async function executePlannedReview({
         expectedPart: pkt.part,
         allPackets: sanitizedPackets,
       });
-      pushOutcome({
-        part: pkt.part,
-        total: pkt.total,
-        planId: freshPlan.planId,
-        provider: providerId,
-        model: modelId,
-        packetHash: hash,
-        deliveryStatus: verified.deliveryStatus,
-        attempted: verified.attempted,
-        valid: verified.valid,
-        rejected: verified.rejected,
-        rejectedDetails: verified.rejectedDetails,
-        summary: verified.summary,
-        impact: verified.impact,
-        issues: verified.issues,
-        error: verified.stalePlan
-          ? 'Phản hồi thuộc planId cũ.'
-          : verified.partMismatch
-            ? 'Phản hồi lệch chỉ số gói.'
-            : verified.allRejected
-              ? 'Toàn bộ trích dẫn không khớp dữ liệu gói.'
-              : null,
-        errorCode: verified.stalePlan
-          ? 'stale_plan'
-          : verified.partMismatch
-            ? 'cross_packet_citation'
-            : verified.allRejected
-              ? 'all_citations_rejected'
-              : null,
-        reused: false,
-        stalePlan: verified.stalePlan,
-        partMismatch: verified.partMismatch,
-      });
+      pushOutcome(
+        {
+          part: pkt.part,
+          total: pkt.total,
+          planId: freshPlan.planId,
+          provider: providerId,
+          model: modelId,
+          packetHash: hash,
+          deliveryStatus: verified.deliveryStatus,
+          attempted: verified.attempted,
+          valid: verified.valid,
+          rejected: verified.rejected,
+          rejectedDetails: verified.rejectedDetails,
+          summary: verified.summary,
+          impact: verified.impact,
+          issues: verified.issues,
+          error: verified.stalePlan
+            ? 'Phản hồi thuộc planId cũ.'
+            : verified.partMismatch
+              ? 'Phản hồi lệch chỉ số gói.'
+              : verified.allRejected
+                ? 'Toàn bộ trích dẫn không khớp dữ liệu gói.'
+                : null,
+          errorCode: verified.stalePlan
+            ? 'stale_plan'
+            : verified.partMismatch
+              ? 'cross_packet_citation'
+              : verified.allRejected
+                ? 'all_citations_rejected'
+                : null,
+          reused: false,
+          stalePlan: verified.stalePlan,
+          partMismatch: verified.partMismatch,
+        },
+        { providerState: 'called', providerCalled: true, localServerRejected: false },
+      );
       if (verified.deliveryStatus !== 'completed_valid' && !continueOnPacketError) {
         markRemainingCancelled(i + 1);
         break;
       }
     } catch (err) {
-      pushOutcome({
-        part: pkt.part,
-        total: pkt.total,
-        planId: freshPlan.planId,
-        provider: providerId,
-        model: modelId,
-        packetHash: hash,
-        deliveryStatus: 'sent_no_valid_result',
-        attempted: 0,
-        valid: 0,
-        rejected: 0,
-        rejectedDetails: [],
-        summary: '',
-        impact: '',
-        issues: [],
-        error: sanitizeErrorMessage(err, env),
-        errorCode: err?.code || 'invalid_response',
-        reused: false,
-        stalePlan: false,
-        partMismatch: false,
-      });
+      pushOutcome(
+        {
+          part: pkt.part,
+          total: pkt.total,
+          planId: freshPlan.planId,
+          provider: providerId,
+          model: modelId,
+          packetHash: hash,
+          deliveryStatus: 'sent_no_valid_result',
+          attempted: 0,
+          valid: 0,
+          rejected: 0,
+          rejectedDetails: [],
+          summary: '',
+          impact: '',
+          issues: [],
+          error: sanitizeErrorMessage(err, env),
+          errorCode: err?.code || 'invalid_response',
+          reused: false,
+          stalePlan: false,
+          partMismatch: false,
+        },
+        { providerState: 'called', providerCalled: true, localServerRejected: false },
+      );
       if (!continueOnPacketError) {
         markRemainingCancelled(i + 1);
         break;

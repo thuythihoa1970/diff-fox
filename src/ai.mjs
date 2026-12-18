@@ -329,9 +329,9 @@ export function verifyPacketReview(raw, packet, opts = {}) {
 
   if (
     expectedPlanId &&
-    parsed.planId !== undefined &&
-    parsed.planId !== null &&
-    parsed.planId !== expectedPlanId
+    (opts.requirePlanId
+      ? parsed.planId !== expectedPlanId
+      : parsed.planId !== undefined && parsed.planId !== null && parsed.planId !== expectedPlanId)
   ) {
     const rejectedDetails = parsed.findings.length
       ? parsed.findings.map((f, index) => ({
@@ -362,9 +362,9 @@ export function verifyPacketReview(raw, packet, opts = {}) {
 
   if (
     Number.isSafeInteger(expectedPart) &&
-    parsed.part !== undefined &&
-    parsed.part !== null &&
-    parsed.part !== expectedPart
+    (opts.requirePart
+      ? parsed.part !== expectedPart
+      : parsed.part !== undefined && parsed.part !== null && parsed.part !== expectedPart)
   ) {
     const rejectedDetails = parsed.findings.length
       ? parsed.findings.map((f, index) => ({
