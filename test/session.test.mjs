@@ -324,6 +324,56 @@ test('TC2 (B11) · distinguishes called, not_called, unknown, reused (0 new send
   const htmlRetry = aiResult(impRetry.review.ai, impRetry.model.files.length);
   assert.match(htmlRetry, /dùng lại|tái sử dụng/);
   assert.match(htmlRetry, /chưa rõ tới provider|Chưa xác định/);
+  const htmlRetryCurrentSection = htmlRetry.split('<details class="ai-disclosure-history"')[0];
+  assert.equal(htmlRetryCurrentSection.includes('Chắc chắn chưa gọi provider'), false);
+  assert.equal(htmlRetryCurrentSection.includes('chưa gửi:'), false);
+  const mdRetry = markdown(impRetry.model, checklist(impRetry.model, impRetry.review.task), impRetry.review, 'comment');
+  assert.match(mdRetry, /chưa rõ tới provider: 1/);
+  assert.equal(mdRetry.includes('chưa gửi:'), false);
+
+  // DeliveryStatus always overrides contradictory providerState in classifier, and import rejects tampered unknown -> not_called
+  assert.equal(
+    classifyPacketOutcomeState({ deliveryStatus: 'transport_unknown', providerState: 'not_called', reused: false }),
+    'unknown',
+  );
+  const tamperedUnknownPartOnly = structuredClone(expRetry);
+  tamperedUnknownPartOnly.ai.partOutcomes[1].providerState = 'not_called';
+  assert.throws(
+    () => importSession(tamperedUnknownPartOnly),
+    (err) => err instanceof SessionImportError && err.code === 'packet_state_mismatch',
+  );
+  const tamperedUnknownBoth = structuredClone(expRetry);
+  tamperedUnknownBoth.ai.partOutcomes[1].providerState = 'not_called';
+  tamperedUnknownBoth.ai.sentDisclosure[0].providerState = 'not_called';
+  assert.throws(
+    () => importSession(tamperedUnknownBoth),
+    (err) => err instanceof SessionImportError,
+  );
+
+  // Redacted retry export retains reused & unknown states in readOnlyHistory while rejecting unknown -> not_called
+  const redactedRetryExp = JSON.parse(
+    JSON.stringify(
+      portable(
+        report,
+        {
+          ...review,
+          revokedScope: { excludedPaths: ['a.ts'], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
+        },
+        assess(report, rows, review),
+      ),
+    ),
+  );
+  const impRedactedRetry = importSession(redactedRetryExp);
+  assert.equal(impRedactedRetry.mode, 'readOnlyHistory');
+  assert.equal(impRedactedRetry.retryReusable, false);
+  assert.equal(classifyPacketOutcomeState(impRedactedRetry.review.ai.partOutcomes[0]), 'reused');
+  assert.equal(classifyPacketOutcomeState(impRedactedRetry.review.ai.partOutcomes[1]), 'unknown');
+  const tamperedRedactedUnknown = structuredClone(redactedRetryExp);
+  tamperedRedactedUnknown.ai.partOutcomes[1].providerState = 'not_called';
+  assert.throws(
+    () => importSession(tamperedRedactedUnknown),
+    (err) => err instanceof SessionImportError && err.code === 'packet_state_mismatch',
+  );
 
   // Manual import preserves priorSessionDisclosures with 0 API calls in current run
   const sManual = createAiSessionState({
@@ -736,6 +786,45 @@ test('TC4 (B13, A08, A13) · distinguishes verified vs readOnlyHistory vs fail-c
   tamperedRedactedPlanId.ai.partOutcomes[0].issues[0].planId = forgedPlanId;
   tamperedRedactedPlanId.ai.issues[0].planId = forgedPlanId;
   invalidPayloads.push(tamperedRedactedPlanId);
+
+  // Tampering providerState or reused on verified 2-packet API session & redacted session must fail closed (B11).
+  const tamperedProviderNotCalled = structuredClone(twoExport);
+  tamperedProviderNotCalled.ai.partOutcomes[0].providerState = 'not_called';
+  invalidPayloads.push(tamperedProviderNotCalled);
+
+  const tamperedReusedTrue = structuredClone(twoExport);
+  tamperedReusedTrue.ai.partOutcomes[0].reused = true;
+  invalidPayloads.push(tamperedReusedTrue);
+
+  const tamperedDisclosureProviderState = structuredClone(twoExport);
+  tamperedDisclosureProviderState.ai.sentDisclosure[0].providerState = 'not_called';
+  invalidPayloads.push(tamperedDisclosureProviderState);
+
+  const tamperedRedactedProviderState = structuredClone(redactedExport);
+  tamperedRedactedProviderState.ai.partOutcomes[0].providerState = 'not_called';
+  invalidPayloads.push(tamperedRedactedProviderState);
+
+  const tamperedRedactedReused = structuredClone(redactedExport);
+  tamperedRedactedReused.ai.partOutcomes[0].reused = true;
+  invalidPayloads.push(tamperedRedactedReused);
+
+  // Missing disclosure history degrades to readOnlyHistory with conservative unknown state (never not_called for aborted/failed),
+  // while still rejecting unambiguous deliveryStatus <-> providerState contradictions.
+  const noDisclosurePartial = structuredClone(partialExport);
+  delete noDisclosurePartial.ai.sentDisclosure;
+  delete noDisclosurePartial.ai.reusedDisclosures;
+  const importedNoDisclosure = importSession(noDisclosurePartial);
+  assert.equal(importedNoDisclosure.mode, 'readOnlyHistory');
+  assert.equal(importedNoDisclosure.retryReusable, false);
+  assert.ok(importedNoDisclosure.verificationLimits.some((l) => l.includes('sentDisclosure/reusedDisclosures')));
+  assert.equal(importedNoDisclosure.review.ai.partOutcomes[0].providerState, 'unknown');
+  assert.equal(importedNoDisclosure.review.ai.partOutcomes[1].providerState, 'not_called');
+
+  const noDisclosureBadCompleted = structuredClone(twoExport);
+  delete noDisclosureBadCompleted.ai.sentDisclosure;
+  delete noDisclosureBadCompleted.ai.reusedDisclosures;
+  noDisclosureBadCompleted.ai.partOutcomes[0].providerState = 'not_called';
+  invalidPayloads.push(noDisclosureBadCompleted);
 
   for (const badPayload of invalidPayloads) {
     assert.throws(

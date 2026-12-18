@@ -674,25 +674,33 @@ function aggregateDeliveryStatusForParts(statuses) {
 }
 
 export function inferProviderState(outcome) {
-  if (outcome?.providerState && ['called', 'not_called', 'unknown'].includes(outcome.providerState)) {
-    return outcome.providerState;
-  }
   const ds = outcome?.deliveryStatus;
   if (ds === 'not_sent' || ds === 'cancelled_before_send' || ds === 'imported_manual' || ds === 'copied_manual') {
     return 'not_called';
   }
-  if (ds === 'transport_unknown' || ds === 'aborted_in_flight') {
+  if (ds === 'completed_valid') {
+    return 'called';
+  }
+  if (ds === 'transport_unknown') {
     return 'unknown';
   }
-  if (ds === 'completed_valid' || ds === 'sent_no_valid_result') {
-    return 'called';
+  if (ds === 'aborted_in_flight') {
+    return outcome?.providerState === 'called' ? 'called' : 'unknown';
+  }
+  if (ds === 'sent_no_valid_result') {
+    return outcome?.providerState === 'unknown' ? 'unknown' : 'called';
+  }
+  if (outcome?.providerState && ['called', 'not_called', 'unknown'].includes(outcome.providerState)) {
+    return outcome.providerState;
   }
   return 'unknown';
 }
 
 // Classify a packet outcome into one of the five export/disclosure buckets.
 export function classifyPacketOutcomeState(outcome) {
-  if (outcome?.reused === true) return 'reused';
+  if (outcome?.reused === true && (!outcome.deliveryStatus || outcome.deliveryStatus === 'completed_valid')) {
+    return 'reused';
+  }
   const ds = outcome?.deliveryStatus;
   if (ds === 'imported_manual') return 'imported_manual';
   if (ds === 'copied_manual') return 'copied_manual';

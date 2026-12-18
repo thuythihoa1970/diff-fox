@@ -1911,6 +1911,274 @@ function verifyAiIssuesAndSummariesTwoWay(ai, expectedIssues, expectedSummaries)
   }
 }
 
+const ALLOWED_PROVIDER_STATES = new Set(['called', 'not_called', 'unknown']);
+
+function allowedProviderStatesForDelivery(deliveryStatus) {
+  if (deliveryStatus === 'completed_valid') return ['called'];
+  if (
+    deliveryStatus === 'not_sent' ||
+    deliveryStatus === 'cancelled_before_send' ||
+    deliveryStatus === 'imported_manual' ||
+    deliveryStatus === 'copied_manual'
+  ) {
+    return ['not_called'];
+  }
+  if (deliveryStatus === 'transport_unknown') return ['unknown'];
+  if (deliveryStatus === 'aborted_in_flight') return ['unknown', 'called'];
+  if (deliveryStatus === 'sent_no_valid_result') return ['called', 'unknown'];
+  return [];
+}
+
+function conservativeProviderStateForDelivery(deliveryStatus) {
+  if (deliveryStatus === 'completed_valid') return 'called';
+  if (
+    deliveryStatus === 'not_sent' ||
+    deliveryStatus === 'cancelled_before_send' ||
+    deliveryStatus === 'imported_manual' ||
+    deliveryStatus === 'copied_manual'
+  ) {
+    return 'not_called';
+  }
+  return 'unknown';
+}
+
+function validateDisclosureEntry(d, ai, normProv, normMod, totalParts, { requireCurrentRun = false, requireReused = false } = {}) {
+  if (!isPlainObject(d) || !Number.isSafeInteger(d.part) || d.part < 1) {
+    throw new SessionImportError('invalid_disclosures', 'Bản ghi lịch sử gửi gói không hợp lệ.');
+  }
+  if (d.providerState !== undefined && !ALLOWED_PROVIDER_STATES.has(d.providerState)) {
+    throw new SessionImportError('invalid_disclosures', `providerState ở gói ${d.part} không hợp lệ.`);
+  }
+  if (d.deliveryStatus !== undefined && !DELIVERY_STATUSES.includes(d.deliveryStatus)) {
+    throw new SessionImportError('invalid_disclosures', `deliveryStatus ở gói ${d.part} không hợp lệ.`);
+  }
+  if (d.deliveryStatus !== undefined && d.providerState !== undefined) {
+    if (!allowedProviderStatesForDelivery(d.deliveryStatus).includes(d.providerState)) {
+      throw new SessionImportError(
+        'invalid_disclosures',
+        `Trạng thái providerState và deliveryStatus ở lịch sử gói ${d.part} mâu thuẫn.`,
+      );
+    }
+  }
+  if (d.providerState === 'called' && d.providerCalled === false) {
+    throw new SessionImportError('invalid_disclosures', `providerCalled ở gói ${d.part} mâu thuẫn với called.`);
+  }
+  if (d.providerState === 'not_called' && d.providerCalled === true) {
+    throw new SessionImportError('invalid_disclosures', `providerCalled ở gói ${d.part} mâu thuẫn với not_called.`);
+  }
+  if (d.providerState === 'unknown' && typeof d.providerCalled === 'boolean') {
+    throw new SessionImportError('invalid_disclosures', `providerCalled ở gói ${d.part} phải là null khi chưa rõ.`);
+  }
+  if (requireCurrentRun) {
+    if (d.part > totalParts || d.planId !== ai.planId) {
+      throw new SessionImportError('invalid_disclosures', `Lịch sử gửi gói ${d.part} không khớp planId/số gói.`);
+    }
+    if (d.provider !== undefined || d.model !== undefined) {
+      try {
+        const dProv = providerName(d.provider ?? normProv);
+        const dMod = modelName(dProv, d.model ?? normMod);
+        if (dProv !== normProv || dMod !== normMod) {
+          throw new Error('mismatch');
+        }
+      } catch {
+        throw new SessionImportError('invalid_disclosures', `Provider/model trong lịch sử gói ${d.part} không khớp.`);
+      }
+    }
+    if (d.deliveryStatus === undefined || d.providerState === undefined) {
+      throw new SessionImportError('invalid_disclosures', `Lịch sử gói ${d.part} thiếu deliveryStatus hoặc providerState.`);
+    }
+  }
+  if (requireReused) {
+    if (d.reused === false || d.deliveryStatus !== 'completed_valid' || d.providerState !== 'called') {
+      throw new SessionImportError(
+        'invalid_disclosures',
+        `Bản ghi dùng lại ở gói ${d.part} không có bằng chứng completed_valid/called hợp lệ.`,
+      );
+    }
+  }
+}
+
+// Verify packet providerState and reused flags against deliveryStatus and disclosure logs.
+function verifyPacketStatesAndDisclosures(ai, normProv, normMod) {
+  const totalParts = ai.partOutcomes.length;
+  for (const item of ai.partOutcomes) {
+    if (item.reused !== undefined && typeof item.reused !== 'boolean') {
+      throw new SessionImportError('packet_state_mismatch', `Trường reused ở gói ${item.part} không hợp lệ.`);
+    }
+    if (item.providerState !== undefined && !ALLOWED_PROVIDER_STATES.has(item.providerState)) {
+      throw new SessionImportError('packet_state_mismatch', `providerState ở gói ${item.part} không hợp lệ.`);
+    }
+    if (item.reused === true && item.deliveryStatus !== 'completed_valid') {
+      throw new SessionImportError(
+        'packet_state_mismatch',
+        `Gói ${item.part} đánh dấu reused nhưng deliveryStatus không phải completed_valid.`,
+      );
+    }
+    if (
+      item.providerState !== undefined &&
+      !allowedProviderStatesForDelivery(item.deliveryStatus).includes(item.providerState)
+    ) {
+      throw new SessionImportError(
+        'packet_state_mismatch',
+        `Trạng thái providerState (${item.providerState}) mâu thuẫn với deliveryStatus (${item.deliveryStatus}) ở gói ${item.part}.`,
+      );
+    }
+  }
+
+  for (const key of ['sentDisclosure', 'reusedDisclosures', 'priorSessionDisclosures', 'allSentDisclosures']) {
+    if (ai[key] !== undefined && !Array.isArray(ai[key])) {
+      throw new SessionImportError('invalid_disclosures', `Danh sách ${key} không hợp lệ.`);
+    }
+  }
+  for (const d of ai.priorSessionDisclosures || []) {
+    validateDisclosureEntry(d, ai, normProv, normMod, totalParts, { requireCurrentRun: false });
+  }
+  for (const d of ai.allSentDisclosures || []) {
+    validateDisclosureEntry(d, ai, normProv, normMod, totalParts, { requireCurrentRun: false });
+  }
+
+  if (ai.sentDisclosure === undefined && ai.reusedDisclosures === undefined) {
+    const normalizedOutcomes = ai.partOutcomes.map((o) => ({
+      ...o,
+      providerState: conservativeProviderStateForDelivery(o.deliveryStatus),
+      reused: Boolean(o.reused),
+    }));
+    return {
+      normalizedOutcomes,
+      limits: [
+        'Thiếu lịch sử gửi/dùng lại theo gói (sentDisclosure/reusedDisclosures): không thể xác minh đầy đủ trạng thái gọi provider, chỉ mở lịch sử chỉ đọc và giữ trạng thái chưa rõ ở gói thiếu bằng chứng.',
+      ],
+    };
+  }
+
+  const sentList = Array.isArray(ai.sentDisclosure) ? ai.sentDisclosure : [];
+  const reusedList = Array.isArray(ai.reusedDisclosures) ? ai.reusedDisclosures : [];
+  const sentByPart = new Map();
+  const reusedByPart = new Map();
+
+  for (const d of sentList) {
+    validateDisclosureEntry(d, ai, normProv, normMod, totalParts, { requireCurrentRun: true });
+    if (sentByPart.has(d.part)) {
+      throw new SessionImportError('packet_state_mismatch', `Trùng bản ghi sentDisclosure ở gói ${d.part}.`);
+    }
+    sentByPart.set(d.part, d);
+  }
+  for (const d of reusedList) {
+    validateDisclosureEntry(d, ai, normProv, normMod, totalParts, {
+      requireCurrentRun: true,
+      requireReused: true,
+    });
+    if (reusedByPart.has(d.part)) {
+      throw new SessionImportError('packet_state_mismatch', `Trùng bản ghi reusedDisclosures ở gói ${d.part}.`);
+    }
+    reusedByPart.set(d.part, d);
+  }
+  for (const partNo of sentByPart.keys()) {
+    if (reusedByPart.has(partNo)) {
+      throw new SessionImportError(
+        'packet_state_mismatch',
+        `Gói ${partNo} vừa xuất hiện trong sentDisclosure vừa xuất hiện trong reusedDisclosures.`,
+      );
+    }
+  }
+
+  const hashMatches = (a, b) => a === null || a === undefined || b === null || b === undefined || a === b;
+  const normalizedOutcomes = [];
+  for (const outcome of ai.partOutcomes) {
+    const sentRec = sentByPart.get(outcome.part);
+    const reusedRec = reusedByPart.get(outcome.part);
+    if (outcome.reused === true) {
+      if (!reusedRec || sentRec || !hashMatches(outcome.packetHash, reusedRec.packetHash)) {
+        throw new SessionImportError(
+          'packet_state_mismatch',
+          `Gói ${outcome.part} đánh dấu reused nhưng không khớp lịch sử reusedDisclosures.`,
+        );
+      }
+      normalizedOutcomes.push({ ...outcome, providerState: 'called', reused: true });
+      continue;
+    }
+
+    if (reusedRec) {
+      throw new SessionImportError(
+        'packet_state_mismatch',
+        `Lịch sử reusedDisclosures ghi nhận gói ${outcome.part} dùng lại nhưng partOutcomes lại đặt reused=false.`,
+      );
+    }
+
+    let verifiedProviderState;
+    const ds = outcome.deliveryStatus;
+    if (ds === 'completed_valid') {
+      if (
+        !sentRec ||
+        sentRec.deliveryStatus !== 'completed_valid' ||
+        sentRec.providerState !== 'called' ||
+        !hashMatches(outcome.packetHash, sentRec.packetHash)
+      ) {
+        throw new SessionImportError(
+          'packet_state_mismatch',
+          `Gói ${outcome.part} (completed_valid) thiếu hoặc sai lệch bản ghi sentDisclosure.`,
+        );
+      }
+      verifiedProviderState = 'called';
+    } else if (ds === 'imported_manual' || ds === 'copied_manual' || ds === 'cancelled_before_send') {
+      if (sentRec) {
+        throw new SessionImportError(
+          'packet_state_mismatch',
+          `Gói ${outcome.part} (${ds}) không được phép có bản ghi sentDisclosure.`,
+        );
+      }
+      verifiedProviderState = 'not_called';
+    } else if (ds === 'not_sent') {
+      if (
+        sentRec &&
+        (sentRec.deliveryStatus !== 'not_sent' ||
+          sentRec.providerState !== 'not_called' ||
+          sentRec.localServerRejected !== true ||
+          !hashMatches(outcome.packetHash, sentRec.packetHash))
+      ) {
+        throw new SessionImportError(
+          'packet_state_mismatch',
+          `Bản ghi sentDisclosure cho gói ${outcome.part} (not_sent) không hợp lệ.`,
+        );
+      }
+      verifiedProviderState = 'not_called';
+    } else if (ds === 'transport_unknown') {
+      if (
+        !sentRec ||
+        sentRec.deliveryStatus !== 'transport_unknown' ||
+        sentRec.providerState !== 'unknown' ||
+        !hashMatches(outcome.packetHash, sentRec.packetHash)
+      ) {
+        throw new SessionImportError(
+          'packet_state_mismatch',
+          `Gói ${outcome.part} (transport_unknown) thiếu hoặc sai lệch bản ghi sentDisclosure.`,
+        );
+      }
+      verifiedProviderState = 'unknown';
+    } else if (ds === 'aborted_in_flight' || ds === 'sent_no_valid_result') {
+      if (
+        !sentRec ||
+        sentRec.deliveryStatus !== ds ||
+        !allowedProviderStatesForDelivery(ds).includes(sentRec.providerState) ||
+        (outcome.providerState !== undefined && outcome.providerState !== sentRec.providerState) ||
+        !hashMatches(outcome.packetHash, sentRec.packetHash)
+      ) {
+        throw new SessionImportError(
+          'packet_state_mismatch',
+          `Gói ${outcome.part} (${ds}) thiếu hoặc mâu thuẫn với bản ghi sentDisclosure.`,
+        );
+      }
+      verifiedProviderState = sentRec.providerState;
+    } else {
+      throw new SessionImportError('packet_state_mismatch', `deliveryStatus không hợp lệ ở gói ${outcome.part}.`);
+    }
+
+    normalizedOutcomes.push({ ...outcome, providerState: verifiedProviderState, reused: false });
+  }
+
+  return { normalizedOutcomes, limits: [] };
+}
+
 export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
   if (!isPlainObject(ai)) {
     throw new SessionImportError('invalid_ai', 'Dữ liệu AI không hợp lệ.');
@@ -2010,8 +2278,10 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
     }
   }
 
+  const stateCheck = verifyPacketStatesAndDisclosures(ai, normProv, normMod);
+  const checkedOutcomes = stateCheck.normalizedOutcomes;
   const hasRedactions = redactions.length > 0;
-  const limitsOut = [];
+  const limitsOut = [...stateCheck.limits];
 
   if (hasRedactions) {
     // Redacted export: verify recomputed status flags, two-way issues/summaries, and remaining citations.
@@ -2019,7 +2289,7 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
       planStatus: ai.planStatus,
       blockedBeforeNetwork: ai.blockedBeforeNetwork,
       blockReason: ai.blockReason,
-      partOutcomes: ai.partOutcomes,
+      partOutcomes: checkedOutcomes,
       manifest: ai.manifest,
       summary: ai.summary,
       rejected: ai.rejected ?? 0,
@@ -2027,14 +2297,14 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
       liveStateUnavailable: ai.liveStateUnavailable,
       manual: ai.manual,
     });
-    verifyAiMetricsIntegrity(ai, metrics, ai.partOutcomes);
-    const expected = deriveExpectedSummariesAndIssues(ai.partOutcomes, {
+    verifyAiMetricsIntegrity(ai, metrics, checkedOutcomes);
+    const expected = deriveExpectedSummariesAndIssues(checkedOutcomes, {
       revokedMidRun: Boolean(ai.revokedMidRun),
       liveStateUnavailable: Boolean(ai.liveStateUnavailable),
     });
     verifyAiIssuesAndSummariesTwoWay(ai, expected.issues, expected.summaries);
 
-    for (const outcome of ai.partOutcomes) {
+    for (const outcome of checkedOutcomes) {
       for (const issue of outcome.issues || []) {
         if (issue?.planId !== ai.planId || issue?.packetPart !== outcome.part) {
           throw new SessionImportError(
@@ -2075,6 +2345,7 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
       `Tệp đã lược ${redactions.length} mục thuộc phạm vi thu hồi/loại trừ hoặc khử bí mật; không thể kiểm tra lại planId/packetHash cũ và đã khóa thử lại.`,
     );
     const outAi = structuredClone(ai);
+    outAi.partOutcomes = structuredClone(checkedOutcomes);
     outAi.issues = structuredClone(expected.issues);
     outAi.summaries = structuredClone(expected.summaries);
     return { ai: outAi, isLegacy: false, limits: limitsOut };
@@ -2133,18 +2404,18 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
     }
   }
 
-  let verifiedPartOutcomes = ai.partOutcomes;
+  let verifiedPartOutcomes = checkedOutcomes;
   if (rebuiltPlan.planStatus === 'ready' && !rebuiltPlan.blockedBeforeNetwork) {
     const sanitizedPackets = rebuiltPlan.packets.map((pkt) => sanitizeOutgoingPacket(pkt, rebuiltPlan.limits));
     const expectedHashes = sanitizedPackets.map((pkt) => packetHash(pkt));
-    if (ai.partOutcomes.length !== sanitizedPackets.length) {
+    if (checkedOutcomes.length !== sanitizedPackets.length) {
       throw new SessionImportError(
         'packet_count_mismatch',
         'Số lượng gói partOutcomes không khớp kế hoạch.',
       );
     }
     verifiedPartOutcomes = [];
-    for (const outcome of ai.partOutcomes) {
+    for (const outcome of checkedOutcomes) {
       const idx = outcome.part - 1;
       const expectedHash = expectedHashes[idx];
       if (outcome.deliveryStatus === 'completed_valid' || outcome.deliveryStatus === 'imported_manual') {

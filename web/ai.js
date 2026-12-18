@@ -160,22 +160,37 @@ async function api(data, signal, code = pairing) {
 }
 
 function disclosureProviderState(d) {
-  if (['pending', 'not_called', 'called', 'unknown'].includes(d?.providerState)) {
-    return d.providerState;
+  const ds = d?.deliveryStatus;
+  if (ds === 'in_flight' || (d?.providerState === 'pending' && !ds)) {
+    return 'pending';
+  }
+  if (ds === 'transport_unknown') {
+    return 'unknown';
+  }
+  if (ds === 'completed_valid') {
+    return 'called';
   }
   if (
-    d?.providerCalled === false ||
-    d?.localServerRejected === true ||
-    d?.deliveryStatus === 'not_sent' ||
-    d?.deliveryStatus === 'cancelled_before_send'
+    ds === 'not_sent' ||
+    ds === 'cancelled_before_send' ||
+    ds === 'imported_manual' ||
+    ds === 'copied_manual'
   ) {
     return 'not_called';
   }
-  if (
-    d?.deliveryStatus === 'transport_unknown' ||
-    d?.deliveryStatus === 'aborted_in_flight' ||
-    d?.providerCalled === null
-  ) {
+  if (ds === 'aborted_in_flight') {
+    return d?.providerState === 'called' ? 'called' : 'unknown';
+  }
+  if (ds === 'sent_no_valid_result') {
+    return d?.providerState === 'unknown' ? 'unknown' : 'called';
+  }
+  if (['pending', 'not_called', 'called', 'unknown'].includes(d?.providerState)) {
+    return d.providerState;
+  }
+  if (d?.providerCalled === false || d?.localServerRejected === true) {
+    return 'not_called';
+  }
+  if (d?.providerCalled === null) {
     return 'unknown';
   }
   if (d?.providerCalled === true) return 'called';
