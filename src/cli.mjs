@@ -14,8 +14,7 @@ import { checklist } from './review.mjs';
 import { packetHash, retryPlannedReview, runPlannedReview, sanitizeOutgoingPacket } from './run.mjs';
 import {
   FORBIDDEN_AI_EXPORT_KEYS,
-  collectEffectiveRevokedScope,
-  sanitizeAiForExport,
+  sanitizeReportForOutput,
 } from './session.mjs';
 import { redactSecrets } from './shared.mjs';
 
@@ -570,8 +569,9 @@ export function formatPreviewText(preview, { showPackets = false } = {}) {
   return lines.join('\n') + '\n';
 }
 
-function writeReportOutput(outPath, model, force) {
-  const json = JSON.stringify(model);
+function writeReportOutput(outPath, model, force, env = {}) {
+  const cleanModel = sanitizeReportForOutput(model, { env });
+  const json = JSON.stringify(cleanModel);
   const result = /\.html$/i.test(outPath)
     ? readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8').replace(
         /<script id="model" type="application\/json">[\s\S]*?<\/script>/,
@@ -579,16 +579,18 @@ function writeReportOutput(outPath, model, force) {
       )
     : json;
   writeFileSync(outPath, result, { flag: force ? 'w' : 'wx', mode: 0o600 });
+  return cleanModel;
 }
 
-function writeAssessSummary(stdout, stderr, outLabel, model, task, skipped) {
-  stdout(
+function writeAssessSummary(stdout, stderr, outLabel, model, task, skipped, env = {}) {
+  const out = (text) => stdout(sanitizeCliText(text, env));
+  out(
     `${outLabel} · ${model.files.length} changed files · ${model.impacts.length} possible caller paths · ${model.stats.diagnostics.length} syntax diagnostics · ${skipped.length} excluded changes\n`,
   );
   const advice = assess(model, checklist(model, task), { viewed: [], results: {}, ai: model.ai });
-  stdout(advice.label + ' · ' + advice.reason + '\n');
+  out(advice.label + ' · ' + advice.reason + '\n');
   for (const c of advice.cases) {
-    stdout(
+    out(
       '  ' +
         c.row.requirementId +
         ' · ' +
@@ -603,7 +605,7 @@ function writeAssessSummary(stdout, stderr, outLabel, model, task, skipped) {
     );
   }
   for (const item of advice.items.slice(0, 5)) {
-    stdout('  ' + (item.location || '') + ' · ' + item.title + ' · ' + item.action + '\n');
+    out('  ' + (item.location || '') + ' · ' + item.title + ' · ' + item.action + '\n');
   }
   if (skipped.length) stderr('Outside analysis: ' + skipped.slice(0, 10).join(', ') + '\n');
   if (!model.files.length) stderr('No supported changes. Check refs, scope and committed files.\n');
@@ -795,8 +797,8 @@ export async function runCli(argv, opts = {}) {
     const model = buildModel(snap);
 
     if (!provider && !isPreview) {
-      writeReportOutput(outPath, model, Boolean(v.force));
-      writeAssessSummary(stdout, stderr, outLabel, model, task, snap.skipped);
+      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env);
+      writeAssessSummary(stdout, stderr, outLabel, cleanModel, cleanModel.metadata.task, snap.skipped, env);
       return 0;
     }
 
@@ -895,9 +897,9 @@ export async function runCli(argv, opts = {}) {
     });
 
     if (shouldWriteAiOutput(ai)) {
-      model.ai = sanitizeAiForExport(ai, collectEffectiveRevokedScope({ ai }), { env });
-      writeReportOutput(outPath, model, Boolean(v.force));
-      writeAssessSummary(stdout, stderr, outLabel, model, task, snap.skipped);
+      model.ai = ai;
+      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env);
+      writeAssessSummary(stdout, stderr, outLabel, cleanModel, cleanModel.metadata.task, snap.skipped, env);
       if (exitCode !== 0) {
         const reasons =
           Array.isArray(ai.incompleteReasons) && ai.incompleteReasons.length

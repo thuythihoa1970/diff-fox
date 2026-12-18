@@ -538,6 +538,37 @@ function sanitizeDisclosureList(list, redactOpts, scope, redactions) {
   return out;
 }
 
+function deriveExpectedSummariesAndIssues(
+  partOutcomes,
+  { revokedMidRun = false, liveStateUnavailable = false } = {},
+) {
+  const summaries = [];
+  const issues = [];
+  const seen = new Set();
+  if (!revokedMidRun && !liveStateUnavailable) {
+    for (const outcome of partOutcomes || []) {
+      if (outcome.deliveryStatus !== 'completed_valid' && outcome.deliveryStatus !== 'imported_manual') {
+        continue;
+      }
+      if (outcome.summary || outcome.impact) {
+        summaries.push({
+          ...(outcome.part !== undefined ? { part: outcome.part } : {}),
+          summary: outcome.summary || '',
+          impact: outcome.impact || '',
+        });
+      }
+      for (const f of outcome.issues || []) {
+        const key = JSON.stringify([f.path, f.side, f.line, f.title, f.snippetId ?? null]);
+        if (!seen.has(key)) {
+          seen.add(key);
+          issues.push(f);
+        }
+      }
+    }
+  }
+  return { summaries, issues };
+}
+
 function sanitizeIssueItem(issue, redactOpts) {
   return redactDeep(
     {
@@ -691,33 +722,10 @@ export function sanitizeAiForExport(ai, revokedScope = null, opts = {}) {
     };
   });
 
-  const summaries = stripAllContent
-    ? []
-    : (Array.isArray(ai.summaries) ? ai.summaries : [])
-        .filter((s) => !partTouchedRevoked.has(s.part))
-        .map((s) =>
-          redactDeep(
-            {
-              ...(s.part !== undefined ? { part: s.part } : {}),
-              summary: s.summary || '',
-              impact: s.impact || '',
-            },
-            redactOpts,
-          ),
-        );
-
-  const issues = stripAllContent
-    ? []
-    : (Array.isArray(ai.issues) ? ai.issues : [])
-        .filter(
-          (f) =>
-            !partTouchedRevoked.has(f.packetPart) &&
-            !isSpanInRevokedScope(
-              { path: f.path, nodeId: f.nodeId, snippetId: f.snippetId, side: f.side, line: f.line, span: f.span },
-              scope,
-            ),
-        )
-        .map((f) => sanitizeIssueItem(f, redactOpts));
+  const { summaries, issues } = deriveExpectedSummariesAndIssues(partOutcomes, {
+    revokedMidRun: stripAllContent,
+    liveStateUnavailable: Boolean(ai.liveStateUnavailable),
+  });
 
   const rawSelection = isPlainObject(ai.selection) ? ai.selection : null;
   const trustedRulesSource =
@@ -872,8 +880,12 @@ export function describeExportPayload(model, review, advice, withNotes = false, 
     effectiveScope.revokedPaths.length > 0 ||
     effectiveScope.revokedSnippetIds.length > 0 ||
     effectiveScope.revokedSpans.length > 0;
+  const origTask = review?.task ?? model?.metadata?.task ?? '';
+  const hasTaskSecretRedaction =
+    typeof origTask === 'string' && redactSecrets(origTask, { redactLocalPaths: true }) !== origTask;
   const hasRedactions =
     hasRevoked ||
+    hasTaskSecretRedaction ||
     Boolean(review?.ai?.revokedMidRun) ||
     Boolean(review?.ai?.liveStateUnavailable) ||
     Boolean(review?.importMeta?.redactions?.length);
@@ -942,6 +954,12 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
     metadata: { ...(model.metadata || {}), task: review.task ?? model.metadata?.task ?? '' },
   });
 
+  // Track secret redactions on task or unrevoked source so importSession allows readOnlyHistory.
+  const origTask = typeof cloned.metadata.task === 'string' ? cloned.metadata.task : '';
+  if (redactSecrets(origTask, redactOpts) !== origTask) {
+    redactions.push({ kind: 'secret_redaction', field: 'metadata.task', reason: 'secret_redacted' });
+  }
+
   // 1. Redact revoked files and spans in files[].
   for (const file of cloned.files) {
     if (!file || typeof file.path !== 'string') continue;
@@ -969,6 +987,12 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
         reason: 'revoked_scope',
       });
     }
+    if (
+      (typeof file.old === 'string' && redactSecrets(file.old, redactOpts) !== file.old) ||
+      (typeof file.current === 'string' && redactSecrets(file.current, redactOpts) !== file.current)
+    ) {
+      redactions.push({ kind: 'secret_redaction', path: file.path, reason: 'secret_redacted' });
+    }
   }
 
   // 2. Redact revoked nodes, steps, and call examples in nodes[], remapping node IDs safely.
@@ -995,25 +1019,29 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
         if (Array.isArray(v.examples)) v.examples = [];
         redactions.push({ kind: 'node', path: node.path, nodeId: effectiveNodeId, side, reason: 'revoked_scope' });
         continue;
-      }
-      const startLine = Number.isSafeInteger(v.line) ? v.line : 1;
-      const codeLines = typeof v.code === 'string' ? v.code.replace(/\r\n/g, '\n').split('\n') : [];
-      const endLine = startLine + Math.max(codeLines.length - 1, 0);
-      const matchingSpans = effectiveScope.revokedSpans.filter((rs) => {
-        if (rs.path && rs.path !== normalizeRelativePath(node.path)) return false;
-        if (rs.nodeId && rs.nodeId !== effectiveNodeId && !redactedNodeIds.has(rs.nodeId)) return false;
-        if (rs.side && rs.side !== side) return false;
-        return rs.startLine <= endLine && rs.endLine >= startLine;
-      });
-      if (matchingSpans.length > 0) {
-        for (const rs of matchingSpans) {
-          v.code = redactLinesInCode(v.code, startLine, rs.startLine, rs.endLine);
-          if (Array.isArray(v.steps)) {
-            v.steps = v.steps.filter((st) => st.line < rs.startLine || st.line > rs.endLine);
+      } else {
+        const startLine = Number.isSafeInteger(v.line) ? v.line : 1;
+        const codeLines = typeof v.code === 'string' ? v.code.replace(/\r\n/g, '\n').split('\n') : [];
+        const endLine = startLine + Math.max(codeLines.length - 1, 0);
+        const matchingSpans = effectiveScope.revokedSpans.filter((rs) => {
+          if (rs.path && rs.path !== normalizeRelativePath(node.path)) return false;
+          if (rs.nodeId && rs.nodeId !== effectiveNodeId && !redactedNodeIds.has(rs.nodeId)) return false;
+          if (rs.side && rs.side !== side) return false;
+          return rs.startLine <= endLine && rs.endLine >= startLine;
+        });
+        if (matchingSpans.length > 0) {
+          for (const rs of matchingSpans) {
+            v.code = redactLinesInCode(v.code, startLine, rs.startLine, rs.endLine);
+            if (Array.isArray(v.steps)) {
+              v.steps = v.steps.filter((st) => st.line < rs.startLine || st.line > rs.endLine);
+            }
+            if (Array.isArray(v.examples)) {
+              v.examples = v.examples.filter((ex) => ex.line < rs.startLine || ex.line > rs.endLine);
+            }
           }
-          if (Array.isArray(v.examples)) {
-            v.examples = v.examples.filter((ex) => ex.line < rs.startLine || ex.line > rs.endLine);
-          }
+        }
+        if (typeof v.code === 'string' && redactSecrets(v.code, redactOpts) !== v.code) {
+          redactions.push({ kind: 'secret_redaction', path: node.path, reason: 'secret_redacted' });
         }
       }
     }
@@ -1371,6 +1399,160 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
   return redactDeep(result, redactOpts);
 }
 
+// Sanitize a full CLI report (JSON or HTML-embedded model) against secrets, local paths, and excluded scope.
+export function sanitizeReportForOutput(model, opts = {}) {
+  const redactOpts = {
+    env: opts.env || null,
+    secretEnvOnly: true,
+    secrets: opts.secrets || [],
+    redactLocalPaths: true,
+  };
+  const clean = structuredClone(model);
+  const redactions = Array.isArray(clean.session?.redactions) ? [...clean.session.redactions] : [];
+  const effectiveScope = collectEffectiveRevokedScope(
+    { ai: clean.ai, revokedScope: clean.session?.scope },
+    opts.revokedScope,
+  );
+
+  const origTask = typeof clean.metadata?.task === 'string' ? clean.metadata.task : '';
+  if (redactSecrets(origTask, redactOpts) !== origTask) {
+    redactions.push({ kind: 'secret_redaction', field: 'metadata.task', reason: 'secret_redacted' });
+  }
+
+  for (const file of clean.files || []) {
+    if (!file || typeof file.path !== 'string') continue;
+    if (isPathInRevokedScope(file.path, effectiveScope)) {
+      if (file.old || file.current) {
+        file.old = '';
+        file.current = '';
+        redactions.push({ kind: 'file', path: file.path, reason: 'revoked_scope' });
+      }
+      continue;
+    }
+    if (
+      (typeof file.old === 'string' && redactSecrets(file.old, redactOpts) !== file.old) ||
+      (typeof file.current === 'string' && redactSecrets(file.current, redactOpts) !== file.current)
+    ) {
+      redactions.push({ kind: 'secret_redaction', path: file.path, reason: 'secret_redacted' });
+    }
+  }
+
+  const redactedNodeIds = new Map();
+  for (const node of clean.nodes || []) {
+    if (!node || typeof node.path !== 'string') continue;
+    const wholeRevoked = isPathInRevokedScope(node.path, effectiveScope);
+    let effectiveNodeId = node.id;
+    if (wholeRevoked) {
+      effectiveNodeId = 'redacted:node:' + sha256Hex16(node.id);
+      redactedNodeIds.set(node.id, effectiveNodeId);
+      node.id = effectiveNodeId;
+      node.name = '[REDACTED]';
+    }
+    for (const side of ['old', 'current']) {
+      const v = node[side];
+      if (!v) continue;
+      if (wholeRevoked) {
+        if (v.id !== undefined) v.id = effectiveNodeId;
+        if (v.name !== undefined) v.name = '[REDACTED]';
+        v.code = '';
+        v.steps = [];
+        if (Array.isArray(v.examples)) v.examples = [];
+        redactions.push({ kind: 'node', path: node.path, nodeId: effectiveNodeId, side, reason: 'revoked_scope' });
+      } else if (typeof v.code === 'string' && redactSecrets(v.code, redactOpts) !== v.code) {
+        redactions.push({ kind: 'secret_redaction', path: node.path, reason: 'secret_redacted' });
+      }
+    }
+  }
+
+  if (redactedNodeIds.size > 0) {
+    for (const edge of clean.edges || []) {
+      edge.from = redactedNodeIds.get(edge.from) || edge.from;
+      edge.to = redactedNodeIds.get(edge.to) || edge.to;
+    }
+    for (const imp of clean.impacts || []) {
+      imp.id = redactedNodeIds.get(imp.id) || imp.id;
+      if (Array.isArray(imp.old)) imp.old = imp.old.map((id) => redactedNodeIds.get(id) || id);
+      if (Array.isArray(imp.current)) imp.current = imp.current.map((id) => redactedNodeIds.get(id) || id);
+    }
+    for (const c of clean.stats?.contracts || []) {
+      if (c?.owner && redactedNodeIds.has(c.owner)) c.owner = redactedNodeIds.get(c.owner);
+    }
+  }
+
+  const nodesById = new Map((clean.nodes || []).map((n) => [n.id, n]));
+  for (const edge of clean.edges || []) {
+    const fromNode = nodesById.get(edge.from);
+    const toNode = nodesById.get(edge.to);
+    const edgeRevoked =
+      (fromNode && isPathInRevokedScope(fromNode.path, effectiveScope)) ||
+      (toNode && isPathInRevokedScope(toNode.path, effectiveScope));
+    if (!edgeRevoked) continue;
+    for (const side of ['old', 'current']) {
+      for (const site of edge[side] || []) {
+        if (site && typeof site === 'object') {
+          site.invocation = '[REDACTED]';
+          site.guard = '';
+          site.expr = '';
+        }
+      }
+    }
+  }
+
+  for (const d of clean.stats?.diagnostics || []) {
+    if (d && isPathInRevokedScope(d.path, effectiveScope)) {
+      d.text = 'Đã lược nội dung do thu hồi phạm vi.';
+      redactions.push({ kind: 'diagnostic', path: d.path, reason: 'revoked_scope' });
+    }
+  }
+  for (const c of clean.stats?.contracts || []) {
+    if (c && isPathInRevokedScope(c.path, effectiveScope)) {
+      c.text = 'Đã lược nội dung do thu hồi phạm vi.';
+      redactions.push({ kind: 'contract', path: c.path, reason: 'revoked_scope' });
+    }
+  }
+
+  if (clean.ai) {
+    clean.ai = sanitizeAiForExport(clean.ai, effectiveScope, { ...redactOpts, redactions });
+  }
+
+  const out = redactDeep(clean, redactOpts);
+  const uniqueRedactions = [];
+  const seen = new Set();
+  for (const r of redactions) {
+    const k = JSON.stringify(r);
+    if (!seen.has(k)) {
+      seen.add(k);
+      uniqueRedactions.push(r);
+    }
+  }
+  if (uniqueRedactions.length > 0 || out.session) {
+    out.session = {
+      sessionSchema: SESSION_SCHEMA,
+      exportedWithNotes: Boolean(out.session?.exportedWithNotes),
+      scope: out.session?.scope || {
+        dir: out.metadata?.dir || '',
+        excludedPaths: effectiveScope.excludedPaths,
+        revokedPaths: effectiveScope.revokedPaths,
+        revokedSnippetIds: effectiveScope.revokedSnippetIds,
+        revokedSpans: effectiveScope.revokedSpans,
+      },
+      redactions: uniqueRedactions,
+      decisions: out.session?.decisions || {
+        results: {},
+        findings: {},
+        links: {},
+        viewed: [],
+        testsFailed: false,
+        outside: false,
+        summary: '',
+        retainedAI: [],
+        carried: [],
+      },
+    };
+  }
+  return out;
+}
+
 // Verify a single citation against unredacted report files/nodes.
 export function verifyCitationAgainstModel(model, citation) {
   if (!isPlainObject(model) || !isPlainObject(citation)) {
@@ -1590,17 +1772,48 @@ function validateSessionBlock(rawSession, model) {
   return rawSession;
 }
 
-function verifyAiMetricsIntegrity(ai, metrics) {
-  const actualCompleted = Array.isArray(ai.completedParts) ? [...ai.completedParts].sort((a, b) => a - b) : null;
-  if (!actualCompleted || actualCompleted.length !== metrics.completedParts.length) {
-    throw new SessionImportError('ai_tampered', 'Danh sách completedParts bị sai lệch.');
+function assertSortedIntArrayEqual(actual, expected, label) {
+  if (!Array.isArray(actual) || actual.some((v) => !Number.isSafeInteger(v))) {
+    throw new SessionImportError('ai_tampered', `Danh sách ${label} bị sai lệch.`);
   }
-  for (let i = 0; i < actualCompleted.length; i++) {
-    if (actualCompleted[i] !== metrics.completedParts[i]) {
-      throw new SessionImportError('ai_tampered', 'Danh sách completedParts bị sai lệch.');
+  const sortedActual = [...actual].sort((a, b) => a - b);
+  const sortedExpected = [...expected].sort((a, b) => a - b);
+  if (sortedActual.length !== sortedExpected.length) {
+    throw new SessionImportError('ai_tampered', `Danh sách ${label} bị sai lệch.`);
+  }
+  for (let i = 0; i < sortedActual.length; i++) {
+    if (sortedActual[i] !== sortedExpected[i]) {
+      throw new SessionImportError('ai_tampered', `Danh sách ${label} bị sai lệch.`);
     }
   }
+}
+
+function assertSortedStringArrayEqual(actual, expected, label) {
+  if (!Array.isArray(actual) || actual.some((v) => typeof v !== 'string')) {
+    throw new SessionImportError('ai_tampered', `Danh sách ${label} bị sai lệch.`);
+  }
+  const sortedActual = [...actual].sort();
+  const sortedExpected = [...expected].sort();
+  if (sortedActual.length !== sortedExpected.length) {
+    throw new SessionImportError('ai_tampered', `Danh sách ${label} bị sai lệch.`);
+  }
+  for (let i = 0; i < sortedActual.length; i++) {
+    if (sortedActual[i] !== sortedExpected[i]) {
+      throw new SessionImportError('ai_tampered', `Danh sách ${label} bị sai lệch.`);
+    }
+  }
+}
+
+function verifyAiMetricsIntegrity(ai, metrics, partOutcomes = []) {
+  assertSortedIntArrayEqual(ai.completedParts, metrics.completedParts, 'completedParts');
+  assertSortedIntArrayEqual(ai.failedParts, metrics.failedParts, 'failedParts');
+  assertSortedIntArrayEqual(ai.unprocessedParts, metrics.unprocessedParts, 'unprocessedParts');
+  assertSortedStringArrayEqual(ai.incompleteReasons, metrics.incompleteReasons, 'incompleteReasons');
+  const expectedRejected = (partOutcomes || []).reduce((sum, o) => sum + (o.rejected || 0), 0);
   if (
+    ai.hasPartialScope !== metrics.hasPartialScope ||
+    !Number.isSafeInteger(ai.rejected) ||
+    ai.rejected !== expectedRejected ||
     ai.runStatus !== metrics.runStatus ||
     ai.deliveryStatus !== metrics.deliveryStatus ||
     ai.allPacketsValid !== metrics.allPacketsValid ||
@@ -1610,6 +1823,80 @@ function verifyAiMetricsIntegrity(ai, metrics) {
       'ai_status_tampered',
       'Trạng thái hoàn tất hoặc runStatus/deliveryStatus không khớp dữ liệu gói. Từ chối nhập.',
     );
+  }
+}
+
+function issueComparisonKey(f) {
+  return JSON.stringify([
+    f?.path ?? null,
+    f?.side ?? null,
+    f?.line ?? null,
+    f?.quote ?? null,
+    f?.title ?? null,
+    f?.severity ?? null,
+    f?.requirement ?? null,
+    f?.snippetId ?? null,
+    f?.nodeId ?? null,
+  ]);
+}
+
+function summaryComparisonKey(s) {
+  return JSON.stringify([s?.part ?? null, s?.summary ?? '', s?.impact ?? '']);
+}
+
+function verifyAiIssuesAndSummariesTwoWay(ai, expectedIssues, expectedSummaries) {
+  if (!Array.isArray(ai.issues) || ai.issues.length !== expectedIssues.length) {
+    throw new SessionImportError(
+      'ai_issues_tampered',
+      'Danh sách ai.issues không khớp với các gói đã xác minh. Từ chối nhập.',
+    );
+  }
+  const actualIssueKeys = new Set(ai.issues.map(issueComparisonKey));
+  const expectedIssueKeys = new Set(expectedIssues.map(issueComparisonKey));
+  if (actualIssueKeys.size !== expectedIssueKeys.size) {
+    throw new SessionImportError(
+      'ai_issues_tampered',
+      'Danh sách ai.issues bị thiếu, trùng hoặc sai lệch. Từ chối nhập.',
+    );
+  }
+  for (const k of expectedIssueKeys) {
+    if (!actualIssueKeys.has(k)) {
+      throw new SessionImportError(
+        'ai_issues_tampered',
+        'Danh sách ai.issues thiếu nhận xét từ gói đã xác minh. Từ chối nhập.',
+      );
+    }
+  }
+  for (const k of actualIssueKeys) {
+    if (!expectedIssueKeys.has(k)) {
+      throw new SessionImportError(
+        'ai_issues_tampered',
+        'Danh sách ai.issues chứa nhận xét không khớp gói đã xác minh. Từ chối nhập.',
+      );
+    }
+  }
+
+  if (!Array.isArray(ai.summaries) || ai.summaries.length !== expectedSummaries.length) {
+    throw new SessionImportError(
+      'ai_summaries_tampered',
+      'Danh sách ai.summaries không khớp với các gói đã xác minh. Từ chối nhập.',
+    );
+  }
+  const actualSummaryKeys = new Set(ai.summaries.map(summaryComparisonKey));
+  const expectedSummaryKeys = new Set(expectedSummaries.map(summaryComparisonKey));
+  if (actualSummaryKeys.size !== expectedSummaryKeys.size) {
+    throw new SessionImportError(
+      'ai_summaries_tampered',
+      'Danh sách ai.summaries bị thiếu, trùng hoặc sai lệch. Từ chối nhập.',
+    );
+  }
+  for (const k of expectedSummaryKeys) {
+    if (!actualSummaryKeys.has(k)) {
+      throw new SessionImportError(
+        'ai_summaries_tampered',
+        'Danh sách ai.summaries thiếu tóm tắt từ gói đã xác minh. Từ chối nhập.',
+      );
+    }
   }
 }
 
@@ -1662,12 +1949,16 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
   if (!isPlainObject(ai.target)) {
     throw new SessionImportError('missing_target', 'Thiếu thông tin target trong kết quả AI.');
   }
+  const redactions = Array.isArray(opts.redactions) ? opts.redactions : [];
+  const hasTaskSecretRedaction =
+    redactions.some((r) => r?.kind === 'secret_redaction' && r?.field === 'metadata.task') &&
+    (task.includes('[REDACTED]') || task.includes('[LOCAL_PATH]'));
   const expectedTaskVer = computeTaskVersion(task);
   if (
     ai.target.repo !== (model.metadata.repo ?? null) ||
     (ai.target.baseSha ?? null) !== (model.metadata.baseSha ?? null) ||
     (ai.target.headSha ?? null) !== (model.metadata.headSha ?? null) ||
-    ai.target.taskVersion !== expectedTaskVer
+    (ai.target.taskVersion !== expectedTaskVer && !hasTaskSecretRedaction)
   ) {
     throw new SessionImportError(
       'target_mismatch',
@@ -1708,12 +1999,11 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
     }
   }
 
-  const redactions = Array.isArray(opts.redactions) ? opts.redactions : [];
   const hasRedactions = redactions.length > 0;
   const limitsOut = [];
 
   if (hasRedactions) {
-    // Redacted export: verify recomputed status flags and verify every remaining citation against unredacted source.
+    // Redacted export: verify recomputed status flags, two-way issues/summaries, and remaining citations.
     const metrics = computePlannedRunMetrics({
       planStatus: ai.planStatus,
       blockedBeforeNetwork: ai.blockedBeforeNetwork,
@@ -1726,7 +2016,12 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
       liveStateUnavailable: ai.liveStateUnavailable,
       manual: ai.manual,
     });
-    verifyAiMetricsIntegrity(ai, metrics);
+    verifyAiMetricsIntegrity(ai, metrics, ai.partOutcomes);
+    const expected = deriveExpectedSummariesAndIssues(ai.partOutcomes, {
+      revokedMidRun: Boolean(ai.revokedMidRun),
+      liveStateUnavailable: Boolean(ai.liveStateUnavailable),
+    });
+    verifyAiIssuesAndSummariesTwoWay(ai, expected.issues, expected.summaries);
 
     for (const outcome of ai.partOutcomes) {
       for (const issue of outcome.issues || []) {
@@ -1748,10 +2043,18 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
         );
       }
     }
+    if (hasTaskSecretRedaction && ai.target.taskVersion !== expectedTaskVer) {
+      limitsOut.push(
+        'Yêu cầu task đã được khử bí mật khi xuất: không thể kiểm chứng lại taskVersion/planId gốc và đã khóa thử lại.',
+      );
+    }
     limitsOut.push(
-      `Tệp đã lược ${redactions.length} mục thuộc phạm vi thu hồi/loại trừ; không thể kiểm tra lại planId/packetHash cũ và đã khóa thử lại.`,
+      `Tệp đã lược ${redactions.length} mục thuộc phạm vi thu hồi/loại trừ hoặc khử bí mật; không thể kiểm tra lại planId/packetHash cũ và đã khóa thử lại.`,
     );
-    return { ai: structuredClone(ai), isLegacy: false, limits: limitsOut };
+    const outAi = structuredClone(ai);
+    outAi.issues = structuredClone(expected.issues);
+    outAi.summaries = structuredClone(expected.summaries);
+    return { ai: outAi, isLegacy: false, limits: limitsOut };
   }
 
   // Unredacted export: strictly rebuild plan & verify planId, manifest, packetHash, citations and run metrics.
@@ -1879,24 +2182,23 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
     blockReason: ai.blockReason ?? null,
   });
 
-  verifyAiMetricsIntegrity(ai, recomputed);
+  verifyAiMetricsIntegrity(ai, recomputed, ai.partOutcomes);
+  verifyAiIssuesAndSummariesTwoWay(ai, recomputed.issues, recomputed.summaries);
 
-  const recomputedKeys = new Set(
-    recomputed.issues.map((f) =>
-      JSON.stringify([f.path, f.side, f.line, f.quote, f.title, f.snippetId ?? null]),
-    ),
-  );
-  for (const f of ai.issues || []) {
-    const k = JSON.stringify([f?.path, f?.side, f?.line, f?.quote, f?.title, f?.snippetId ?? null]);
-    if (!recomputedKeys.has(k)) {
-      throw new SessionImportError(
-        'citation_tampered',
-        `Nhận xét AI (${f?.path || '?'}:${f?.line || '?'}) không khớp các gói đã xác minh.`,
-      );
-    }
-  }
-
-  return { ai: structuredClone(ai), isLegacy: false, limits: limitsOut };
+  const outAi = structuredClone(ai);
+  outAi.completedParts = [...recomputed.completedParts];
+  outAi.failedParts = [...recomputed.failedParts];
+  outAi.unprocessedParts = [...recomputed.unprocessedParts];
+  outAi.incompleteReasons = [...recomputed.incompleteReasons];
+  outAi.hasPartialScope = recomputed.hasPartialScope;
+  outAi.rejected = recomputed.rejected;
+  outAi.runStatus = recomputed.runStatus;
+  outAi.deliveryStatus = recomputed.deliveryStatus;
+  outAi.allPacketsValid = recomputed.allPacketsValid;
+  outAi.complete = recomputed.complete;
+  outAi.issues = structuredClone(recomputed.issues);
+  outAi.summaries = structuredClone(recomputed.summaries);
+  return { ai: outAi, isLegacy: false, limits: limitsOut };
 }
 
 // Fail-closed offline import for v0.1-v0.4 and v0.5 session schema 2 JSON files (0 network calls).

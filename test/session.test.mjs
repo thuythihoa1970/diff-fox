@@ -625,6 +625,84 @@ test('TC4 (B13, A08, A13) · distinguishes verified vs readOnlyHistory vs fail-c
   tamperedUnredactedQuote.ai.partOutcomes[0].issues[0].quote = 'forged_quote_on_unredacted_a_ts';
   invalidPayloads.push(tamperedUnredactedQuote);
 
+  // Two-way checks: stripping ai.issues / ai.summaries while partOutcomes keeps findings/summaries must fail closed.
+  for (const baseDoc of [verifiedExport, redactedExport]) {
+    const strippedIssues = structuredClone(baseDoc);
+    strippedIssues.ai.issues = [];
+    invalidPayloads.push(strippedIssues);
+
+    const strippedSummaries = structuredClone(baseDoc);
+    strippedSummaries.ai.summaries = [];
+    invalidPayloads.push(strippedSummaries);
+  }
+
+  // Tampering failedParts, unprocessedParts, incompleteReasons, hasPartialScope, or rejected on a partial run must fail closed.
+  const tightLimits = makeTightTwoPacketLimits(report, task);
+  const sPartial = createAiSessionState({ report, task, provider: 'openai', model: 'gpt-5.4-mini', limits: tightLimits });
+  const acPartial = new AbortController();
+  sPartial.confirmCurrentPlan();
+  const partialRes = await sPartial.runApiReview({
+    signal: acPartial.signal,
+    transport: async (_p, _m, pkt) => {
+      if (pkt.part === 1) {
+        acPartial.abort();
+        throw new Error('Packet 1 failed');
+      }
+      return makeReplyForPkt(pkt, { planId: sPartial.getState().plan.planId, part: pkt.part });
+    },
+  });
+  assert.deepEqual(partialRes.failedParts, [1]);
+  assert.deepEqual(partialRes.unprocessedParts, [2]);
+  const rPart = reviewed(report);
+  replaceAI(rPart.review, partialRes, report);
+  const partialExport = JSON.parse(JSON.stringify(portable(report, rPart.review, assess(report, rPart.rows, rPart.review))));
+  for (const fieldMut of [
+    (d) => { d.ai.failedParts = []; },
+    (d) => { d.ai.unprocessedParts = []; },
+    (d) => { d.ai.incompleteReasons = []; },
+  ]) {
+    const mutated = structuredClone(partialExport);
+    fieldMut(mutated);
+    invalidPayloads.push(mutated);
+  }
+  const partialScopeMutated = structuredClone(redactedExport);
+  partialScopeMutated.ai.hasPartialScope = false;
+  invalidPayloads.push(partialScopeMutated);
+
+  // Tampering ai.rejected downward when partOutcomes has rejected citations must fail closed.
+  const sRej = createAiSessionState({ report, task, provider: 'openai', model: 'gpt-5.4-mini' });
+  sRej.confirmCurrentPlan();
+  const rejAi = await sRej.runApiReview({
+    transport: async (_p, _m, pkt) =>
+      JSON.stringify({
+        planId: sRej.getState().plan.planId,
+        part: pkt.part,
+        summary: 'Tóm tắt',
+        impact: 'Ảnh hưởng',
+        findings: [
+          JSON.parse(makeReplyForPkt(pkt)).findings[0],
+          {
+            severity: 'low',
+            requirement: 1,
+            path: 'a.ts',
+            side: 'current',
+            line: 1,
+            quote: 'fabricated_nonexistent_quote',
+            title: 'Bị loại',
+            why: 'Sai',
+            fix: 'Bỏ',
+            test: 'Test',
+          },
+        ],
+      }),
+  });
+  assert.equal(rejAi.rejected, 1);
+  const rRej = reviewed(report);
+  replaceAI(rRej.review, rejAi, report);
+  const rejExport = JSON.parse(JSON.stringify(portable(report, rRej.review, assess(report, rRej.rows, rRej.review))));
+  rejExport.ai.rejected = 0;
+  invalidPayloads.push(rejExport);
+
   for (const badPayload of invalidPayloads) {
     assert.throws(
       () => importSession(badPayload),
@@ -1044,4 +1122,169 @@ test('TC7 · redacts revoked finding/notes (including non-CANARY strings) even a
       importedAdvice.items.some((it) => it.id.startsWith('carry:revoked:') && it.tier === 'block'),
     );
   }
+});
+
+test('TC8 · CLI redacts secrets in task/model across both JSON and HTML outputs (with and without --ai)', async (t) => {
+  const taskSecret = 'sk-cli-task-secret-7788';
+  const apiSecret = 'sk-cli-env-key-9911';
+  const cwd = mkdtempSync(join(tmpdir(), 'difffox-cli-redact-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.name=Tester', '-c', 'user.email=test@example.invalid', ...args], {
+      cwd,
+      encoding: 'utf8',
+    });
+  git('init', '-q', '-b', 'main');
+  writeFileSync(join(cwd, 'a.ts'), 'export function fnA(x: number) { return x + 1; }\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  git('checkout', '-qb', 'feature');
+  writeFileSync(join(cwd, 'a.ts'), 'export function fnA(x: number) { return x + 10; }\n');
+  git('add', '.');
+  git('commit', '-qm', 'feature');
+
+  const taskFile = join(cwd, 'task.md');
+  writeFileSync(taskFile, `Kiểm tra fnA với token ${taskSecret}\n`);
+
+  // 1) Without --ai: JSON and HTML must redact secret from embedded model and stdout/stderr.
+  const outNoAiJson = join(cwd, 'no-ai.json');
+  const outNoAiHtml = join(cwd, 'no-ai.html');
+  let outLog = '';
+  let errLog = '';
+  assert.equal(
+    await runCli(['--repo', cwd, '--task', taskFile, '--out', outNoAiJson], {
+      cwd,
+      env: { ...process.env, OPENAI_API_KEY: apiSecret },
+      stdout: (s) => (outLog += s),
+      stderr: (s) => (errLog += s),
+    }),
+    0,
+  );
+  assert.equal(
+    await runCli(['--repo', cwd, '--task', taskFile, '--out', outNoAiHtml], {
+      cwd,
+      env: { ...process.env, OPENAI_API_KEY: apiSecret },
+      stdout: (s) => (outLog += s),
+      stderr: (s) => (errLog += s),
+    }),
+    0,
+  );
+  const noAiJsonRaw = readFileSync(outNoAiJson, 'utf8');
+  const noAiHtmlRaw = readFileSync(outNoAiHtml, 'utf8');
+  assert.equal(noAiJsonRaw.includes(taskSecret), false);
+  assert.equal(noAiHtmlRaw.includes(taskSecret), false);
+  assert.equal(outLog.includes(taskSecret), false);
+  assert.equal(errLog.includes(taskSecret), false);
+  const htmlMatch1 = noAiHtmlRaw.match(/<script id="model" type="application\/json">([\s\S]*?)<\/script>/);
+  assert.ok(htmlMatch1);
+  const embeddedModel1 = JSON.parse(htmlMatch1[1].replace(/\\u003c/g, '<'));
+  assert.ok(embeddedModel1.metadata.task.includes('[REDACTED]'));
+  assert.equal(importSession(embeddedModel1).mode, 'readOnlyHistory');
+
+  // 2) With --ai: JSON and HTML redact taskSecret & apiSecret, and CLI JSON imports cleanly as readOnlyHistory.
+  let prevJson = '';
+  assert.equal(
+    await runCli(['--repo', cwd, '--task', taskFile, '--preview-ai', '--format', 'json'], {
+      cwd,
+      stdout: (s) => (prevJson += s),
+      stderr: () => {},
+    }),
+    0,
+  );
+  const plan = JSON.parse(prevJson);
+  const outAiJson = join(cwd, 'with-ai.json');
+  const outAiHtml = join(cwd, 'with-ai.html');
+  const mockFetcher = async (_url, opts) => {
+    const pkt = JSON.parse(JSON.parse(opts.body).input);
+    return Response.json({
+      output: [{ content: [{ type: 'output_text', text: makeReplyForPkt(pkt, { planId: plan.planId, part: pkt.part }) }] }],
+    });
+  };
+  for (const outFile of [outAiJson, outAiHtml]) {
+    assert.equal(
+      await runCli(
+        [
+          '--repo',
+          cwd,
+          '--task',
+          taskFile,
+          '--ai',
+          'openai',
+          '--model',
+          'gpt-5.4-mini',
+          '--confirm-plan',
+          plan.planId,
+          '--out',
+          outFile,
+        ],
+        {
+          cwd,
+          env: { ...process.env, OPENAI_API_KEY: apiSecret },
+          stdout: () => {},
+          stderr: () => {},
+          fetcher: mockFetcher,
+        },
+      ),
+      0,
+    );
+  }
+  const aiJsonRaw = readFileSync(outAiJson, 'utf8');
+  const aiHtmlRaw = readFileSync(outAiHtml, 'utf8');
+  assert.equal(aiJsonRaw.includes(taskSecret), false);
+  assert.equal(aiJsonRaw.includes(apiSecret), false);
+  assert.equal(aiHtmlRaw.includes(taskSecret), false);
+  assert.equal(aiHtmlRaw.includes(apiSecret), false);
+  const importedCliAi = importSession(aiJsonRaw);
+  assert.equal(importedCliAi.mode, 'readOnlyHistory');
+  assert.equal(importedCliAi.retryReusable, false);
+  assert.equal(importedCliAi.review.ai.issues.length, 1);
+});
+
+test('TC9 · UI session export with secret in task reimports cleanly as readOnlyHistory while rejecting tampering', async () => {
+  const uiTaskSecret = 'sk-ui-task-secret-4321';
+  const task = `Kiểm tra a.ts và b.ts với ${uiTaskSecret}`;
+  const report = makeTwoFileReport(task);
+  const s = createAiSessionState({ report, task, provider: 'openai', model: 'gpt-5.4-mini' });
+  s.confirmCurrentPlan();
+  const aiRes = await s.runApiReview({
+    transport: async (_p, _m, pkt) => makeReplyForPkt(pkt, { planId: s.getState().plan.planId, part: pkt.part }),
+  });
+  const { review, rows } = reviewed(report);
+  replaceAI(review, aiRes, report);
+  const finding = aiFindings(report, aiRes)[0];
+  review.findings[finding.id] = { status: 'fail', note: 'Lỗi thật ở a.ts' };
+
+  const advice = assess(report, rows, review);
+  const desc = describeExportPayload(report, review, advice, false);
+  assert.equal(desc.hasRedactions, true);
+
+  const exported = JSON.parse(JSON.stringify(portable(report, review, advice, false)));
+  assert.equal(JSON.stringify(exported).includes(uiTaskSecret), false);
+  assert.ok(exported.session.redactions.some((r) => r.kind === 'secret_redaction' && r.field === 'metadata.task'));
+
+  const imported = importSession(exported);
+  assert.equal(imported.mode, 'readOnlyHistory');
+  assert.equal(imported.retryReusable, false);
+  assert.ok(imported.verificationLimits.length > 0);
+  const importedAdvice = assess(
+    imported.model,
+    checklist(imported.model, imported.review.task),
+    imported.review,
+  );
+  assert.equal(importedAdvice.status, 'changes');
+  assert.equal(imported.review.ai.issues.length, 1);
+
+  // Tampering remaining quote or forging secret_redaction without [REDACTED] must still fail closed.
+  const tamperedQuote = structuredClone(exported);
+  tamperedQuote.ai.partOutcomes[0].issues[0].quote = 'tampered_quote_after_task_redaction';
+  assert.throws(() => importSession(tamperedQuote), SessionImportError);
+
+  const tamperedIssuesCleared = structuredClone(exported);
+  tamperedIssuesCleared.ai.issues = [];
+  assert.throws(() => importSession(tamperedIssuesCleared), SessionImportError);
+
+  const forgedRedaction = structuredClone(exported);
+  forgedRedaction.metadata.task = 'Task changed without redaction marker';
+  forgedRedaction.ai.task = forgedRedaction.metadata.task;
+  assert.throws(() => importSession(forgedRedaction), SessionImportError);
 });

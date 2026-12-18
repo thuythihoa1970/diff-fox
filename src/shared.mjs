@@ -77,7 +77,10 @@ export function redactDeep(value, opts = {}) {
   if (value && typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (v !== undefined) out[k] = redactDeep(v, opts);
+      if (v !== undefined) {
+        const cleanKey = redactSecrets(k, opts);
+        out[cleanKey] = redactDeep(v, opts);
+      }
     }
     return out;
   }
