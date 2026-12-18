@@ -75,19 +75,216 @@ function programFor(files) {
     getNewLine: () => '\n',
     writeFile: () => {},
   };
-  return ts.createProgram([...input.keys()], options, host);
+  return { program: ts.createProgram([...input.keys()], options, host), options, host };
 }
 
 export function indexSnapshot(files) {
-  const program = programFor(files);
+  const { program, options, host } = programFor(files);
   const checker = program.getTypeChecker();
   const nodes = new Map(),
     ids = new Map(),
     owners = new Map(),
     calls = [],
+    callMeta = [],
     errors = [];
   const contracts = [];
   const sources = program.getSourceFiles();
+  const resolvedModules = new Map();
+
+  const resolveModule = (specifier, containingFile) => {
+    const key = containingFile + '\0' + specifier;
+    if (resolvedModules.has(key)) return resolvedModules.get(key);
+    const res = ts.resolveModuleName(specifier, containingFile, options, host)?.resolvedModule?.resolvedFileName || null;
+    resolvedModules.set(key, res);
+    return res;
+  };
+
+  const findModuleSpecifier = (decl) => {
+    const declSf = decl?.getSourceFile?.();
+    if (!declSf) return null;
+    for (let p = decl; p && !ts.isSourceFile(p); p = p.parent) {
+      if ((ts.isImportDeclaration(p) || ts.isExportDeclaration(p)) && p.moduleSpecifier && ts.isStringLiteral(p.moduleSpecifier)) {
+        return { specifier: p.moduleSpecifier.text, containingFile: declSf.fileName };
+      }
+    }
+    return null;
+  };
+
+  const declFileNames = (symbol) => {
+    const out = [];
+    for (const d of symbol?.declarations || []) {
+      const fn = d?.getSourceFile?.()?.fileName;
+      if (fn) out.push(fn);
+    }
+    return out;
+  };
+
+  // Traverse `export * from '...'` barrels so wildcard hops are captured in viaPaths.
+  const traceWildcardBarrels = (startFileName, targetFileName) => {
+    if (!startFileName || !targetFileName || startFileName === targetFileName) {
+      return { ok: startFileName === targetFileName, paths: [] };
+    }
+    const maxDepth = 32;
+    const foundPaths = new Set();
+    let reached = false;
+    const stack = new Set([startFileName]);
+    const dfs = (currentFile, trail, depth) => {
+      if (depth > maxDepth) return;
+      const sf = program.getSourceFile(currentFile);
+      if (!sf) return;
+      for (const stmt of sf.statements) {
+        if (
+          !ts.isExportDeclaration(stmt) ||
+          stmt.exportClause ||
+          !stmt.moduleSpecifier ||
+          !ts.isStringLiteral(stmt.moduleSpecifier)
+        ) {
+          continue;
+        }
+        const nextFile = resolveModule(stmt.moduleSpecifier.text, currentFile);
+        if (!nextFile) continue;
+        if (nextFile === targetFileName) {
+          reached = true;
+          for (const p of trail) foundPaths.add(p);
+          continue;
+        }
+        if (!stack.has(nextFile)) {
+          stack.add(nextFile);
+          dfs(nextFile, [...trail, nextFile], depth + 1);
+          stack.delete(nextFile);
+        }
+      }
+    };
+    dfs(startFileName, [startFileName], 0);
+    return { ok: reached, paths: [...foundPaths] };
+  };
+
+  const traceViaPaths = (expr, from, to) => {
+    const fromPath = nodes.get(from)?.path;
+    const toPath = nodes.get(to)?.path;
+    const viaSet = new Set();
+    const addVia = (fileName) => {
+      if (!fileName || !fileName.startsWith('/')) return;
+      const rel = fileName.slice(1);
+      if (rel !== fromPath && rel !== toPath) viaSet.add(rel);
+    };
+
+    let sym = checker.getSymbolAtLocation(expr);
+    const propChain = [];
+    if (!sym || !(sym.flags & ts.SymbolFlags.Alias)) {
+      if (ts.isPropertyAccessExpression(expr)) {
+        const chain = [];
+        let curExpr = expr;
+        while (ts.isPropertyAccessExpression(curExpr)) {
+          chain.push(curExpr.name.text);
+          curExpr = curExpr.expression;
+          const baseSym = checker.getSymbolAtLocation(curExpr);
+          if (baseSym && baseSym.flags & ts.SymbolFlags.Alias) {
+            sym = baseSym;
+            propChain.push(...chain.reverse());
+            break;
+          }
+        }
+      }
+    }
+
+    if (!sym || !(sym.flags & ts.SymbolFlags.Alias)) {
+      return { viaPaths: [], resolved: Boolean(fromPath && toPath && fromPath === toPath) };
+    }
+
+    let cur = sym;
+    let propIdx = 0;
+    let resolved = true;
+    const visited = new Set();
+    let steps = 0;
+
+    while (cur) {
+      if (cur.flags & ts.SymbolFlags.Alias) {
+        if (visited.has(cur) || steps >= 64) {
+          resolved = false;
+          break;
+        }
+        visited.add(cur);
+        steps++;
+        const next = checker.getImmediateAliasedSymbol(cur);
+        const nextFiles = new Set(declFileNames(next));
+        for (const decl of cur.declarations || []) {
+          addVia(decl.getSourceFile()?.fileName);
+          const modRef = findModuleSpecifier(decl);
+          if (modRef) {
+            const modFile = resolveModule(modRef.specifier, modRef.containingFile);
+            if (!modFile) {
+              resolved = false;
+            } else {
+              addVia(modFile);
+              if (next && nextFiles.size > 0 && !nextFiles.has(modFile)) {
+                let matchedWildcard = false;
+                for (const nf of nextFiles) {
+                  const wc = traceWildcardBarrels(modFile, nf);
+                  if (wc.ok) {
+                    matchedWildcard = true;
+                    for (const p of wc.paths) addVia(p);
+                  }
+                }
+                if (!matchedWildcard) resolved = false;
+              }
+            }
+          }
+        }
+        if (!next) {
+          resolved = false;
+          break;
+        }
+        cur = next;
+      } else if (propIdx < propChain.length) {
+        const propName = propChain[propIdx++];
+        let propSym = cur.exports?.get(ts.escapeLeadingUnderscores(propName));
+        if (!propSym) {
+          try {
+            propSym = checker.getExportsOfModule(cur).find((s) => s.name === propName);
+          } catch {
+            propSym = undefined;
+          }
+        }
+        if (!propSym) {
+          resolved = false;
+          break;
+        }
+        const curFiles = declFileNames(cur);
+        const propFiles = declFileNames(propSym);
+        for (const cf of curFiles) {
+          addVia(cf);
+          if (propFiles.length > 0 && !propFiles.includes(cf)) {
+            let matchedWildcard = false;
+            for (const pf of propFiles) {
+              const wc = traceWildcardBarrels(cf, pf);
+              if (wc.ok) {
+                matchedWildcard = true;
+                for (const p of wc.paths) addVia(p);
+              }
+            }
+            if (!matchedWildcard) resolved = false;
+          }
+        }
+        cur = propSym;
+      } else {
+        break;
+      }
+    }
+
+    if (resolved) {
+      const targetFile = toPath ? '/' + toPath : null;
+      const reachedTarget = Boolean(
+        cur &&
+          (cur.declarations || []).some(
+            (d) => ids.get(d) === to || (targetFile && d.getSourceFile()?.fileName === targetFile),
+          ),
+      );
+      if (!reachedTarget) resolved = false;
+    }
+
+    return { viaPaths: [...viaSet], resolved };
+  };
   for (const file of sources) {
     const path = file.fileName.slice(1);
     for (const d of program.getSyntacticDiagnostics(file)) {
@@ -246,7 +443,7 @@ export function indexSnapshot(files) {
             kind = 'ref';
           }
         }
-        if (to && (from !== to || kind === 'call'))
+        if (to && (from !== to || kind === 'call')) {
           calls.push({
             from,
             to,
@@ -257,6 +454,8 @@ export function indexSnapshot(files) {
             awaited: ts.isAwaitExpression(node.parent),
             guard: guard(node, owner, file),
           });
+          callMeta.push(traceViaPaths(expr, from, to));
+        }
       }
       ts.forEachChild(node, (child) => visit(child, from, owner));
     }
@@ -279,7 +478,18 @@ export function indexSnapshot(files) {
       });
     }
   }
-  return { nodes, calls, errors, contracts, fileCount: sources.length };
+  return { nodes, calls, callMeta, errors, contracts, fileCount: sources.length };
+}
+
+function groupEdgeMeta(calls, callMeta = []) {
+  const map = new Map();
+  for (let i = 0; i < calls.length; i++) {
+    const call = calls[i];
+    const id = JSON.stringify([call.from, call.to, call.kind]);
+    if (!map.has(id)) map.set(id, []);
+    map.get(id).push(callMeta[i] || { viaPaths: [], resolved: false });
+  }
+  return map;
 }
 
 function groupEdges(calls) {
@@ -410,13 +620,72 @@ export function analyze(base, head, metadata = {}) {
     }
   const contracts = difference(a.contracts, b.contracts);
   for (const d of contracts) if (d.owner) visible.add(d.owner);
+  const visibleEdges = edges.filter((e) => visible.has(e.from) && visible.has(e.to));
+  const oldEdgeMeta = groupEdgeMeta(a.calls, a.callMeta);
+  const currentEdgeMeta = groupEdgeMeta(b.calls, b.callMeta);
+
+  const omittedRefsFor = (snapshot) => {
+    const refs = [];
+    const seen = new Set();
+    for (const call of snapshot.calls) {
+      if (!visible.has(call.from) || visible.has(call.to)) continue;
+      const target = snapshot.nodes.get(call.to);
+      if (!target) continue;
+      const key = JSON.stringify([call.from, call.to, call.kind, call.line]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      refs.push({
+        from: call.from,
+        to: call.to,
+        kind: call.kind,
+        targetPath: target.path,
+        targetKind: target.kind,
+        line: call.line,
+      });
+    }
+    return refs;
+  };
+
+  const edgeSiteViaPathsFor = (metaMap, side) => {
+    const entries = [];
+    for (const edge of visibleEdges) {
+      if (!edge[side]) continue;
+      const key = JSON.stringify([edge.from, edge.to, edge.kind]);
+      const siteMetas = metaMap.get(key) || [];
+      entries.push({
+        from: edge.from,
+        to: edge.to,
+        kind: edge.kind,
+        sites: edge[side].map((_, siteIndex) => {
+          const meta = siteMetas[siteIndex] || { viaPaths: [], resolved: false };
+          return {
+            siteIndex,
+            viaPaths: meta.viaPaths,
+            resolved: meta.resolved,
+          };
+        }),
+      });
+    }
+    return entries;
+  };
+
   return {
     schema: 1,
     metadata,
     files,
     nodes: [...visible].map((id) => indexed.get(id)),
-    edges: edges.filter((e) => visible.has(e.from) && visible.has(e.to)),
+    edges: visibleEdges,
     impacts: [...paths.values()],
+    contextMeta: {
+      omittedRefs: {
+        old: omittedRefsFor(a),
+        current: omittedRefsFor(b),
+      },
+      edgeSiteViaPaths: {
+        old: edgeSiteViaPathsFor(oldEdgeMeta, 'old'),
+        current: edgeSiteViaPathsFor(currentEdgeMeta, 'current'),
+      },
+    },
     stats: {
       contracts,
       baseFiles: a.fileCount,
