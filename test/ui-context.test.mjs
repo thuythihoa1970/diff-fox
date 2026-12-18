@@ -1,0 +1,795 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { Readable } from 'node:stream';
+
+import { analyze } from '../src/analyze.mjs';
+import { sha256Hex16, utf8ByteLength } from '../src/shared.mjs';
+import { computeTaskVersion, planReview } from '../src/plan.mjs';
+import { combinePlannedReview, instructions } from '../src/ai.mjs';
+import {
+  ALLOWED_PACKET_KEYS,
+  formatPromptForPacket,
+  makeExecutionKey,
+  sanitizeOutgoingPacket,
+} from '../src/run-core.mjs';
+import { server } from '../src/server.mjs';
+import {
+  classifyRunOutcome,
+  createAiSessionState,
+  resolveCitationTarget,
+} from '../web/ai-state.js';
+import { aiResult, renderPlanSummaryHtml, renderSentDisclosureHtml } from '../web/ai.js';
+import { CANARIES, leakAndExclusion, roundingPair, sameLineAccessors } from '../fixtures/context.mjs';
+import { meta } from '../fixtures/review.mjs';
+
+const ROOT = resolve(new URL('..', import.meta.url).pathname);
+
+function makeDeferred() {
+  let resolveFn, rejectFn;
+  const promise = new Promise((res, rej) => {
+    resolveFn = res;
+    rejectFn = rej;
+  });
+  return { promise, resolve: resolveFn, reject: rejectFn };
+}
+
+function makeValidReplyForPacket(pkt, extra = {}) {
+  const firstFile = pkt.files?.[0];
+  const firstCtx = pkt.context?.[0];
+  let finding = null;
+  if (firstFile && firstFile.current?.length) {
+    const row = firstFile.current.find(([, txt]) => txt.trim()) || firstFile.current[0];
+    finding = {
+      severity: 'medium',
+      requirement: 1,
+      path: firstFile.path,
+      side: 'current',
+      line: row[0],
+      quote: row[1].trim(),
+      title: `Kiểm tra ${firstFile.path} phần ${pkt.part}`,
+      why: 'Đối chiếu thay đổi với tiêu chí.',
+      fix: 'Giữ kiểm tra biên.',
+      test: 'Thêm test đơn vị cho nhánh mới.',
+    };
+  } else if (firstCtx && firstCtx.lines?.length) {
+    const row = firstCtx.lines[0];
+    const side = firstCtx.side === 'both' ? 'current' : firstCtx.side;
+    finding = {
+      severity: 'medium',
+      requirement: 1,
+      path: firstCtx.path,
+      side,
+      line: row[0],
+      quote: row[1].trim(),
+      snippetId: firstCtx.sourceRefs?.find((r) => r.side === side)?.snippetId || firstCtx.id,
+      nodeId: firstCtx.nodeId,
+      title: `Kiểm tra ngữ cảnh ${firstCtx.symbol}`,
+      why: 'Kiểm tra hàm gọi sau thay đổi.',
+      fix: 'Bổ sung assert cho caller.',
+      test: 'Chạy regression test.',
+    };
+  }
+  return JSON.stringify({
+    summary: `Tóm tắt phần ${pkt.part}/${pkt.total}`,
+    impact: `Ảnh hưởng phần ${pkt.part}/${pkt.total}`,
+    findings: finding ? [finding] : [],
+    ...extra,
+  });
+}
+
+function makeTwoPacketReport() {
+  const task = 'Kiểm tra tách 2 gói và thu hồi in-flight.';
+  const baseFiles = new Map([
+    ['a.ts', 'export function fnA(x: number) { return x; }'],
+    ['b.ts', 'export function fnB(x: number) { return x; }'],
+  ]);
+  const headFiles = new Map([
+    ['a.ts', 'export function fnA(x: number) {\n  // MARKER_A\n  return x + 1;\n}'],
+    ['b.ts', 'export function fnB(x: number) {\n  // MARKER_B\n  return x + 2;\n}'],
+  ]);
+  const report = analyze(baseFiles, headFiles, { ...meta, task });
+  const single = planReview(report, task, { changedPaths: ['a.ts'] });
+  const oneChars = JSON.stringify(single.packets[0]).length;
+  const limits = {
+    maxPacketChars: oneChars + 25,
+    maxPayloadBytes: oneChars + 200,
+    maxRequests: 5,
+  };
+  return { report, task, limits };
+}
+
+async function dispatchHttp(httpServer, { method = 'POST', url = '/api/ai', headers = {}, body }) {
+  const payload = typeof body === 'string' ? body : JSON.stringify(body);
+  const req = Readable.from([Buffer.from(payload, 'utf8')]);
+  req.url = url;
+  req.method = method;
+  req.socket = { localPort: 4173 };
+  req.headers = {
+    host: '127.0.0.1:4173',
+    origin: 'http://127.0.0.1:4173',
+    'content-type': 'application/json',
+    'x-difffox': 'local',
+    ...headers,
+  };
+
+  const res = new EventEmitter();
+  const resHeaders = {};
+  res.writableEnded = false;
+  res.destroyed = false;
+  res.statusCode = 200;
+  res.setHeader = (k, v) => {
+    resHeaders[k.toLowerCase()] = v;
+  };
+  let rawBody = '';
+  const done = new Promise((resolveDone) => {
+    res.writeHead = (status, hdrs = {}) => {
+      res.statusCode = status;
+      for (const [k, v] of Object.entries(hdrs)) {
+        resHeaders[k.toLowerCase()] = v;
+      }
+      return res;
+    };
+    res.end = (chunk = '') => {
+      if (chunk) rawBody += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      res.writableEnded = true;
+      res.emit('close');
+      resolveDone();
+    };
+  });
+
+  httpServer.emit('request', req, res);
+  await done;
+  return {
+    status: res.statusCode,
+    headers: resHeaders,
+    text: rawBody,
+    json: () => JSON.parse(rawBody),
+  };
+}
+
+test('DF-506.1 · pure SHA-256/UTF-8 parity with node:crypto and strict browser isolation', () => {
+  const samples = [
+    '',
+    'a',
+    'abc',
+    'Kiểm tra tiếng Việt có dấu 🚀✨',
+    'x'.repeat(55),
+    'x'.repeat(56),
+    'x'.repeat(63),
+    'x'.repeat(64),
+    'x'.repeat(65),
+    'y'.repeat(128),
+    JSON.stringify({ a: 1, b: ['đoạn mã', '🎉'] }),
+  ];
+  for (const s of samples) {
+    const expectedHash = createHash('sha256').update(s, 'utf8').digest('hex').slice(0, 16);
+    assert.equal(sha256Hex16(s), expectedHash);
+    assert.equal(utf8ByteLength(s), Buffer.byteLength(s, 'utf8'));
+  }
+
+  for (const rel of ['src/context.mjs', 'src/plan.mjs', 'src/run-core.mjs', 'web/ai-state.js']) {
+    const src = readFileSync(resolve(ROOT, rel), 'utf8');
+    assert.equal(/node:crypto|providers\.mjs|server\.mjs|from ['"]typescript['"]/.test(src), false, rel);
+    assert.equal(/\bBuffer\.byteLength\b|\bprocess\.env\b/.test(src), false, rel);
+  }
+  const webAiSrc = readFileSync(resolve(ROOT, 'web/ai.js'), 'utf8');
+  assert.equal(/from ['"]\.\.\/src\/ai\.mjs['"]/.test(webAiSrc), false);
+});
+
+test('DF-506.2 · separates changed files vs additional context with 0 auto-approvals on roundingPair & sameLineAccessors', () => {
+  const rp = roundingPair();
+  const sessionRp = createAiSessionState({
+    report: rp.direct,
+    task: rp.task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+
+  const fileRows = sessionRp.getChangedFileRows();
+  const ctxRows = sessionRp.getContextRows();
+  assert.equal(fileRows.some((f) => f.path === 'pricing.ts' && f.selected), true);
+  assert.equal(ctxRows.length > 0, true);
+  assert.equal(ctxRows.every((c) => c.selected === false), true);
+  assert.equal(sessionRp.getState().approvedContexts.length, 0);
+
+  for (const row of ctxRows) {
+    assert.ok(row.path);
+    assert.ok(row.side === 'old' || row.side === 'current');
+    assert.match(row.lineRange, /^L\d+-L\d+$/);
+    assert.equal(row.planStatus, 'omitted');
+    assert.equal(row.reason, 'not_approved');
+    assert.ok(row.reasonLabel);
+  }
+
+  // sameLineAccessors: getter and setter share line 2; approving getter current leaves setter & old omitted.
+  const sla = sameLineAccessors();
+  const sessionSla = createAiSessionState({
+    report: sla.report,
+    task: sla.task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+  const slaCtx = sessionSla.getContextRows();
+  assert.equal(slaCtx.every((c) => c.selected === false), true);
+  const getterCur = slaCtx.find((c) => c.nodeId === 'billing.ts::A.price' && c.side === 'current');
+  assert.ok(getterCur);
+  sessionSla.toggleContextSnippet(getterCur.id, true);
+
+  const afterApprove = sessionSla.getContextRows();
+  const getterCurAfter = afterApprove.find((c) => c.id === getterCur.id);
+  const setterCurAfter = afterApprove.find(
+    (c) => c.nodeId === 'billing.ts::A.price@2' && c.side === 'current',
+  );
+  assert.equal(getterCurAfter.planStatus, 'planned');
+  assert.equal(setterCurAfter.planStatus, 'omitted');
+  assert.equal(setterCurAfter.reason, 'not_approved');
+
+  // excludedPaths always wins over changedPaths
+  sessionSla.toggleExcludedPath('pricing.ts', true);
+  const pricingRow = sessionSla.getChangedFileRows().find((f) => f.path === 'pricing.ts');
+  assert.equal(pricingRow.selected, false);
+  assert.equal(pricingRow.excluded, true);
+  assert.equal(pricingRow.reason, 'excluded_path');
+});
+
+test('DF-506.3 · offline 0 network, unified Preview/Manual/Copy/API payloads, manual invalidation & executionKey lock', async (t) => {
+  const originalFetch = globalThis.fetch;
+  let realFetchCalls = 0;
+  globalThis.fetch = async () => {
+    realFetchCalls++;
+    throw new Error('Network call forbidden during offline planning');
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const rp = roundingPair();
+  const session = createAiSessionState({
+    report: rp.direct,
+    task: rp.task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+
+  // Approve renewPlan current in preview, switch to manual, deselect renewPlan, copy again -> matches API packet
+  const renewCur = session
+    .getContextRows()
+    .find((c) => c.nodeId === 'billing.ts::renewPlan' && c.side === 'current');
+  assert.ok(renewCur);
+  session.toggleContextSnippet(renewCur.id, true);
+  const oldPlanId = session.getState().plan.planId;
+  const oldPacket = session.getSanitizedPackets()[0];
+  const oldPrompt = session.getPromptForPart(0);
+  session.markManualCopied(0);
+  assert.equal(oldPrompt, formatPromptForPacket(oldPacket, session.getState().plan.limits));
+
+  // Deselect context -> old manual prompt invalidated; new prompt matches new API packet exactly
+  session.toggleContextSnippet(renewCur.id, false);
+  assert.equal(session.getState().invalidatedManualPlanId, oldPlanId);
+  assert.equal(session.getState().manualImportedCount, 0);
+  const newPacket = session.getSanitizedPackets()[0];
+  const newPrompt = session.getPromptForPart(0);
+  assert.equal(newPrompt, instructions + '\n\n' + JSON.stringify(newPacket));
+  assert.deepEqual(Object.keys(newPacket).sort(), [...ALLOWED_PACKET_KEYS].sort());
+  assert.equal(newPacket.context.length, 0);
+
+  // Reject stale planId or wrong part or ungrounded citation from old scope
+  assert.throws(
+    () => session.importManualPart(0, makeValidReplyForPacket(oldPacket, { planId: oldPlanId })),
+    /stale_plan/,
+  );
+  assert.throws(
+    () => session.importManualPart(0, makeValidReplyForPacket(newPacket, { part: 2 })),
+    /cross_packet_citation/,
+  );
+  assert.throws(
+    () =>
+      session.importManualPart(
+        0,
+        JSON.stringify({
+          summary: 'Old',
+          impact: 'Old',
+          findings: [
+            {
+              severity: 'high',
+              requirement: 1,
+              path: 'billing.ts',
+              side: 'current',
+              line: 3,
+              quote: 'const raw = calculateTotal(x);',
+              title: 'Revoked context',
+              why: 'Old scope',
+              fix: 'Fix',
+              test: 'Test',
+            },
+          ],
+        }),
+      ),
+    /path_not_in_packet|all_citations_rejected/,
+  );
+
+  // Valid manual import sets deliveryStatus = 'imported_manual'
+  session.importManualPart(0, makeValidReplyForPacket(newPacket));
+  const manualCombined = session.finalizeManualReview();
+  assert.equal(manualCombined.runStatus, 'completed');
+  assert.equal(manualCombined.deliveryStatus, 'imported_manual');
+  assert.equal(manualCombined.manual, true);
+
+  // executionKey lock: changing model or provider with identical planId invalidates confirmation and blocks (0 calls)
+  const confirmedPlanId = session.getState().plan.planId;
+  session.confirmCurrentPlan();
+  assert.equal(session.isConfirmed(), true);
+
+  let transportCalls = 0;
+  const mockTransport = async () => {
+    transportCalls++;
+    return makeValidReplyForPacket(newPacket);
+  };
+
+  session.setModel('gpt-5.4');
+  assert.equal(session.getState().plan.planId, confirmedPlanId);
+  assert.equal(session.isConfirmed(), false);
+  const blockedModel = await session.runApiReview({ transport: mockTransport });
+  assert.equal(blockedModel.runStatus, 'blocked');
+  assert.equal(blockedModel.blockReason, 'plan_confirmation_required');
+  assert.equal(transportCalls, 0);
+
+  session.confirmCurrentPlan();
+  session.setProvider('anthropic', 'claude-sonnet-5-5');
+  assert.equal(session.getState().plan.planId, confirmedPlanId);
+  assert.equal(session.isConfirmed(), false);
+  const blockedProvider = await session.runApiReview({ transport: mockTransport });
+  assert.equal(blockedProvider.runStatus, 'blocked');
+  assert.equal(blockedProvider.blockReason, 'plan_confirmation_required');
+  assert.equal(transportCalls, 0);
+
+  // Reconfirming sends exactly 1 call with locked executionKey
+  session.confirmCurrentPlan();
+  const okRun = await session.runApiReview({ transport: mockTransport });
+  assert.equal(okRun.runStatus, 'completed');
+  assert.equal(okRun.executionKey, makeExecutionKey(confirmedPlanId, 'anthropic', 'claude-sonnet-5-5'));
+  assert.equal(transportCalls, 1);
+  assert.equal(realFetchCalls, 0);
+});
+
+test('DF-506.4 · mid-run in-flight revocation blocks Packet 2, isolates late reply from Run 2, and strips 7 CANARIES on retry', async () => {
+  const { report, task, limits } = makeTwoPacketReport();
+  const session = createAiSessionState({
+    report,
+    task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits,
+  });
+  assert.equal(session.getSanitizedPackets().length, 2);
+  session.confirmCurrentPlan();
+
+  const p1Deferred = makeDeferred();
+  const p1Dispatched = makeDeferred();
+  const sentPayloadsRun1 = [];
+  const run1Promise = session.runApiReview({
+    transport: async (_p, _m, pkt) => {
+      sentPayloadsRun1.push(pkt);
+      if (pkt.part === 1) {
+        p1Dispatched.resolve();
+        return await p1Deferred.promise;
+      }
+      return makeValidReplyForPacket(pkt);
+    },
+  });
+
+  // Wait until Packet 1 is in-flight, verify disclosure immediately shows Packet 1
+  await p1Dispatched.promise;
+  assert.equal(sentPayloadsRun1.length, 1);
+  assert.equal(session.getSentDisclosure().length, 1);
+  assert.equal(session.getSentDisclosure()[0].part, 1);
+
+  // Revoke b.ts while Packet 1 is still in-flight, confirm & complete Run 2 BEFORE Run 1 settles
+  session.toggleChangedFile('b.ts', false);
+  const plan2Id = session.getState().plan.planId;
+  session.confirmCurrentPlan();
+  const run2Payloads = [];
+  const run2Result = await session.runApiReview({
+    transport: async (_p, _m, pkt) => {
+      run2Payloads.push(JSON.stringify(pkt));
+      return makeValidReplyForPacket(pkt);
+    },
+  });
+  assert.equal(run2Result.runStatus, 'completed');
+  assert.equal(run2Result.planId, plan2Id);
+  assert.equal(run2Payloads.length, 1);
+  assert.equal(run2Payloads[0].includes('b.ts'), false);
+
+  // Resolve Run 1 Packet 1 late: Packet 2 must NOT be sent, issues must be [], and Run 2 lastResult must NOT be overwritten
+  p1Deferred.resolve(makeValidReplyForPacket(sentPayloadsRun1[0]));
+  const run1Result = await run1Promise;
+  assert.equal(sentPayloadsRun1.length, 1);
+  assert.equal(run1Result.runStatus, 'cancelled');
+  assert.equal(run1Result.revokedMidRun, true);
+  assert.equal(run1Result.issues.length, 0);
+  assert.equal(run1Result.partOutcomes[0].stalePlan, true);
+  assert.equal(run1Result.partOutcomes[1].deliveryStatus, 'cancelled_before_send');
+  assert.equal(run1Result.staleRunIgnored, true);
+  assert.equal(run1Result.sentDisclosure.length, 1);
+  assert.equal(run1Result.sentDisclosure[0].part, 1);
+  assert.equal(session.getState().lastResult.planId, plan2Id);
+
+  // Also test leakAndExclusion with 7 CANARIES: retry after narrowing excludes revoked file/context & 0/7 CANARIES
+  const leak = leakAndExclusion();
+  const leakReport = {
+    ...leak.report,
+    notes: leak.privateNotes,
+    metadata: { ...leak.report.metadata, skipped: [CANARIES.excludedPath] },
+  };
+  const leakSession = createAiSessionState({
+    report: leakReport,
+    task: leak.task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+  for (const ex of leak.excludedPaths) {
+    leakSession.toggleExcludedPath(ex, true);
+  }
+  const selectableCtx = leakSession.getContextRows().find((c) => c.selectable);
+  assert.ok(selectableCtx);
+  leakSession.toggleContextSnippet(selectableCtx.id, true);
+  const initialLeakPkt = leakSession.getSanitizedPackets()[0];
+  assert.equal(JSON.stringify(initialLeakPkt).includes(selectableCtx.path), true);
+
+  const leakP1 = makeDeferred();
+  const leakP1Dispatched = makeDeferred();
+  let leakCalls = 0;
+  leakSession.confirmCurrentPlan();
+  const leakRunPromise = leakSession.runApiReview({
+    transport: async (_p, _m, pkt) => {
+      leakCalls++;
+      if (pkt.part === 1) {
+        leakP1Dispatched.resolve();
+        return await leakP1.promise;
+      }
+      return makeValidReplyForPacket(pkt);
+    },
+  });
+  await leakP1Dispatched.promise;
+  leakSession.clearApprovedContexts();
+  leakP1.resolve(makeValidReplyForPacket(initialLeakPkt));
+  const leakCancelled = await leakRunPromise;
+  assert.equal(leakCalls, 1);
+  assert.equal(leakCancelled.runStatus, 'cancelled');
+  assert.equal(leakCancelled.revokedMidRun, true);
+
+  // Reconfirm narrowed plan and run fresh -> 0 deselected markers and 0/7 CANARIES
+  leakSession.confirmCurrentPlan();
+  const cleanPayloads = [];
+  const cleanDone = await leakSession.runApiReview({
+    transport: async (_p, _m, pkt) => {
+      cleanPayloads.push(JSON.stringify(pkt));
+      return makeValidReplyForPacket(pkt);
+    },
+  });
+  assert.equal(cleanDone.runStatus, 'completed');
+  const joined = cleanPayloads.join('\n');
+  assert.equal(joined.includes('private/caller.ts'), false);
+  for (const canary of Object.values(CANARIES)) {
+    assert.equal(joined.includes(canary), false);
+  }
+});
+
+test('DF-506.5 · citation navigation targets exact (path, side, line), rejects missing/bad citations, and distinguishes 4+1 run statuses', () => {
+  const rp = roundingPair();
+  // Valid old-side citation on pricing.ts
+  const navOld = resolveCitationTarget(rp.direct, {
+    file: 'pricing.ts',
+    side: 'old',
+    line: 3,
+    quote: 'Math.round',
+  });
+  assert.equal(navOld.ok, true);
+  assert.equal(navOld.side, 'old');
+  assert.equal(navOld.line, 3);
+  assert.equal(navOld.path, 'pricing.ts');
+
+  // sameLineAccessors: getter vs setter on same line
+  const sla = sameLineAccessors();
+  const navGetter = resolveCitationTarget(sla.report, {
+    file: 'billing.ts',
+    node: 'billing.ts::A.price',
+    side: 'current',
+    line: 2,
+    quote: 'get price()',
+  });
+  assert.equal(navGetter.ok, true);
+  assert.equal(navGetter.nodeId, 'billing.ts::A.price');
+  assert.equal(navGetter.line, 2);
+
+  // Getter nodeId with setter quote -> fail closed (no jumping to setter!)
+  const navWrongQuote = resolveCitationTarget(sla.report, {
+    file: 'billing.ts',
+    node: 'billing.ts::A.price',
+    side: 'current',
+    line: 2,
+    quote: 'set price(',
+  });
+  assert.equal(navWrongQuote.ok, false);
+  assert.equal(navWrongQuote.reason, 'quote_mismatch');
+
+  // Ambiguous same-line citation without nodeId -> fail closed
+  const navAmbiguous = resolveCitationTarget(sla.report, {
+    file: 'billing.ts',
+    side: 'current',
+    line: 2,
+    quote: 'price',
+  });
+  assert.equal(navAmbiguous.ok, false);
+  assert.equal(navAmbiguous.reason, 'ambiguous_target');
+
+  // Missing source file
+  const navMissing = resolveCitationTarget(rp.direct, {
+    file: 'ghost.ts',
+    side: 'current',
+    line: 1,
+    quote: 'anything',
+  });
+  assert.equal(navMissing.ok, false);
+  assert.equal(navMissing.reason, 'missing_source');
+
+  // Missing side on single-side node
+  const navMissingSide = resolveCitationTarget(rp.direct, {
+    file: 'pricing.ts',
+    node: 'pricing.ts::calculateTotal',
+    side: 'old',
+    line: 99,
+    quote: 'return',
+  });
+  assert.equal(navMissingSide.ok, false);
+  assert.equal(navMissingSide.reason, 'line_out_of_bounds');
+
+  // Distinguish 4+1 run statuses via classifyRunOutcome & aiResult HTML
+  const basePlan = planReview(rp.direct, rp.task, { changedPaths: ['pricing.ts'] });
+  const pkt = basePlan.packets[0];
+  const fullAi = combinePlannedReview(
+    planReview(rp.direct, rp.task, {
+      changedPaths: ['pricing.ts'],
+      approvedContexts: rp.direct.nodes
+        .filter((n) => n.path !== 'pricing.ts' && n.kind !== 'module')
+        .flatMap((n) =>
+          ['old', 'current']
+            .filter((s) => n[s])
+            .map((s) => ({
+              id: `${n.id}#${s}:L${n[s].line}-L${n[s].line + n[s].code.split('\n').length - 1}`,
+              nodeId: n.id,
+              path: n.path,
+              side: s,
+              span: {
+                startLine: n[s].line,
+                endLine: n[s].line + n[s].code.split('\n').length - 1,
+                startCol: null,
+                endCol: null,
+                excerptMode: 'node_code',
+              },
+              sourceVersion: rp.direct.metadata[s === 'old' ? 'baseSha' : 'headSha'],
+              contentHash: 'sha256:' + sha256Hex16(n[s].code),
+              taskVersion: computeTaskVersion(rp.task),
+            })),
+        ),
+    }),
+    [],
+    { provider: 'openai', model: 'gpt-5.4-mini', task: rp.task },
+  );
+  assert.equal(classifyRunOutcome({ ...fullAi, runStatus: 'completed', allPacketsValid: true, complete: true, hasPartialScope: false }).label, 'Hoàn tất đầy đủ');
+  assert.equal(classifyRunOutcome({ ...fullAi, runStatus: 'completed', allPacketsValid: true, complete: false, hasPartialScope: true }).label, 'Hoàn tất (phạm vi một phần)');
+  assert.equal(classifyRunOutcome({ ...fullAi, runStatus: 'partial' }).label, 'Dở dang');
+  assert.equal(classifyRunOutcome({ ...fullAi, runStatus: 'failed' }).label, 'Lỗi');
+  assert.equal(classifyRunOutcome({ ...fullAi, runStatus: 'cancelled' }).label, 'Đã hủy');
+  assert.equal(classifyRunOutcome({ ...fullAi, runStatus: 'blocked', blockReason: 'max_requests_exceeded' }).label, 'Bị chặn trước mạng');
+
+  const htmlPartial = aiResult({ ...fullAi, runStatus: 'partial', partOutcomes: [{ part: 1 }], completedParts: [1], sentDisclosure: [] }, rp.direct.files.length);
+  assert.match(htmlPartial, /Dở dang/);
+  const htmlFailed = aiResult({ ...fullAi, runStatus: 'failed', partOutcomes: [{ part: 1 }], completedParts: [], sentDisclosure: [] }, rp.direct.files.length);
+  assert.match(htmlFailed, /Lỗi/);
+  assert.ok(pkt);
+});
+
+test('DF-506.6 · empty selection, B08 budget exceeded, UI summary HTML, and /api/ai v0.4 vs v0.5 fail-closed gate', async () => {
+  const rp = roundingPair();
+  // Empty selection -> blocked, 0 calls
+  const emptySession = createAiSessionState({
+    report: rp.direct,
+    task: rp.task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+  emptySession.setAllChangedFiles(false);
+  assert.equal(emptySession.getState().plan.planStatus, 'blocked');
+  assert.equal(emptySession.getState().plan.blockReason, 'empty_selection');
+  const emptySummaryHtml = renderPlanSummaryHtml(emptySession);
+  assert.match(emptySummaryHtml, /empty_selection/);
+  assert.match(emptySummaryHtml, /0\/5/);
+
+  let emptyCalls = 0;
+  const emptyRun = await emptySession.runApiReview({
+    transport: async () => {
+      emptyCalls++;
+      return '{}';
+    },
+  });
+  assert.equal(emptyRun.runStatus, 'blocked');
+  assert.equal(emptyCalls, 0);
+
+  // B08 over budget -> blocked, 0 calls, UI shows packets, UTF-16/UTF-8/token estimate, uncovered, blockReason
+  const { report: twoReport, task: twoTask, limits: twoLimits } = makeTwoPacketReport();
+  const b08Session = createAiSessionState({
+    report: twoReport,
+    task: twoTask,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: { ...twoLimits, maxRequests: 1 },
+  });
+  const b08Plan = b08Session.getState().plan;
+  assert.equal(b08Plan.planStatus, 'blocked');
+  assert.equal(b08Plan.blockReason, 'max_requests_exceeded');
+  const b08Html = renderPlanSummaryHtml(b08Session);
+  assert.match(b08Html, /max_requests_exceeded/);
+  assert.match(b08Html, /0\/1/);
+  assert.match(b08Html, /Cần 2 lượt/);
+  assert.match(b08Html, /UTF-16 \/ UTF-8/);
+  assert.match(b08Html, /ước lượng/);
+  assert.match(b08Html, /unknown/);
+  assert.match(b08Html, /Phần chưa bao phủ/);
+
+  let b08Calls = 0;
+  const b08Run = await b08Session.runApiReview({
+    transport: async () => {
+      b08Calls++;
+      return '{}';
+    },
+  });
+  assert.equal(b08Run.runStatus, 'blocked');
+  assert.equal(b08Calls, 0);
+
+  // /api/ai v0.4 vs v0.5 fail-closed gate (0 upstream provider calls on invalid v0.5 packets)
+  let upstreamCalls = 0;
+  const validReply = makeValidReplyForPacket(emptySession.setAllChangedFiles(true).packets[0]);
+  const s = server({
+    env: { OPENAI_API_KEY: 'sk-mock-local-test' },
+    fetcher: async () => {
+      upstreamCalls++;
+      return Response.json({ output: [{ content: [{ type: 'output_text', text: validReply }] }] });
+    },
+  });
+
+  // Valid v0.5 request -> 1 provider call
+  const readySession = createAiSessionState({
+    report: rp.direct,
+    task: rp.task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+  const v05Packet = readySession.getSanitizedPackets()[0];
+  const resValidV05 = await dispatchHttp(s, {
+    body: {
+      action: 'review',
+      packetVersion: 'context-v1',
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      limits: { maxPacketChars: 20000, maxPayloadBytes: 44000, maxRequests: 5 },
+      packet: v05Packet,
+    },
+  });
+  assert.equal(resValidV05.status, 200);
+  assert.equal(resValidV05.json().providerCalled, true);
+  assert.equal(upstreamCalls, 1);
+
+  // Invalid v0.5 payloads (callers field forbidden, missing sourceRefs, column span, over budget, bad limits) -> 400 + not_sent + 0 provider calls
+  const invalidPayloads = [
+    {
+      action: 'review',
+      packetVersion: 'context-v1',
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      packet: { ...v05Packet, callers: [{ side: 'current', route: ['leak'] }] },
+    },
+    {
+      action: 'review',
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      packet: {
+        ...v05Packet,
+        context: [
+          {
+            id: 'x#current:L1-L1',
+            nodeId: 'x',
+            kind: 'caller',
+            path: 'x.ts',
+            side: 'current',
+            symbol: 'x',
+            span: { startLine: 1, endLine: 1, startCol: null, endCol: null, excerptMode: 'node_code' },
+            sourceRefs: [],
+            lines: [[1, 'const x = 1;']],
+          },
+        ],
+      },
+    },
+    {
+      action: 'review',
+      packetVersion: 'context-v1',
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      limits: { maxPacketChars: 10, maxPayloadBytes: 10, maxRequests: 5 },
+      packet: v05Packet,
+    },
+    {
+      action: 'review',
+      packetVersion: 'context-v1',
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      limits: { maxRequests: 0 },
+      packet: v05Packet,
+    },
+  ];
+
+  for (const payload of invalidPayloads) {
+    const resErr = await dispatchHttp(s, { body: payload });
+    assert.equal(resErr.status, 400);
+    const body = resErr.json();
+    assert.equal(body.deliveryStatus, 'not_sent');
+    assert.equal(body.providerCalled, false);
+  }
+  assert.equal(upstreamCalls, 1);
+
+  // Verify disclosure distinguishes local 400 not_sent (0 provider calls) from provider-dispatched packet
+  readySession.confirmCurrentPlan();
+  const rejectedResult = await readySession.runApiReview({
+    transport: async (prov, mod, pkt) => {
+      const resp = await dispatchHttp(s, {
+        body: {
+          action: 'review',
+          packetVersion: 'context-v1',
+          provider: prov,
+          model: mod,
+          limits: { maxPacketChars: 10, maxPayloadBytes: 10, maxRequests: 5 },
+          packet: pkt,
+        },
+      });
+      const data = resp.json();
+      if (resp.status !== 200) {
+        const err = new Error(data.error);
+        err.code = data.code;
+        err.deliveryStatus = data.deliveryStatus;
+        err.providerCalled = data.providerCalled;
+        throw err;
+      }
+      return data.text;
+    },
+  });
+  assert.equal(upstreamCalls, 1);
+  assert.equal(rejectedResult.partOutcomes[0].deliveryStatus, 'not_sent');
+  assert.equal(rejectedResult.sentDisclosure[0].providerCalled, false);
+  assert.equal(rejectedResult.sentDisclosure[0].localServerRejected, true);
+  const disclosureHtml = renderSentDisclosureHtml(rejectedResult.sentDisclosure);
+  assert.match(disclosureHtml, /Dữ liệu đã chuyển cho provider:<\/b> 0 gói/);
+  assert.match(disclosureHtml, /0 lượt gọi provider/);
+
+  // Legacy v0.4 packet still succeeds and keeps { text } response shape
+  const resV04 = await dispatchHttp(s, {
+    body: {
+      action: 'review',
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      packet: {
+        part: 1,
+        total: 1,
+        requirements: ['Check'],
+        files: [{ path: 'pricing.ts', old: [[1, 'a']], current: [[1, 'b']] }],
+        callers: [{ side: 'current', route: ['renewPlan'] }],
+      },
+    },
+  });
+  assert.equal(resV04.status, 200);
+  assert.deepEqual(resV04.json(), { text: validReply });
+  assert.equal(upstreamCalls, 2);
+});

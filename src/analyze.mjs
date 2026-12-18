@@ -1,10 +1,9 @@
 import { difference } from './advice.mjs';
 import ts from 'typescript';
-import { fileDiff } from './shared.mjs';
+import { fileDiff, ignored } from './shared.mjs';
 
 export const isSource = (path) => /\.(?:[cm]?[jt]sx?)$/i.test(path) && !/\.d\.[cm]?ts$/i.test(path);
-export const ignored = (path) =>
-  /(^|\/)(\.git|node_modules|dist|out|build|coverage|\.next|\.nuxt|vendor|\.cache)(\/|$)/.test(path);
+export { ignored };
 const testFile = (path) => /(^|\/)(__tests__|tests?|spec)\/|[._-](spec|test)\.[cm]?[jt]sx?$/i.test(path);
 const position = (source, node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
 const short = (text) => text.replace(/\s+/g, ' ').slice(0, 140);

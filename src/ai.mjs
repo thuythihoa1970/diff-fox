@@ -659,11 +659,17 @@ export function combine(parts, provider, model, packets, task, manual = false) {
 function aggregateDeliveryStatusForParts(statuses) {
   if (!statuses.length) return 'not_sent';
   if (statuses.every((s) => s === 'completed_valid')) return 'completed_valid';
+  if (statuses.every((s) => s === 'imported_manual' || s === 'completed_valid')) {
+    return statuses.includes('imported_manual') ? 'imported_manual' : 'completed_valid';
+  }
   if (statuses.includes('aborted_in_flight')) return 'aborted_in_flight';
   if (statuses.includes('transport_unknown')) return 'transport_unknown';
   if (statuses.includes('sent_no_valid_result')) return 'sent_no_valid_result';
   if (statuses.includes('cancelled_before_send')) return 'cancelled_before_send';
-  if (statuses.includes('completed_valid')) return 'sent_no_valid_result';
+  if (statuses.includes('copied_manual')) return 'copied_manual';
+  if (statuses.includes('completed_valid') || statuses.includes('imported_manual')) {
+    return 'sent_no_valid_result';
+  }
   return 'not_sent';
 }
 
@@ -766,10 +772,15 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
   const completedParts = [];
   const failedParts = [];
   const unprocessedParts = [];
+  const isCompletedPart = (status) => status === 'completed_valid' || status === 'imported_manual';
   for (const outcome of partOutcomes) {
-    if (outcome.deliveryStatus === 'completed_valid') {
+    if (isCompletedPart(outcome.deliveryStatus)) {
       completedParts.push(outcome.part);
-    } else if (outcome.deliveryStatus === 'not_sent' || outcome.deliveryStatus === 'cancelled_before_send') {
+    } else if (
+      outcome.deliveryStatus === 'not_sent' ||
+      outcome.deliveryStatus === 'cancelled_before_send' ||
+      outcome.deliveryStatus === 'copied_manual'
+    ) {
       unprocessedParts.push(outcome.part);
     } else {
       failedParts.push(outcome.part);
@@ -781,7 +792,7 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
   const seen = new Set();
   if (!revokedMidRun && !liveStateUnavailable) {
     for (const outcome of partOutcomes) {
-      if (outcome.deliveryStatus !== 'completed_valid') continue;
+      if (!isCompletedPart(outcome.deliveryStatus)) continue;
       if (outcome.summary || outcome.impact) {
         summaries.push({ part: outcome.part, summary: outcome.summary, impact: outcome.impact });
       }
@@ -822,7 +833,9 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
   if (runStatus === 'blocked') {
     deliveryStatus = 'not_sent';
   } else if (runStatus === 'completed') {
-    deliveryStatus = 'completed_valid';
+    const hasManual = partOutcomes.some((o) => o.deliveryStatus === 'imported_manual');
+    const allManual = partOutcomes.length > 0 && partOutcomes.every((o) => o.deliveryStatus === 'imported_manual');
+    deliveryStatus = allManual || (opts.manual && hasManual) ? 'imported_manual' : 'completed_valid';
   } else {
     deliveryStatus = aggregateDeliveryStatusForParts(partOutcomes.map((o) => o.deliveryStatus));
   }

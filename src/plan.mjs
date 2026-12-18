@@ -1,6 +1,5 @@
-import { ignored } from './analyze.mjs';
 import { instructions } from './ai.mjs';
-import { taskLines } from './shared.mjs';
+import { ignored, taskLines, utf8ByteLength } from './shared.mjs';
 import {
   CONTEXT_SCHEMA,
   PLANNER_VERSION,
@@ -204,7 +203,7 @@ function measurePacket(pkt) {
   const json = JSON.stringify(pkt);
   return {
     chars: json.length,
-    bytes: Buffer.byteLength(json, 'utf8'),
+    bytes: utf8ByteLength(json),
   };
 }
 
@@ -1504,7 +1503,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
 
   // Measure budget and tokenEstimate (B07).
   const instructionsChars = instructions.length;
-  const instructionsBytes = Buffer.byteLength(instructions, 'utf8');
+  const instructionsBytes = utf8ByteLength(instructions);
   const packetBudgets = builtPackets.map((pkt) => {
     const { chars, bytes } = measurePacket(pkt);
     return {

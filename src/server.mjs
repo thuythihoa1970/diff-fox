@@ -2,7 +2,9 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { timingSafeEqual } from 'node:crypto';
 import { generate, listModels } from './providers.mjs';
-import { providers, providerName } from './models.mjs';
+import { providers, providerName, modelName } from './models.mjs';
+import { DEFAULT_LIMITS } from './plan.mjs';
+import { sanitizeOutgoingPacket } from './run-core.mjs';
 
 function equal(a, b) {
   const x = Buffer.from(a || ''),
@@ -62,11 +64,111 @@ export function server({ env = process.env, pair, allowedOrigin, fetcher } = {})
         if (input.action === 'status')
           return json({ ready: !providers[id].key || !!env[providers[id].key]?.trim() });
         if (input.action === 'models') return json({ models: await listModels(id, opts) });
-        if (
-          input.action !== 'review' ||
-          !Array.isArray(input.packet?.files) ||
-          !Array.isArray(input.packet?.requirements)
-        )
+        const isV05 =
+          Object.hasOwn(input, 'packetVersion') ||
+          Object.hasOwn(input, 'limits') ||
+          (input.packet != null && typeof input.packet === 'object' && Object.hasOwn(input.packet, 'context'));
+        if (input.action !== 'review') {
+          return json(
+            isV05
+              ? {
+                  error: 'Thiếu tệp hoặc yêu cầu.',
+                  code: 'invalid_action',
+                  deliveryStatus: 'not_sent',
+                  providerCalled: false,
+                }
+              : { error: 'Thiếu tệp hoặc yêu cầu.' },
+            400,
+          );
+        }
+        if (isV05) {
+          if (Object.hasOwn(input, 'packetVersion') && input.packetVersion !== 'context-v1') {
+            return json(
+              {
+                error: 'Phiên bản gói review không được hỗ trợ.',
+                code: 'unsupported_packet_version',
+                deliveryStatus: 'not_sent',
+                providerCalled: false,
+              },
+              400,
+            );
+          }
+          if (Object.hasOwn(input, 'limits')) {
+            const rawLim = input.limits;
+            const validObj = rawLim !== null && typeof rawLim === 'object' && !Array.isArray(rawLim);
+            const validFields =
+              validObj &&
+              ['maxPacketChars', 'maxPayloadBytes', 'maxRequests'].every(
+                (k) => rawLim[k] === undefined || (Number.isSafeInteger(rawLim[k]) && rawLim[k] > 0),
+              );
+            if (!validFields) {
+              return json(
+                {
+                  error: 'Giới hạn gói review không hợp lệ.',
+                  code: 'invalid_limits',
+                  deliveryStatus: 'not_sent',
+                  providerCalled: false,
+                },
+                400,
+              );
+            }
+          }
+          const effectiveLimits = {
+            maxPacketChars: input.limits?.maxPacketChars ?? DEFAULT_LIMITS.maxPacketChars,
+            maxPayloadBytes: input.limits?.maxPayloadBytes ?? DEFAULT_LIMITS.maxPayloadBytes,
+            maxRequests: input.limits?.maxRequests ?? DEFAULT_LIMITS.maxRequests,
+          };
+          let validModel;
+          try {
+            validModel = modelName(id, input.model);
+          } catch (err) {
+            return json(
+              {
+                error: err.message,
+                code: 'invalid_model',
+                deliveryStatus: 'not_sent',
+                providerCalled: false,
+              },
+              400,
+            );
+          }
+          let cleanPacket;
+          try {
+            cleanPacket = sanitizeOutgoingPacket(input.packet, effectiveLimits);
+          } catch (err) {
+            return json(
+              {
+                error: err.message,
+                code: err?.code || 'invalid_packet',
+                deliveryStatus: 'not_sent',
+                providerCalled: false,
+              },
+              400,
+            );
+          }
+          try {
+            const text = await generate(id, validModel, cleanPacket, {
+              ...opts,
+              maxPacketChars: effectiveLimits.maxPacketChars,
+              maxPayloadBytes: effectiveLimits.maxPayloadBytes,
+            });
+            return json({ text, providerCalled: true });
+          } catch (e) {
+            if (!res.destroyed) {
+              return json(
+                {
+                  error: e instanceof TypeError ? 'Dữ liệu trả về không hợp lệ.' : e.message,
+                  code: e?.code || 'provider_error',
+                  deliveryStatus: e?.deliveryStatus || 'sent_no_valid_result',
+                  providerCalled: e?.deliveryStatus !== 'not_sent',
+                },
+                400,
+              );
+            }
+            return;
+          }
+        }
+        if (!Array.isArray(input.packet?.files) || !Array.isArray(input.packet?.requirements))
           return json({ error: 'Thiếu tệp hoặc yêu cầu.' }, 400);
         const text = await generate(id, input.model, input.packet, opts);
         return json({ text });
