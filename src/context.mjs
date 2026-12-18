@@ -75,6 +75,66 @@ export function extractSideSource(reportNode, side) {
   };
 }
 
+// Strict 1-based inclusive span extraction from reportNode[side] with hash bound to the exact span.
+export function extractSpanSource(reportNode, side, span = null) {
+  const extracted = extractSideSource(reportNode, side);
+  if (!extracted.ok) return extracted;
+  if (!span) return extracted;
+  if (typeof span !== 'object') {
+    return { ok: false, reason: 'missing_source', missingDetail: 'span_out_of_bounds' };
+  }
+  const { startLine, endLine } = span;
+  const startCol = span.startCol ?? null;
+  const endCol = span.endCol ?? null;
+  const colsValid =
+    (startCol === null && endCol === null) ||
+    (Number.isSafeInteger(startCol) && Number.isSafeInteger(endCol) && startCol >= 1 && endCol >= startCol);
+  if (
+    !Number.isSafeInteger(startLine) ||
+    !Number.isSafeInteger(endLine) ||
+    startLine < extracted.line ||
+    endLine > extracted.endLine ||
+    startLine > endLine ||
+    !colsValid
+  ) {
+    return { ok: false, reason: 'missing_source', missingDetail: 'span_out_of_bounds' };
+  }
+  const isFullNode =
+    startLine === extracted.line && endLine === extracted.endLine && startCol === null && endCol === null;
+  const excerptMode =
+    typeof span.excerptMode === 'string' && span.excerptMode.trim()
+      ? span.excerptMode.trim()
+      : isFullNode
+        ? 'node_code'
+        : 'span_lines';
+  if (isFullNode && excerptMode === 'node_code') {
+    return extracted;
+  }
+  const allLines = extracted.code.replace(/\r\n/g, '\n').split('\n');
+  const offsetStart = startLine - extracted.line;
+  const count = endLine - startLine + 1;
+  const slice = allLines.slice(offsetStart, offsetStart + count);
+  const slicedCode = slice.join('\n');
+  return {
+    ok: true,
+    nodeId: extracted.nodeId,
+    path: extracted.path,
+    side: extracted.side,
+    line: startLine,
+    endLine,
+    span: {
+      startLine,
+      endLine,
+      startCol,
+      endCol,
+      excerptMode,
+    },
+    code: slicedCode,
+    lines: slice.map((text, idx) => [startLine + idx, text]),
+    contentHash: contentHash(slicedCode),
+  };
+}
+
 function normalizePath(p) {
   if (typeof p !== 'string') return '';
   return p.trim().replace(/^(?:\.\/)+/, '').replace(/\/+/g, '/');
@@ -1106,3 +1166,13 @@ export function collectContext(report, selection = {}) {
     },
   };
 }
+
+export {
+  DEFAULT_LIMITS,
+  DELIVERY_STATUSES,
+  EXCLUSION_REASONS,
+  PLAN_STATUSES,
+  SNIPPET_STATUSES,
+  computeTaskVersion,
+  planReview,
+} from './plan.mjs';
