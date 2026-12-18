@@ -976,3 +976,282 @@ test('B09 · zero network calls (fetch spy) and static isolation from providers/
     assert.equal(/\bfetch\s*\(/.test(src), false);
   }
 });
+
+test('Review P1·B03 · preserve valid leading/trailing path whitespace and block ambiguous normalized keys', () => {
+  const mkWsFiles = (orderForward) => {
+    const entries = [
+      [' a.ts', 'export const SPACE_FILE_SECRET = 1;'],
+      ['a.ts', 'export const PLAIN_FILE_OK = 2;'],
+    ];
+    return new Map(orderForward ? entries : entries.reverse());
+  };
+  const task = '- Kiểm tra phân biệt tên tệp có dấu cách đầu tên.';
+
+  for (const forward of [true, false]) {
+    const report = analyze(new Map(), mkWsFiles(forward), { ...meta, task });
+    const plainPlan = planReview(report, task, { changedPaths: ['a.ts'] });
+    assert.equal(plainPlan.planStatus, 'ready');
+    const plainJson = JSON.stringify(plainPlan.packets);
+    assert.equal(plainJson.includes('PLAIN_FILE_OK'), true);
+    assert.equal(plainJson.includes('SPACE_FILE_SECRET'), false);
+    assert.equal(plainJson.includes('" a.ts"'), false);
+
+    const spacePlan = planReview(report, task, { changedPaths: [' a.ts'] });
+    assert.equal(spacePlan.planStatus, 'ready');
+    const spaceJson = JSON.stringify(spacePlan.packets);
+    assert.equal(spaceJson.includes('SPACE_FILE_SECRET'), true);
+    assert.equal(spaceJson.includes('PLAIN_FILE_OK'), false);
+  }
+
+  for (const filesOrder of [
+    [
+      { path: './a.ts', old: '', current: 'export const AMBIGUOUS_SECRET_1 = 1;' },
+      { path: 'a.ts', old: '', current: 'export const AMBIGUOUS_SECRET_2 = 2;' },
+    ],
+    [
+      { path: 'a.ts', old: '', current: 'export const AMBIGUOUS_SECRET_2 = 2;' },
+      { path: './a.ts', old: '', current: 'export const AMBIGUOUS_SECRET_1 = 1;' },
+    ],
+  ]) {
+    const ambiguousReport = {
+      schema: 1,
+      metadata: { ...meta, task },
+      files: filesOrder,
+      nodes: [],
+      edges: [],
+      impacts: [],
+    };
+    const blocked = planReview(ambiguousReport, task, { changedPaths: ['a.ts'] });
+    assert.equal(blocked.planStatus, 'blocked');
+    assert.equal(blocked.blockedBeforeNetwork, true);
+    assert.equal(blocked.blockReason, 'ambiguous_path');
+    assert.deepEqual(blocked.packets, []);
+    const serialized = JSON.stringify(blocked.packets);
+    assert.equal(serialized.includes('AMBIGUOUS_SECRET_1'), false);
+    assert.equal(serialized.includes('AMBIGUOUS_SECRET_2'), false);
+  }
+});
+
+test('Review P1·B05 · reject column spans without reliable column coordinates or out of line bounds', () => {
+  const pricingOld = 'export function calc(x: number) { return x * 1.08; }';
+  const pricingCurrent = 'export function calc(x: number) { return x * 1.10; }';
+  const billingSource = [
+    "import { calc } from './pricing';",
+    'export class A { get price() { return calc(12); } /* PRIVATE_OUTSIDE_COL */ }',
+  ].join('\n');
+  const task = '- Từ chối phạm vi cột khi thiếu tọa độ cột gốc.';
+  const report = analyze(
+    new Map([
+      ['pricing.ts', pricingOld],
+      ['billing.ts', billingSource],
+    ]),
+    new Map([
+      ['pricing.ts', pricingCurrent],
+      ['billing.ts', billingSource],
+    ]),
+    { ...meta, task },
+  );
+  const getterNode = report.nodes.find((n) => n.id === 'billing.ts::A.price');
+  assert.ok(getterNode);
+
+  // Within line length but lacking node column coordinates -> inseparable_same_line.
+  assert.deepEqual(
+    extractSpanSource(getterNode, 'current', { startLine: 2, endLine: 2, startCol: 1, endCol: 15 }),
+    { ok: false, reason: 'missing_source', missingDetail: 'inseparable_same_line' },
+  );
+  // Exceeding line length -> span_out_of_bounds.
+  assert.deepEqual(
+    extractSpanSource(getterNode, 'current', { startLine: 2, endLine: 2, startCol: 1, endCol: 999 }),
+    { ok: false, reason: 'missing_source', missingDetail: 'span_out_of_bounds' },
+  );
+
+  const plan = planReview(report, task, {
+    changedPaths: ['pricing.ts'],
+    requestedSpans: [
+      { nodeId: getterNode.id, side: 'current', span: { startLine: 2, endLine: 2, startCol: 1, endCol: 15 } },
+      {
+        nodeId: getterNode.id,
+        side: 'current',
+        span: { startLine: 2, endLine: 2, startCol: 1, endCol: 999 },
+      },
+    ],
+    approvedContexts: [
+      {
+        id: `${getterNode.id}#current:L2-L2:C1-C15`,
+        nodeId: getterNode.id,
+        path: 'billing.ts',
+        side: 'current',
+        span: { startLine: 2, endLine: 2, startCol: 1, endCol: 15, excerptMode: 'span_lines' },
+        sourceVersion: meta.headSha,
+        contentHash: contentHash(getterNode.current.code),
+        taskVersion: computeTaskVersion(task),
+      },
+    ],
+  });
+  assert.equal(plan.planStatus, 'ready');
+  assert.deepEqual(plan.packets[0].context, []);
+  assert.equal(JSON.stringify(plan.packets).includes('PRIVATE_OUTSIDE_COL'), false);
+  assert.equal(
+    plan.manifest.items.some(
+      (i) => i.reason === 'missing_source' && i.missingDetail === 'inseparable_same_line',
+    ),
+    true,
+  );
+  assert.equal(
+    plan.manifest.items.some(
+      (i) => i.reason === 'missing_source' && i.missingDetail === 'span_out_of_bounds',
+    ),
+    true,
+  );
+});
+
+test('Review P2·B06 · scope callSites by span lines/side and record exact fromParts/toParts', () => {
+  const pricingOld = 'export function calc(x: number) { return x * 1.08; }';
+  const pricingCurrent = 'export function calc(x: number) { return x * 1.10; }';
+  const billingSource = [
+    "import { calc } from './pricing';",
+    'export function renewPlan(x: number): number {',
+    '  const base = x * 2;',
+    `  const padA = "${'a'.repeat(160)}";`,
+    `  const padB = "${'b'.repeat(160)}";`,
+    '  if (padA && padB && x > 0) return calc(base);',
+    '  return base;',
+    '}',
+  ].join('\n');
+  const task = '- Kiểm tra phụ thuộc xuyên gói theo từng đoạn và từng phía.';
+  const report = analyze(
+    new Map([
+      ['pricing.ts', pricingOld],
+      ['billing.ts', billingSource],
+    ]),
+    new Map([
+      ['pricing.ts', pricingCurrent],
+      ['billing.ts', billingSource],
+    ]),
+    { ...meta, task },
+  );
+  const renewNode = report.nodes.find((n) => n.id === 'billing.ts::renewPlan');
+  assert.ok(renewNode);
+  const spanNoCall = { startLine: 3, endLine: 4 };
+  const spanWithCall = { startLine: 5, endLine: 7 };
+  const ext1 = extractSpanSource(renewNode, 'current', spanNoCall);
+  const ext2 = extractSpanSource(renewNode, 'current', spanWithCall);
+  assert.ok(ext1.ok && ext2.ok);
+  const tv = computeTaskVersion(task);
+
+  const plan = planReview(
+    report,
+    task,
+    {
+      changedPaths: ['pricing.ts'],
+      requestedSpans: [
+        { nodeId: renewNode.id, side: 'current', span: spanNoCall },
+        { nodeId: renewNode.id, side: 'current', span: spanWithCall },
+      ],
+      approvedContexts: [
+        {
+          id: `${renewNode.id}#current:L3-L4`,
+          nodeId: renewNode.id,
+          path: 'billing.ts',
+          side: 'current',
+          span: ext1.span,
+          sourceVersion: meta.headSha,
+          contentHash: ext1.contentHash,
+          taskVersion: tv,
+        },
+        {
+          id: `${renewNode.id}#current:L5-L7`,
+          nodeId: renewNode.id,
+          path: 'billing.ts',
+          side: 'current',
+          span: ext2.span,
+          sourceVersion: meta.headSha,
+          contentHash: ext2.contentHash,
+          taskVersion: tv,
+        },
+      ],
+    },
+    { maxPacketChars: 900, maxPayloadBytes: 900, maxRequests: 10 },
+  );
+
+  assert.equal(plan.planStatus, 'ready');
+  assert.ok(plan.packets.length >= 3);
+  const partPricing = plan.packets.find((p) => p.files.some((f) => f.path === 'pricing.ts'))?.part;
+  const partNoCall = plan.packets.find((p) =>
+    p.context.some((c) => c.id === `${renewNode.id}#current:L3-L4`),
+  )?.part;
+  const partWithCall = plan.packets.find((p) =>
+    p.context.some((c) => c.id === `${renewNode.id}#current:L5-L7`),
+  )?.part;
+  assert.ok(partPricing && partNoCall && partWithCall);
+  assert.notEqual(partNoCall, partWithCall);
+  assert.notEqual(partWithCall, partPricing);
+
+  const deps = plan.manifest.crossPacketDependencies.filter(
+    (d) =>
+      d.type === 'edge_across_packets' && d.fromNodeId === renewNode.id && d.toNodeId === 'pricing.ts::calc',
+  );
+  assert.equal(deps.length, 1);
+  assert.equal(deps[0].side, 'current');
+  assert.deepEqual(deps[0].fromParts, [partWithCall]);
+  assert.deepEqual(deps[0].toParts, [partPricing]);
+
+  // Two sides (old & current) of an unchanged rewired caller in separate packets keep distinct side-scoped deps.
+  const legacySrc = 'export function calc(x: number) { return x * 1.08; }';
+  const modernSrc = 'export function calc(x: number) { return Math.round(x * 1.08 * 100) / 100; }';
+  const serviceSrc = [
+    "import { calc } from './barrel';",
+    `export function run(x: number) { const pad = "${'p'.repeat(220)}"; return pad ? calc(x) : 0; }`,
+  ].join('\n');
+  const twoSideReport = analyze(
+    new Map([
+      ['legacy.ts', legacySrc],
+      ['modern.ts', modernSrc],
+      ['barrel.ts', "export { calc } from './legacy';"],
+      ['service.ts', serviceSrc],
+    ]),
+    new Map([
+      ['legacy.ts', legacySrc],
+      ['modern.ts', modernSrc],
+      ['barrel.ts', "export { calc } from './modern';"],
+      ['service.ts', serviceSrc],
+    ]),
+    { ...meta, task },
+  );
+  const twoSideApprovals = makeApprovals(twoSideReport, task, { changedPaths: ['barrel.ts'] });
+  const twoSidePlan = planReview(
+    twoSideReport,
+    task,
+    { changedPaths: ['barrel.ts'], approvedContexts: twoSideApprovals },
+    { maxPacketChars: 900, maxPayloadBytes: 900, maxRequests: 10 },
+  );
+  assert.equal(twoSidePlan.planStatus, 'ready');
+  const pOld = twoSidePlan.packets.find((p) =>
+    p.context.some((c) => c.nodeId === 'service.ts::run' && c.side === 'old'),
+  )?.part;
+  const pCur = twoSidePlan.packets.find((p) =>
+    p.context.some((c) => c.nodeId === 'service.ts::run' && c.side === 'current'),
+  )?.part;
+  const pLegacy = twoSidePlan.packets.find((p) =>
+    p.context.some((c) => c.nodeId === 'legacy.ts::calc' && c.side === 'old'),
+  )?.part;
+  const pModern = twoSidePlan.packets.find((p) =>
+    p.context.some((c) => c.nodeId === 'modern.ts::calc' && c.side === 'current'),
+  )?.part;
+  assert.ok(pOld && pCur && pLegacy && pModern && pOld !== pCur);
+  const twoSideDeps = twoSidePlan.manifest.crossPacketDependencies.filter(
+    (d) => d.type === 'edge_across_packets' && d.fromNodeId === 'service.ts::run',
+  );
+  assert.deepEqual(
+    twoSideDeps.map((d) => ({
+      side: d.side,
+      toNodeId: d.toNodeId,
+      fromParts: d.fromParts,
+      toParts: d.toParts,
+    })),
+    [
+      { side: 'current', toNodeId: 'modern.ts::calc', fromParts: [pCur], toParts: [pModern] },
+      { side: 'old', toNodeId: 'legacy.ts::calc', fromParts: [pOld], toParts: [pLegacy] },
+    ],
+  );
+});

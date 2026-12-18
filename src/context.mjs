@@ -86,18 +86,40 @@ export function extractSpanSource(reportNode, side, span = null) {
   const { startLine, endLine } = span;
   const startCol = span.startCol ?? null;
   const endCol = span.endCol ?? null;
-  const colsValid =
-    (startCol === null && endCol === null) ||
-    (Number.isSafeInteger(startCol) && Number.isSafeInteger(endCol) && startCol >= 1 && endCol >= startCol);
   if (
     !Number.isSafeInteger(startLine) ||
     !Number.isSafeInteger(endLine) ||
     startLine < extracted.line ||
     endLine > extracted.endLine ||
-    startLine > endLine ||
-    !colsValid
+    startLine > endLine
   ) {
     return { ok: false, reason: 'missing_source', missingDetail: 'span_out_of_bounds' };
+  }
+  const allLines = extracted.code.replace(/\r\n/g, '\n').split('\n');
+  const offsetStart = startLine - extracted.line;
+  const count = endLine - startLine + 1;
+  const slice = allLines.slice(offsetStart, offsetStart + count);
+  if (startCol !== null || endCol !== null) {
+    const firstLineLen = slice[0]?.length ?? 0;
+    const lastLineLen = slice.at(-1)?.length ?? 0;
+    const colsInBounds =
+      Number.isSafeInteger(startCol) &&
+      Number.isSafeInteger(endCol) &&
+      startCol >= 1 &&
+      endCol >= 1 &&
+      startCol <= firstLineLen &&
+      endCol <= lastLineLen &&
+      (startLine < endLine || endCol >= startCol);
+    if (!colsInBounds) {
+      return { ok: false, reason: 'missing_source', missingDetail: 'span_out_of_bounds' };
+    }
+    // Fail-closed when reportNode[side] lacks reliable source column coordinates.
+    if (
+      !Number.isSafeInteger(reportNode[side]?.startCol) ||
+      !Number.isSafeInteger(reportNode[side]?.endCol)
+    ) {
+      return { ok: false, reason: 'missing_source', missingDetail: 'inseparable_same_line' };
+    }
   }
   const isFullNode =
     startLine === extracted.line && endLine === extracted.endLine && startCol === null && endCol === null;
@@ -110,10 +132,6 @@ export function extractSpanSource(reportNode, side, span = null) {
   if (isFullNode && excerptMode === 'node_code') {
     return extracted;
   }
-  const allLines = extracted.code.replace(/\r\n/g, '\n').split('\n');
-  const offsetStart = startLine - extracted.line;
-  const count = endLine - startLine + 1;
-  const slice = allLines.slice(offsetStart, offsetStart + count);
   const slicedCode = slice.join('\n');
   return {
     ok: true,
@@ -136,8 +154,8 @@ export function extractSpanSource(reportNode, side, span = null) {
 }
 
 function normalizePath(p) {
-  if (typeof p !== 'string') return '';
-  return p.trim().replace(/^(?:\.\/)+/, '').replace(/\/+/g, '/');
+  if (typeof p !== 'string' || p.length === 0) return '';
+  return p.replace(/^(?:\.\/)+/, '').replace(/\/+/g, '/');
 }
 
 function dedupeStrings(values) {

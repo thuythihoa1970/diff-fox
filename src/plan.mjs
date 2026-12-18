@@ -53,11 +53,8 @@ function cmpStr(a, b) {
 }
 
 function normalizePath(p) {
-  if (typeof p !== 'string') return '';
-  return p
-    .trim()
-    .replace(/^(?:\.\/)+/, '')
-    .replace(/\/+/g, '/');
+  if (typeof p !== 'string' || p.length === 0) return '';
+  return p.replace(/^(?:\.\/)+/, '').replace(/\/+/g, '/');
 }
 
 function dedupeStrings(values) {
@@ -630,8 +627,13 @@ export function planReview(report, task, selection = {}, limits = {}) {
   const reportFilesByPath = new Map();
   for (const rf of reportFiles) {
     const np = normalizePath(rf?.path);
-    if (!np || reportFilesByPath.has(np)) continue;
-    reportFilesByPath.set(np, rf);
+    if (!np) continue;
+    if (!reportFilesByPath.has(np)) reportFilesByPath.set(np, []);
+    reportFilesByPath.get(np).push(rf);
+  }
+  const ambiguousFilePaths = new Set();
+  for (const [np, entries] of reportFilesByPath) {
+    if (entries.length > 1) ambiguousFilePaths.add(np);
   }
 
   const deselectedChangedPaths = [...reportFilesByPath.keys()]
@@ -641,6 +643,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
 
   const manifestFilesPhase1 = [];
   const selectedFileEntries = [];
+  let ambiguousSelectionBlockReason = null;
   for (const p of dedupeStrings([...reportFilesByPath.keys(), ...requestedChanged]).sort(cmpStr)) {
     if (isPathExcluded(p, excludedSet)) {
       manifestFilesPhase1.push({
@@ -662,7 +665,21 @@ export function planReview(report, task, selection = {}, limits = {}) {
       });
       continue;
     }
-    const rf = reportFilesByPath.get(p);
+    if (ambiguousFilePaths.has(p)) {
+      ambiguousSelectionBlockReason = 'ambiguous_path';
+      manifestFilesPhase1.push({
+        path: p,
+        planStatus: 'omitted',
+        reason: 'missing_source',
+        missingDetail: 'skipped_by_analyzer',
+        ambiguousPath: true,
+        packetParts: [],
+        deliveryStatus: 'not_sent',
+      });
+      continue;
+    }
+    const entries = reportFilesByPath.get(p);
+    const rf = entries && entries.length === 1 ? entries[0] : null;
     if (!rf) {
       manifestFilesPhase1.push({
         path: p,
@@ -688,7 +705,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
       continue;
     }
     selectedFileEntries.push({
-      path: rf.path || p,
+      path: rf.path,
       normalizedPath: p,
       old: oldLines,
       current: currentLines,
@@ -749,8 +766,38 @@ export function planReview(report, task, selection = {}, limits = {}) {
     const nsKey = `${cand.nodeId}\0${cand.side}`;
     handledNodeSides.add(nsKey);
     const normPath = normalizePath(cand.path);
+    if (ambiguousFilePaths.has(normPath)) {
+      addPhase1Item({
+        id: cand.snippetId,
+        entryId: cand.entryId,
+        nodeId: cand.nodeId,
+        path: cand.path,
+        side: cand.side,
+        kind: cand.kind,
+        test: Boolean(cand.test),
+        span: cand.span,
+        sourceVersion: cand.sourceVersion,
+        contentHash: cand.contentHash,
+        planStatus: 'omitted',
+        reason: 'missing_source',
+        missingDetail: 'skipped_by_analyzer',
+        packetParts: [],
+        deliveryStatus: 'not_sent',
+      });
+      continue;
+    }
     const isOutsideSelection =
       deselectedChangedSet.has(normPath) || (cleanKeys !== null && !cleanKeys.has(nsKey));
+
+    const scopeCallSites = (span) => {
+      const scoped = (cand.callSites || [])
+        .filter((s) => Number.isSafeInteger(s.line) && s.line >= span.startLine && s.line <= span.endLine)
+        .map((s) => ({ ...s, side: cand.side }));
+      return {
+        callSites: scoped,
+        guards: dedupeStrings(scoped.map((s) => s.guard).filter(Boolean)),
+      };
+    };
 
     const spanList = reqSpansByNodeSide.get(nsKey);
     if (spanList && spanList.length > 0 && !isOutsideSelection) {
@@ -759,8 +806,12 @@ export function planReview(report, task, selection = {}, limits = {}) {
       for (const spanSpec of spanList) {
         const ext = extractSpanSource(reportNode, cand.side, spanSpec);
         if (!ext.ok) {
+          const colSuffix =
+            spanSpec?.startCol != null || spanSpec?.endCol != null
+              ? `:C${spanSpec?.startCol ?? 'x'}-C${spanSpec?.endCol ?? 'x'}`
+              : '';
           addPhase1Item({
-            id: `${cand.nodeId}#${cand.side}:L${spanSpec?.startLine ?? 'x'}-L${spanSpec?.endLine ?? 'x'}:missing`,
+            id: `${cand.nodeId}#${cand.side}:L${spanSpec?.startLine ?? 'x'}-L${spanSpec?.endLine ?? 'x'}${colSuffix}:missing`,
             entryId: cand.entryId,
             nodeId: cand.nodeId,
             path: cand.path,
@@ -787,6 +838,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
           span: ext.span,
           lines: ext.lines,
           contentHash: ext.contentHash,
+          ...scopeCallSites(ext.span),
           isOutsideSelection: false,
         });
       }
@@ -795,6 +847,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
 
     expandedCandidates.push({
       ...cand,
+      ...scopeCallSites(cand.span),
       isOutsideSelection,
     });
   }
@@ -1259,6 +1312,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
   const blockReason =
     limitsBlockReason ||
     taskBlockReason ||
+    ambiguousSelectionBlockReason ||
     selectionBlockReason ||
     (hasOversizedItem
       ? 'packet_budget_exceeded'
@@ -1339,39 +1393,102 @@ export function planReview(report, task, selection = {}, limits = {}) {
         });
       }
     }
-    const contextPartsByNode = new Map();
-    for (const unit of contextUnits) {
-      const parts = packResult.unitPacketParts.get(unit.id) || [];
-      if (!contextPartsByNode.has(unit.nodeId)) contextPartsByNode.set(unit.nodeId, new Set());
-      for (const p of parts) contextPartsByNode.get(unit.nodeId).add(p);
+    const addToMapSet = (map, key, val) => {
+      if (!map.has(key)) map.set(key, new Set());
+      map.get(key).add(val);
+    };
+    const contextLineParts = new Map();
+    const contextNodeParts = new Map();
+    for (const pkt of builtPackets) {
+      for (const ctx of pkt.context || []) {
+        const ctxSides = ctx.side === 'both' ? ['old', 'current'] : [ctx.side];
+        for (const s of ctxSides) {
+          addToMapSet(contextNodeParts, `${ctx.nodeId}\0${s}`, pkt.part);
+          for (const [lineNo] of ctx.lines || []) {
+            addToMapSet(contextLineParts, `${ctx.nodeId}\0${s}\0${lineNo}`, pkt.part);
+          }
+        }
+      }
     }
-    const seenEdgeDeps = new Set();
+    const fileLineParts = new Map();
+    const fileSideParts = new Map();
+    for (const pkt of builtPackets) {
+      for (const f of pkt.files || []) {
+        const np = normalizePath(f.path);
+        for (const s of ['old', 'current']) {
+          if (Array.isArray(f[s]) && f[s].length > 0) {
+            addToMapSet(fileSideParts, `${np}\0${s}`, pkt.part);
+            for (const [lineNo] of f[s]) {
+              addToMapSet(fileLineParts, `${np}\0${s}\0${lineNo}`, pkt.part);
+            }
+          }
+        }
+      }
+    }
+    const targetPartsFor = (toNodeId, side) => {
+      const parts = new Set(contextNodeParts.get(`${toNodeId}\0${side}`) || []);
+      const toNode = nodesById.get(toNodeId);
+      if (toNode) {
+        const np = normalizePath(toNode.path);
+        const sideNode = toNode[side];
+        if (sideNode && Number.isSafeInteger(sideNode.line) && typeof sideNode.code === 'string') {
+          const lineCount = sideNode.code.replace(/\r\n/g, '\n').split('\n').length;
+          let foundByLine = false;
+          for (let ln = sideNode.line; ln < sideNode.line + lineCount; ln++) {
+            const lp = fileLineParts.get(`${np}\0${side}\0${ln}`);
+            if (lp) {
+              for (const p of lp) parts.add(p);
+              foundByLine = true;
+            }
+          }
+          if (!foundByLine) {
+            for (const p of fileSideParts.get(`${np}\0${side}`) || []) parts.add(p);
+          }
+        } else {
+          for (const p of fileSideParts.get(`${np}\0${side}`) || []) parts.add(p);
+        }
+      }
+      return [...parts].sort((a, b) => a - b);
+    };
+
+    const edgeDepBuckets = new Map();
     for (const unit of contextUnits) {
-      const fromParts = [...(packResult.unitPacketParts.get(unit.id) || [])].sort((a, b) => a - b);
       for (const site of unit.callSites || []) {
-        const toNode = nodesById.get(site.to);
-        const toPath = toNode ? normalizePath(toNode.path) : null;
-        const toPartsSet = new Set([
-          ...(toPath ? packResult.filePacketParts.get(toPath) || [] : []),
-          ...(contextPartsByNode.get(site.to) || []),
-        ]);
-        if (toPartsSet.size === 0) continue;
-        const toParts = [...toPartsSet].sort((a, b) => a - b);
-        const sharesAnyPacket = fromParts.some((p) => toPartsSet.has(p));
-        if (!sharesAnyPacket || toParts.length > 1 || fromParts.length > 1) {
-          const depKey = JSON.stringify([unit.nodeId, site.to, site.kind]);
-          if (seenEdgeDeps.has(depKey)) continue;
-          seenEdgeDeps.add(depKey);
-          crossPacketDependencies.push({
-            type: 'edge_across_packets',
+        const siteSide = site.side || (unit.side === 'both' ? 'current' : unit.side);
+        const siteFromParts = contextLineParts.get(`${unit.nodeId}\0${siteSide}\0${site.line}`);
+        if (!siteFromParts || siteFromParts.size === 0) continue;
+        const depKey = JSON.stringify([unit.nodeId, siteSide, site.to, site.kind]);
+        if (!edgeDepBuckets.has(depKey)) {
+          const toNode = nodesById.get(site.to);
+          edgeDepBuckets.set(depKey, {
             fromNodeId: unit.nodeId,
-            fromParts,
+            side: siteSide,
             toNodeId: site.to,
-            toPath,
-            toParts,
+            toPath: toNode ? normalizePath(toNode.path) : null,
             kind: site.kind,
+            fromParts: new Set(),
           });
         }
+        const bucket = edgeDepBuckets.get(depKey);
+        for (const p of siteFromParts) bucket.fromParts.add(p);
+      }
+    }
+    for (const bucket of edgeDepBuckets.values()) {
+      const fromParts = [...bucket.fromParts].sort((a, b) => a - b);
+      const toParts = targetPartsFor(bucket.toNodeId, bucket.side);
+      if (toParts.length === 0) continue;
+      const allInSinglePacket = toParts.length === 1 && fromParts.every((p) => p === toParts[0]);
+      if (!allInSinglePacket) {
+        crossPacketDependencies.push({
+          type: 'edge_across_packets',
+          fromNodeId: bucket.fromNodeId,
+          side: bucket.side,
+          fromParts,
+          toNodeId: bucket.toNodeId,
+          toPath: bucket.toPath,
+          toParts,
+          kind: bucket.kind,
+        });
       }
     }
   }
@@ -1380,7 +1497,9 @@ export function planReview(report, task, selection = {}, limits = {}) {
       cmpStr(a.type, b.type) ||
       cmpStr(a.path, b.path) ||
       cmpStr(a.fromNodeId, b.fromNodeId) ||
-      cmpStr(a.toNodeId, b.toNodeId),
+      cmpStr(a.side, b.side) ||
+      cmpStr(a.toNodeId, b.toNodeId) ||
+      cmpStr(a.kind, b.kind),
   );
 
   // Measure budget and tokenEstimate (B07).
