@@ -790,16 +790,25 @@ export function sanitizeAiForExport(ai, revokedScope = null, opts = {}) {
     manifest: sanitizeManifestForExport(ai.manifest, scope),
     summary: ai.summary ? structuredClone(ai.summary) : null,
     verificationScope,
-    sentDisclosure: sanitizeDisclosureList(ai.sentDisclosure, redactOpts, scope, redactions),
-    reusedDisclosures: sanitizeDisclosureList(ai.reusedDisclosures, redactOpts, scope, redactions),
-    priorSessionDisclosures: sanitizeDisclosureList(
+  };
+
+  if (Array.isArray(ai.sentDisclosure)) {
+    out.sentDisclosure = sanitizeDisclosureList(ai.sentDisclosure, redactOpts, scope, redactions);
+  }
+  if (Array.isArray(ai.reusedDisclosures)) {
+    out.reusedDisclosures = sanitizeDisclosureList(ai.reusedDisclosures, redactOpts, scope, redactions);
+  }
+  if (Array.isArray(ai.priorSessionDisclosures)) {
+    out.priorSessionDisclosures = sanitizeDisclosureList(
       ai.priorSessionDisclosures,
       redactOpts,
       scope,
       redactions,
-    ),
-    allSentDisclosures: sanitizeDisclosureList(ai.allSentDisclosures, redactOpts, scope, redactions),
-  };
+    );
+  }
+  if (Array.isArray(ai.allSentDisclosures)) {
+    out.allSentDisclosures = sanitizeDisclosureList(ai.allSentDisclosures, redactOpts, scope, redactions);
+  }
 
   if (Number.isSafeInteger(ai.runToken)) out.runToken = ai.runToken;
   if (ai.verificationMode) out.verificationMode = ai.verificationMode;
@@ -2038,16 +2047,21 @@ function verifyPacketStatesAndDisclosures(ai, normProv, normMod) {
   }
 
   if (ai.sentDisclosure === undefined && ai.reusedDisclosures === undefined) {
+    const hasUnverifiedReused = ai.partOutcomes.some((o) => o.reused === true);
     const normalizedOutcomes = ai.partOutcomes.map((o) => ({
       ...o,
       providerState: conservativeProviderStateForDelivery(o.deliveryStatus),
-      reused: Boolean(o.reused),
+      reused: false,
     }));
+    const missingLimits = [
+      'Thiếu lịch sử gửi/dùng lại theo gói (sentDisclosure/reusedDisclosures): không thể xác minh trạng thái gọi provider hay gói dùng lại, chỉ mở lịch sử chỉ đọc và giữ trạng thái chưa rõ ở gói thiếu bằng chứng.',
+    ];
+    if (hasUnverifiedReused) {
+      missingLimits.push('Không khẳng định gói dùng lại (reused) khi thiếu bản ghi reusedDisclosures chứng minh.');
+    }
     return {
       normalizedOutcomes,
-      limits: [
-        'Thiếu lịch sử gửi/dùng lại theo gói (sentDisclosure/reusedDisclosures): không thể xác minh đầy đủ trạng thái gọi provider, chỉ mở lịch sử chỉ đọc và giữ trạng thái chưa rõ ở gói thiếu bằng chứng.',
-      ],
+      limits: missingLimits,
     };
   }
 

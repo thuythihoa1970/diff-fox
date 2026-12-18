@@ -808,17 +808,124 @@ test('TC4 (B13, A08, A13) · distinguishes verified vs readOnlyHistory vs fail-c
   tamperedRedactedReused.ai.partOutcomes[0].reused = true;
   invalidPayloads.push(tamperedRedactedReused);
 
-  // Missing disclosure history degrades to readOnlyHistory with conservative unknown state (never not_called for aborted/failed),
-  // while still rejecting unambiguous deliveryStatus <-> providerState contradictions.
+  // Missing disclosure history degrades to readOnlyHistory with conservative unknown state and survives import -> export -> re-import,
+  // never coercing missing lists to [] or asserting reused without reusedDisclosures, with 0 network calls / auto-approvals.
   const noDisclosurePartial = structuredClone(partialExport);
   delete noDisclosurePartial.ai.sentDisclosure;
   delete noDisclosurePartial.ai.reusedDisclosures;
-  const importedNoDisclosure = importSession(noDisclosurePartial);
-  assert.equal(importedNoDisclosure.mode, 'readOnlyHistory');
-  assert.equal(importedNoDisclosure.retryReusable, false);
-  assert.ok(importedNoDisclosure.verificationLimits.some((l) => l.includes('sentDisclosure/reusedDisclosures')));
-  assert.equal(importedNoDisclosure.review.ai.partOutcomes[0].providerState, 'unknown');
-  assert.equal(importedNoDisclosure.review.ai.partOutcomes[1].providerState, 'not_called');
+  delete noDisclosurePartial.ai.priorSessionDisclosures;
+  delete noDisclosurePartial.ai.allSentDisclosures;
+
+  const noDisclosureCompleted = structuredClone(twoExport);
+  noDisclosureCompleted.ai.partOutcomes[0].reused = true;
+  delete noDisclosureCompleted.ai.sentDisclosure;
+  delete noDisclosureCompleted.ai.reusedDisclosures;
+  delete noDisclosureCompleted.ai.priorSessionDisclosures;
+  delete noDisclosureCompleted.ai.allSentDisclosures;
+  const firstTwoFinding = aiFindings(report, twoRes)[0];
+  noDisclosureCompleted.session.decisions.findings[firstTwoFinding.id] = { status: 'fail', note: 'Lỗi chặn cần giữ' };
+
+  let tc4NetworkCalls = 0;
+  const tc4OrigFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    tc4NetworkCalls++;
+    throw new Error('Network forbidden in import/export round-trip');
+  };
+  try {
+    // Round-trip 1: noDisclosurePartial (failed/unknown packet without disclosure history)
+    const impNoDisc1 = importSession(noDisclosurePartial);
+    assert.equal(impNoDisc1.mode, 'readOnlyHistory');
+    assert.equal(impNoDisc1.retryReusable, false);
+    assert.equal(impNoDisc1.review.confirm, false);
+    assert.equal(impNoDisc1.review.ai.sentDisclosure, undefined);
+    assert.equal(impNoDisc1.review.ai.reusedDisclosures, undefined);
+    assert.equal(impNoDisc1.review.ai.runStatus, 'failed');
+    assert.equal(impNoDisc1.review.ai.partOutcomes[0].providerState, 'unknown');
+    assert.equal(impNoDisc1.review.ai.partOutcomes[1].providerState, 'not_called');
+    assert.ok(impNoDisc1.verificationLimits.some((l) => l.includes('sentDisclosure/reusedDisclosures')));
+
+    const reExpNoDisc1 = JSON.parse(
+      JSON.stringify(
+        portable(
+          impNoDisc1.model,
+          impNoDisc1.review,
+          assess(impNoDisc1.model, checklist(impNoDisc1.model, impNoDisc1.review.task), impNoDisc1.review),
+          false,
+        ),
+      ),
+    );
+    assert.equal(reExpNoDisc1.ai.sentDisclosure, undefined);
+    assert.equal(reExpNoDisc1.ai.reusedDisclosures, undefined);
+
+    const impNoDisc1Again = importSession(reExpNoDisc1);
+    assert.equal(impNoDisc1Again.mode, 'readOnlyHistory');
+    assert.equal(impNoDisc1Again.retryReusable, false);
+    assert.equal(impNoDisc1Again.review.confirm, false);
+    assert.equal(impNoDisc1Again.review.ai.runStatus, 'failed');
+    assert.equal(impNoDisc1Again.review.ai.partOutcomes[0].providerState, 'unknown');
+    assert.equal(impNoDisc1Again.review.ai.partOutcomes[1].providerState, 'not_called');
+    assert.ok(impNoDisc1Again.verificationLimits.length > 0);
+    const freshAfterNoDisc1 = createAiSessionState({
+      report: impNoDisc1Again.model,
+      task: impNoDisc1Again.review.task,
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      existing: impNoDisc1Again.review.ai,
+    }).getState();
+    assert.equal(freshAfterNoDisc1.approvedContexts.length, 0);
+    assert.equal(freshAfterNoDisc1.confirmedPlanId, null);
+
+    // Round-trip 2: completed_valid without disclosure history & with unverified reused:true flag
+    const impNoDisc2 = importSession(noDisclosureCompleted);
+    assert.equal(impNoDisc2.mode, 'readOnlyHistory');
+    assert.equal(impNoDisc2.retryReusable, false);
+    assert.equal(impNoDisc2.review.confirm, false);
+    assert.ok(impNoDisc2.verificationLimits.some((l) => l.includes('sentDisclosure/reusedDisclosures')));
+    assert.ok(impNoDisc2.verificationLimits.some((l) => l.includes('reused')));
+    assert.equal(impNoDisc2.review.ai.partOutcomes[0].reused, false);
+    assert.notEqual(classifyPacketOutcomeState(impNoDisc2.review.ai.partOutcomes[0]), 'reused');
+    assert.equal(impNoDisc2.review.ai.sentDisclosure, undefined);
+    assert.equal(impNoDisc2.review.ai.reusedDisclosures, undefined);
+    assert.equal(impNoDisc2.review.ai.issues.length, 2);
+    const advNoDisc2 = assess(impNoDisc2.model, checklist(impNoDisc2.model, impNoDisc2.review.task), impNoDisc2.review);
+    assert.equal(advNoDisc2.status, 'changes');
+
+    const reExpNoDisc2 = JSON.parse(JSON.stringify(portable(impNoDisc2.model, impNoDisc2.review, advNoDisc2, false)));
+    assert.equal(reExpNoDisc2.ai.sentDisclosure, undefined);
+    assert.equal(reExpNoDisc2.ai.reusedDisclosures, undefined);
+
+    const impNoDisc2Again = importSession(reExpNoDisc2);
+    assert.equal(impNoDisc2Again.mode, 'readOnlyHistory');
+    assert.equal(impNoDisc2Again.retryReusable, false);
+    assert.equal(impNoDisc2Again.review.confirm, false);
+    assert.equal(impNoDisc2Again.review.ai.partOutcomes[0].reused, false);
+    assert.equal(impNoDisc2Again.review.ai.issues.length, 2);
+    assert.ok(impNoDisc2Again.verificationLimits.length > 0);
+    const advNoDisc2Again = assess(
+      impNoDisc2Again.model,
+      checklist(impNoDisc2Again.model, impNoDisc2Again.review.task),
+      impNoDisc2Again.review,
+    );
+    assert.equal(advNoDisc2Again.status, 'changes');
+    const freshAfterNoDisc2 = createAiSessionState({
+      report: impNoDisc2Again.model,
+      task: impNoDisc2Again.review.task,
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      existing: impNoDisc2Again.review.ai,
+    }).getState();
+    assert.equal(freshAfterNoDisc2.approvedContexts.length, 0);
+    assert.equal(freshAfterNoDisc2.confirmedPlanId, null);
+  } finally {
+    globalThis.fetch = tc4OrigFetch;
+  }
+  assert.equal(tc4NetworkCalls, 0);
+
+  // Known-empty disclosure arrays on an active session with aborted/completed packets must still fail closed.
+  const knownEmptyPartial = structuredClone(partialExport);
+  knownEmptyPartial.ai.sentDisclosure = [];
+  knownEmptyPartial.ai.reusedDisclosures = [];
+  invalidPayloads.push(knownEmptyPartial);
 
   const noDisclosureBadCompleted = structuredClone(twoExport);
   delete noDisclosureBadCompleted.ai.sentDisclosure;
