@@ -474,6 +474,90 @@ test('2 aliases on the same line with different guards filter siteIndex before m
     [{ siteIndex: 1, expr: 'calcA', guard: '!(flag)' }],
   );
   assert.deepEqual(candBRev.guards, ['!(flag)']);
+
+  // Modified unselected target (modern.ts::calc modified on current) with only barrelA.ts selected:
+  // calcB at siteIndex 0 must still be filtered before maxSitesPerEdge (for both limit=1 and limit=8).
+  const mkVariantBModifiedTarget = (barrelATarget, modernBody) =>
+    new Map([
+      ['legacy.ts', 'export function calc(x: number) { return x * 1.08; }'],
+      ['modern.ts', `export function calc(x: number) { return ${modernBody}; }`],
+      ['barrelA.ts', `export { calc } from './${barrelATarget}';`],
+      ['barrelB.ts', "export { calc } from './modern';"],
+      [
+        'service.ts',
+        [
+          "import { calc as calcA } from './barrelA';",
+          "import { calc as calcB } from './barrelB';",
+          'export function run(x: number, flag: boolean) {',
+          '  return flag ? calcB(x) : calcA(x);',
+          '}',
+        ].join('\n'),
+      ],
+    ]);
+  const reportBModTarget = analyze(
+    mkVariantBModifiedTarget('legacy', 'Math.round(x * 1.08 * 100) / 100'),
+    mkVariantBModifiedTarget('modern', 'Math.round(x * 1.10 * 100) / 100'),
+    meta,
+  );
+  assert.equal(reportBModTarget.nodes.find((n) => n.id === 'modern.ts::calc')?.state, 'modified');
+
+  for (const limit of [1, 8]) {
+    const resBMod = collectContext(reportBModTarget, {
+      changedPaths: ['barrelA.ts'],
+      maxSitesPerEdge: limit,
+    });
+    assertValidMissingDetails(resBMod);
+    assert.equal(resBMod.summary.entries.product.discovered, 1);
+    assert.equal(resBMod.summary.supporting.discovered, 2);
+
+    const modCurCaller = resBMod.candidates.find(
+      (c) => c.nodeId === 'service.ts::run' && c.side === 'current',
+    );
+    const modOldCaller = resBMod.candidates.find(
+      (c) => c.nodeId === 'service.ts::run' && c.side === 'old',
+    );
+    assert.ok(modCurCaller && modOldCaller);
+    assert.deepEqual(
+      modCurCaller.callSites.map((s) => ({
+        to: s.to,
+        siteIndex: s.siteIndex,
+        expr: s.expr,
+        guard: s.guard,
+        viaPaths: s.viaPaths,
+      })),
+      [
+        {
+          to: 'modern.ts::calc',
+          siteIndex: 1,
+          expr: 'calcA',
+          guard: '!(flag)',
+          viaPaths: ['barrelA.ts'],
+        },
+      ],
+    );
+    assert.deepEqual(modCurCaller.guards, ['!(flag)']);
+    assert.deepEqual(
+      modOldCaller.callSites.map((s) => ({
+        to: s.to,
+        siteIndex: s.siteIndex,
+        expr: s.expr,
+        guard: s.guard,
+        viaPaths: s.viaPaths,
+      })),
+      [
+        {
+          to: 'legacy.ts::calc',
+          siteIndex: 0,
+          expr: 'calcA',
+          guard: '!(flag)',
+          viaPaths: ['barrelA.ts'],
+        },
+      ],
+    );
+    assert.deepEqual(modOldCaller.guards, ['!(flag)']);
+    assert.ok(resBMod.candidates.some((c) => c.nodeId === 'modern.ts::calc' && c.side === 'current'));
+    assert.ok(resBMod.candidates.some((c) => c.nodeId === 'legacy.ts::calc' && c.side === 'old'));
+  }
 });
 
 test('Fail-closed when edgeSiteViaPaths has resolved=false or contextMeta is missing', () => {

@@ -404,12 +404,11 @@ export function collectContext(report, selection = {}) {
 
       if (survivingSites.length === 0) continue;
 
-      // Drop sibling non-selected barrel sites when targeting an unchanged node through a selected barrel.
+      // Drop sibling non-selected barrel sites before maxSitesPerEdge when both endpoints are outside changedPaths.
       if (
         survivingSites.some((s) => s.viaSelectedBarrel) &&
         !selectedChangedSet.has(fromPath) &&
-        !selectedChangedSet.has(toPath) &&
-        toNode?.state === 'same'
+        !selectedChangedSet.has(toPath)
       ) {
         survivingSites = survivingSites.filter((s) => s.viaSelectedBarrel);
       }
