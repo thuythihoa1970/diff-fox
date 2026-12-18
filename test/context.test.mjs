@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyze } from '../src/analyze.mjs';
+import { analyze, indexSnapshot } from '../src/analyze.mjs';
 import {
   CONTEXT_SCHEMA,
   MISSING_SOURCE_DETAILS,
@@ -140,16 +140,33 @@ test('B03 · excludedPaths wins over changedPaths, ignores HEAD rules, and leaks
 
 test('B04 · wideCallers100 and variant99Plus1 collect all 100 product entries without silent truncation', () => {
   const wide = wideCallers100();
+  const t0 = performance.now();
   const wideRes = collectContext(wide, { changedPaths: ['pricing.ts'] });
+  const wideMs = performance.now() - t0;
   assertValidMissingDetails(wideRes);
   assert.equal(wideRes.summary.entries.product.discovered, 100);
+  assert.equal(wideRes.summary.supporting.discovered, 0);
   assert.equal(wideRes.candidates.length, 200);
+  assert.ok(Number.isFinite(wideMs) && wideMs < 5000);
+  assert.ok(wideRes.taskLinks.length >= 1);
 
   const v99 = variant99Plus1();
-  const v99Res = collectContext(v99.report, { changedPaths: ['pricing.ts'] });
+  const t1 = performance.now();
+  const v99Res = collectContext(v99.report, {
+    changedPaths: ['pricing.ts'],
+    task: [
+      '[REQ-01] Giữ làm tròn ở tất cả luồng gọi [calculateTotal]',
+      '[REQ-02] Giữ nhánh VIP ở cuối danh sách [renewPlan99]',
+    ].join('\n'),
+  });
+  const v99Ms = performance.now() - t1;
   assertValidMissingDetails(v99Res);
   assert.equal(v99Res.summary.entries.product.discovered, 100);
+  assert.equal(v99Res.summary.supporting.discovered, 0);
   assert.equal(v99Res.candidates.length, 200);
+  assert.ok(Number.isFinite(v99Ms) && v99Ms < 5000);
+  assert.equal(v99Res.summary.taskLinks.total, 2);
+  assert.equal(v99Res.summary.taskLinks.linked, 2);
 
   const outlierCur = v99Res.candidates.find(
     (c) => c.nodeId === v99.outlierId && c.side === 'current',
@@ -160,6 +177,8 @@ test('B04 · wideCallers100 and variant99Plus1 collect all 100 product entries w
   assert.ok(outlierCur && standardCur);
   assert.ok(outlierCur.lines.some(([, line]) => line.includes('if (vip)')));
   assert.deepEqual(outlierCur.guards, ['vip']);
+  assert.deepEqual(outlierCur.requirementIds, ['REQ-01', 'REQ-02']);
+  assert.deepEqual(standardCur.requirementIds, ['REQ-01']);
   assert.notEqual(outlierCur.contentHash, standardCur.contentHash);
 });
 
@@ -296,6 +315,9 @@ test('B05 · duplicateNames, callCycle, indirectTest, deletedFunction, and rewir
 
   const rewRes = collectContext(rew.report, { changedPaths: ['barrel.ts'] });
   assertValidMissingDetails(rewRes);
+  assert.equal(rewRes.summary.entries.product.discovered, 1);
+  assert.equal(rewRes.summary.supporting.discovered, 2);
+  assert.equal(rewRes.summary.supporting.byKind.callee, 2);
   const rewCallerCur = rewRes.candidates.find((c) => c.nodeId === rew.callerId && c.side === 'current');
   assert.ok(rewCallerCur);
   assert.equal(rewCallerCur.rewired, true);
@@ -530,6 +552,189 @@ test('Fail-closed when edgeSiteViaPaths has resolved=false or contextMeta is mis
         m.provenanceReason === 'rewired_provenance_unavailable',
     ),
   );
+});
+
+test('R1 · mismatched site counts, extra metadata, and duplicate siteIndex drop the entire edge fail-closed', () => {
+  const mkTwoAlias = (body) =>
+    new Map([
+      ['pricing.ts', `export function calc(x: number) { return ${body}; }`],
+      ['barrelA.ts', "export { calc } from './pricing';"],
+      ['barrelB.ts', "export { calc } from './pricing';"],
+      [
+        'service.ts',
+        [
+          "import { calc as calcA } from './barrelA';",
+          "import { calc as calcB } from './barrelB';",
+          'export function run(x: number, flag: boolean) { return flag ? calcA(x) : calcB(x); }',
+        ].join('\n'),
+      ],
+    ]);
+  const baseReport = analyze(mkTwoAlias('x * 1.08'), mkTwoAlias('x * 1.1'), meta);
+
+  // Case 1: first site (calcA) removed from edge.current while metadata still has [0, 1].
+  // Site B shifts to index 0 and must NOT inherit calcA's barrelA.ts provenance or guard.
+  const shiftedReport = structuredClone(baseReport);
+  const curEdge = shiftedReport.edges.find(
+    (e) => e.from === 'service.ts::run' && e.to === 'pricing.ts::calc',
+  );
+  curEdge.current.shift();
+  const shiftedRes = collectContext(shiftedReport, {
+    changedPaths: ['pricing.ts'],
+    excludedPaths: ['barrelB.ts'],
+  });
+  assert.equal(
+    shiftedRes.candidates.some((c) => c.nodeId === 'service.ts::run' && c.side === 'current'),
+    false,
+  );
+  assert.ok(
+    shiftedRes.provenanceIssues.some(
+      (p) => p.code === 'site_via_paths_unresolved' && p.side === 'current' && p.siteIndex === null,
+    ),
+  );
+
+  // Case 2: extra metadata entry [0, 1, 2] when edge.current only has 2 sites.
+  const extraMetaReport = structuredClone(baseReport);
+  const curMeta = extraMetaReport.contextMeta.edgeSiteViaPaths.current.find(
+    (e) => e.from === 'service.ts::run' && e.to === 'pricing.ts::calc',
+  );
+  curMeta.sites.push({ siteIndex: 2, viaPaths: ['barrelA.ts'], resolved: true });
+  const extraRes = collectContext(extraMetaReport, {
+    changedPaths: ['pricing.ts'],
+    excludedPaths: ['barrelB.ts'],
+  });
+  assert.equal(
+    extraRes.candidates.some((c) => c.nodeId === 'service.ts::run' && c.side === 'current'),
+    false,
+  );
+  assert.ok(
+    extraRes.provenanceIssues.some(
+      (p) => p.code === 'site_via_paths_unresolved' && p.side === 'current',
+    ),
+  );
+
+  // Case 3: duplicate siteIndex [0, 0] drops the entire edge on current fail-closed.
+  const dupMetaReport = structuredClone(baseReport);
+  const dupCurMeta = dupMetaReport.contextMeta.edgeSiteViaPaths.current.find(
+    (e) => e.from === 'service.ts::run' && e.to === 'pricing.ts::calc',
+  );
+  dupCurMeta.sites[1].siteIndex = 0;
+  const dupRes = collectContext(dupMetaReport, {
+    changedPaths: ['pricing.ts'],
+    excludedPaths: ['barrelB.ts'],
+  });
+  assert.equal(
+    dupRes.candidates.some((c) => c.nodeId === 'service.ts::run' && c.side === 'current'),
+    false,
+  );
+  assert.ok(
+    dupRes.provenanceIssues.some(
+      (p) => p.code === 'site_via_paths_unresolved' && p.side === 'current',
+    ),
+  );
+});
+
+test('R2 · multi-level diamond export * chain with dead branch and cycle runs in linear visits', () => {
+  const levels = 20;
+  const mkDiamond = (targetBody) => {
+    const files = new Map([
+      ['target.ts', `export function calc(x: number) { return ${targetBody}; }`],
+      ['dead.ts', 'export function unused() { return 0; }'],
+      ['d0.ts', "export * from './l1';\nexport * from './r1';"],
+      ['service.ts', "import { calc } from './d0';\nexport function run(x: number) { return calc(x); }"],
+    ]);
+    for (let i = 1; i <= levels; i++) {
+      const nextTarget = i === levels ? './target' : `./l${i + 1}';\nexport * from './r${i + 1}`;
+      const dLines =
+        i === levels
+          ? ["export * from './target';"]
+          : [`export * from './l${i + 1}';`, `export * from './r${i + 1}';`];
+      if (i === 5) dLines.push("export * from './dead';");
+      if (i === 3) dLines.push("export * from './d1';");
+      files.set(`l${i}.ts`, `export * from './d${i}';`);
+      files.set(`r${i}.ts`, `export * from './d${i}';`);
+      files.set(`d${i}.ts`, dLines.join('\n'));
+      void nextTarget;
+    }
+    return files;
+  };
+
+  const headFiles = mkDiamond('x * 1.1');
+  const snap = indexSnapshot(headFiles);
+  assert.ok(
+    snap.wildcardVisits <= headFiles.size * 3,
+    `Expected linear wildcard visits <= ${headFiles.size * 3}, got ${snap.wildcardVisits}`,
+  );
+
+  const report = analyze(mkDiamond('x * 1.08'), headFiles, meta);
+  const curEdge = report.contextMeta.edgeSiteViaPaths.current.find(
+    (e) => e.from === 'service.ts::run' && e.to === 'target.ts::calc',
+  );
+  assert.ok(curEdge);
+  assert.equal(curEdge.sites.length, 1);
+  assert.equal(curEdge.sites[0].resolved, true);
+  assert.equal(curEdge.sites[0].viaPaths.includes('dead.ts'), false);
+  assert.equal(curEdge.sites[0].viaPaths.includes('d0.ts'), true);
+  for (let i = 1; i <= levels; i++) {
+    assert.equal(curEdge.sites[0].viaPaths.includes(`l${i}.ts`), true);
+    assert.equal(curEdge.sites[0].viaPaths.includes(`r${i}.ts`), true);
+    assert.equal(curEdge.sites[0].viaPaths.includes(`d${i}.ts`), true);
+  }
+  assert.equal(curEdge.sites[0].viaPaths.length, 1 + levels * 3);
+});
+
+test('R3 · direct callees only, separate entry vs supporting counts, and non-leaking taskLinks', () => {
+  const mkChain = (mult) =>
+    new Map([
+      ['deep.ts', 'export function deepHelper(x: number) { return x + 1; }'],
+      ['helper.ts', "import { deepHelper } from './deep';\nexport function helper(x: number) { return deepHelper(x); }"],
+      ['changed.ts', `import { helper } from './helper';\nexport function calc(x: number) { return helper(x) * ${mult}; }`],
+      ['caller.ts', "import { calc } from './changed';\nexport function run(x: number) { return calc(x); }"],
+    ]);
+  const report = analyze(mkChain('1.08'), mkChain('1.10'), meta);
+  const res = collectContext(report, {
+    changedPaths: ['changed.ts'],
+    task: '[REQ-01] Kiểm tra hàm tính toán [calc]',
+  });
+  assertValidMissingDetails(res);
+
+  // Only caller (entry) and 1-hop helper (supporting) are collected; deepHelper is excluded from forward scope.
+  assert.equal(res.summary.entries.product.discovered, 1);
+  assert.equal(res.summary.supporting.discovered, 1);
+  assert.equal(res.summary.supporting.byKind.callee, 1);
+  assert.equal(res.summary.snippets.entrySnippets, 2);
+  assert.equal(res.summary.snippets.supportingSnippets, 2);
+  assert.deepEqual(
+    res.entries.map((e) => e.entryId),
+    ['caller.ts::run'],
+  );
+  assert.deepEqual(
+    res.supporting.map((s) => s.nodeId),
+    ['helper.ts::helper'],
+  );
+  assert.equal(
+    res.candidates.some((c) => c.nodeId === 'deep.ts::deepHelper'),
+    false,
+  );
+  assert.equal(res.summary.taskLinks.linked, 1);
+  for (const c of res.candidates) {
+    assert.deepEqual(c.requirementIds, ['REQ-01']);
+    assert.ok(c.reasons.includes('task_criterion'));
+  }
+
+  // Task criterion naming an excluded symbol must never leak that symbol into taskLinks.
+  const leak = leakAndExclusion();
+  const leakTaskRes = collectContext(leak.report, {
+    changedPaths: ['pricing.ts'],
+    excludedPaths: leak.excludedPaths,
+    task: '[REQ-01] Không dùng [secretCalc]\n[REQ-02] Giữ làm tròn [calculateTotal]',
+  });
+  const req1Link = leakTaskRes.taskLinks.find((t) => t.requirementId === 'REQ-01');
+  const req2Link = leakTaskRes.taskLinks.find((t) => t.requirementId === 'REQ-02');
+  assert.deepEqual(req1Link.matchedNodeIds, []);
+  assert.deepEqual(req1Link.candidateSnippetIds, []);
+  assert.deepEqual(req2Link.matchedNodeIds, ['pricing.ts::calculateTotal']);
+  assert.equal(JSON.stringify(leakTaskRes.taskLinks).includes('secrets/internal.ts'), false);
+  assert.equal(JSON.stringify(leakTaskRes.taskLinks).includes(CANARIES.excludedPath), false);
 });
 
 test('extractSideSource enforces closed MissingSourceDetail enum and strict side isolation', () => {

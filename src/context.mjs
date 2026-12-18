@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ignored } from './analyze.mjs';
+import { requirements } from './evidence.mjs';
+import { taskLines } from './shared.mjs';
 
 export const CONTEXT_SCHEMA = 1;
 export const PLANNER_VERSION = 'context-v1';
@@ -134,11 +136,35 @@ function buildViaMap(report) {
     for (const entry of list) {
       if (!entry || !entry.from || !entry.to || !entry.kind || !Array.isArray(entry.sites)) continue;
       const key = JSON.stringify([entry.from, entry.to, entry.kind]);
-      const byIndex = new Map();
-      for (const s of entry.sites) {
-        if (s && Number.isSafeInteger(s.siteIndex)) byIndex.set(s.siteIndex, s);
+      if (viaMap[side].has(key)) {
+        viaMap[side].set(key, {
+          duplicateEdgeEntry: true,
+          rawCount: -1,
+          byIndex: new Map(),
+          hasInvalidSite: true,
+          hasDuplicateIndex: false,
+        });
+        continue;
       }
-      viaMap[side].set(key, { byIndex });
+      const byIndex = new Map();
+      let hasInvalidSite = false;
+      let hasDuplicateIndex = false;
+      for (const s of entry.sites) {
+        if (!s || !Number.isSafeInteger(s.siteIndex) || s.siteIndex < 0) {
+          hasInvalidSite = true;
+        } else if (byIndex.has(s.siteIndex)) {
+          hasDuplicateIndex = true;
+        } else {
+          byIndex.set(s.siteIndex, s);
+        }
+      }
+      viaMap[side].set(key, {
+        duplicateEdgeEntry: false,
+        rawCount: entry.sites.length,
+        byIndex,
+        hasInvalidSite,
+        hasDuplicateIndex,
+      });
     }
   }
   return viaMap;
@@ -275,7 +301,7 @@ export function collectContext(report, selection = {}) {
       const metaEntry = viaMap[side].get(edgeKey);
       let survivingSites = [];
 
-      if (!metaEntry || metaEntry.byIndex.size === 0) {
+      if (!metaEntry) {
         if (isRewired || (isCrossFile && (excludedSet.size > 0 || hasIgnoredReportPaths))) {
           provenanceBlockedBySide[side].add(edge.from);
           provenanceIssues.push({
@@ -312,6 +338,26 @@ export function collectContext(report, selection = {}) {
           viaSelectedBarrel: false,
         }));
       } else {
+        const hasContiguousIndices =
+          !metaEntry.duplicateEdgeEntry &&
+          !metaEntry.hasInvalidSite &&
+          !metaEntry.hasDuplicateIndex &&
+          metaEntry.rawCount === rawSites.length &&
+          metaEntry.byIndex.size === rawSites.length &&
+          rawSites.every((_, idx) => metaEntry.byIndex.has(idx));
+        if (!hasContiguousIndices) {
+          provenanceBlockedBySide[side].add(edge.from);
+          provenanceIssues.push({
+            code: 'site_via_paths_unresolved',
+            from: edge.from,
+            to: edge.to,
+            kind: edge.kind,
+            side,
+            siteIndex: null,
+            line: rawSites[0]?.line ?? null,
+          });
+          continue;
+        }
         for (let siteIndex = 0; siteIndex < rawSites.length; siteIndex++) {
           const site = rawSites[siteIndex];
           const siteMeta = metaEntry.byIndex.get(siteIndex);
@@ -462,26 +508,23 @@ export function collectContext(report, selection = {}) {
       }
     }
 
-    // Forward BFS for downstream callees and referenced types.
+    // Direct 1-hop forward targets from changed nodes (and barrelCalleeSeeds at distance 1).
     const forwardDist = new Map();
-    const fwdQueue = [];
     for (const id of directChangedNodeIds) {
       const node = nodesById.get(id);
       if (!node || !node[side]) continue;
       forwardDist.set(id, 0);
-      fwdQueue.push(id);
     }
     for (const [id, dist] of barrelCalleeSeeds) {
       const node = nodesById.get(id);
       if (!node || !node[side] || forwardDist.has(id)) continue;
       forwardDist.set(id, dist);
-      fwdQueue.push(id);
       addReason(reasonsBySide[side], id, 'barrel_target');
     }
 
-    for (let i = 0; i < fwdQueue.length; i++) {
-      const fromId = fwdQueue[i];
-      const baseDist = forwardDist.get(fromId);
+    for (const fromId of directChangedNodeIds) {
+      const fromNode = nodesById.get(fromId);
+      if (!fromNode || !fromNode[side]) continue;
       for (const rec of outgoingBySide[side].get(fromId) || []) {
         if (rec.from === rec.to) continue;
         const toNode = nodesById.get(rec.to);
@@ -496,10 +539,7 @@ export function collectContext(report, selection = {}) {
           continue;
         }
         if (!toNode[side]) continue;
-        if (!forwardDist.has(rec.to)) {
-          forwardDist.set(rec.to, baseDist + 1);
-          fwdQueue.push(rec.to);
-        }
+        if (!forwardDist.has(rec.to)) forwardDist.set(rec.to, 1);
         if (!directChangedNodeIds.has(rec.to) && !reverseDist.has(rec.to)) {
           addReason(
             reasonsBySide[side],
@@ -671,7 +711,92 @@ export function collectContext(report, selection = {}) {
     }
   }
 
-  // Step 3: Build side-scoped candidates with filtered callSites, guards, and strict spans.
+  // Step 3: Link task criteria to non-excluded nodes and propagate along active edges.
+  const taskText =
+    typeof selection?.task === 'string'
+      ? selection.task
+      : typeof report?.metadata?.task === 'string'
+        ? report.metadata.task
+        : '';
+  let parsedCriteria = [];
+  if (taskText && taskText.trim()) {
+    try {
+      parsedCriteria = requirements(taskText);
+    } catch {
+      parsedCriteria = taskLines(taskText).map((raw, i) => ({
+        id: 'REQ-' + String(i + 1).padStart(2, '0'),
+        raw,
+        text: raw,
+      }));
+    }
+  }
+  const explicitTaskLinks =
+    selection?.taskLinks && typeof selection.taskLinks === 'object' ? selection.taskLinks : {};
+  const criteriaMeta = parsedCriteria.map((c) => {
+    const cleanText = c.text.replace(/^\[design\]\s+/i, '');
+    const hint = cleanText.match(/\[([^\]]+)\]\s*$/)?.[1];
+    const words = new Set(cleanText.match(/[\w$.]+/g) || []);
+    const matched = new Set();
+    const explicitIds = Array.isArray(explicitTaskLinks[c.id]) ? explicitTaskLinks[c.id] : null;
+    if (explicitIds) {
+      for (const nid of explicitIds) {
+        const n = nodesById.get(nid);
+        if (n && !isPathExcluded(n.path, excludedSet)) matched.add(n.id);
+      }
+    } else {
+      for (const n of nodes) {
+        if (isPathExcluded(n.path, excludedSet)) continue;
+        const isMatch = hint
+          ? n.name === hint || n.id === hint
+          : n.name.length >= 4 && words.has(n.name);
+        if (isMatch) matched.add(n.id);
+      }
+    }
+    return {
+      requirementId: c.id,
+      text: hint && matched.size > 0 ? cleanText.slice(0, cleanText.lastIndexOf('[')).trim() : cleanText,
+      directNodes: matched,
+    };
+  });
+
+  const reqIdsBySideNode = { old: new Map(), current: new Map() };
+  const addReqToNode = (side, nodeId, reqId) => {
+    if (!reqIdsBySideNode[side].has(nodeId)) reqIdsBySideNode[side].set(nodeId, new Set());
+    reqIdsBySideNode[side].get(nodeId).add(reqId);
+  };
+  for (const side of ['old', 'current']) {
+    for (const cm of criteriaMeta) {
+      const visitedUp = new Set();
+      const upQueue = [];
+      for (const nid of cm.directNodes) {
+        if (!relevantNodesBySide[side].has(nid)) continue;
+        visitedUp.add(nid);
+        upQueue.push(nid);
+        addReqToNode(side, nid, cm.requirementId);
+      }
+      for (let i = 0; i < upQueue.length; i++) {
+        const curId = upQueue[i];
+        for (const rec of incomingBySide[side].get(curId) || []) {
+          if (!relevantNodesBySide[side].has(rec.from) || visitedUp.has(rec.from)) continue;
+          visitedUp.add(rec.from);
+          upQueue.push(rec.from);
+          addReqToNode(side, rec.from, cm.requirementId);
+        }
+      }
+      // Propagate 1-hop forward from directly matched changed nodes or callers to supporting targets.
+      for (const nid of cm.directNodes) {
+        if (!relevantNodesBySide[side].has(nid)) continue;
+        for (const rec of outgoingBySide[side].get(nid) || []) {
+          if (!relevantNodesBySide[side].has(rec.to)) continue;
+          if (directChangedNodeIds.has(nid) || rec.kind === 'ref') {
+            addReqToNode(side, rec.to, cm.requirementId);
+          }
+        }
+      }
+    }
+  }
+
+  // Step 4: Build side-scoped candidates with filtered callSites, guards, and strict spans.
   const candidates = [];
   const sideExtracts = new Map();
   const getExtract = (node, side) => {
@@ -775,6 +900,9 @@ export function collectContext(report, selection = {}) {
       const guards = dedupeStrings(callSites.map((s) => s.guard).filter(Boolean));
       const viaPaths = [...viaSet].sort();
       const snippetId = makeSnippetId(node.id, side, extracted.span);
+      const requirementIds = [...(reqIdsBySideNode[side].get(nodeId) || [])].sort();
+      const nodeReasons = new Set(reasonsBySide[side].get(nodeId) || []);
+      if (requirementIds.length > 0) nodeReasons.add('task_criterion');
 
       candidates.push({
         snippetId,
@@ -793,7 +921,8 @@ export function collectContext(report, selection = {}) {
         sourceVersion: sourceVersions[side],
         contentHash: extracted.contentHash,
         lines: extracted.lines,
-        reasons: [...(reasonsBySide[side].get(nodeId) || [])].sort(),
+        reasons: [...nodeReasons].sort(),
+        requirementIds,
         entryIds: impactIdsFor(nodeId, side),
         hop: info.hop,
         callSites,
@@ -833,27 +962,51 @@ export function collectContext(report, selection = {}) {
       (a.siteIndex ?? -1) - (b.siteIndex ?? -1),
   );
 
-  // Build deduplicated entry-level inventory from collected candidates.
+  // Separate upstream entry points (caller/test) from supporting snippets (callee/type).
   const entryMap = new Map();
+  const supportingMap = new Map();
+  let entrySnippets = 0;
+  let supportingSnippets = 0;
+
   for (const c of candidates) {
-    if (!entryMap.has(c.entryId)) {
-      entryMap.set(c.entryId, {
-        entryId: c.entryId,
-        nodeId: c.nodeId,
-        name: c.name,
-        path: c.path,
-        kind: c.test ? 'test' : 'product',
-        test: c.test,
-        roles: new Set(),
-        sides: new Set(),
-        snippetIds: [],
-      });
+    if (c.kind === 'caller' || c.kind === 'test') {
+      entrySnippets++;
+      if (!entryMap.has(c.entryId)) {
+        entryMap.set(c.entryId, {
+          entryId: c.entryId,
+          nodeId: c.nodeId,
+          name: c.name,
+          path: c.path,
+          kind: c.test ? 'test' : 'product',
+          test: c.test,
+          roles: new Set(),
+          sides: new Set(),
+          snippetIds: [],
+        });
+      }
+      const entry = entryMap.get(c.entryId);
+      entry.roles.add(c.kind);
+      entry.sides.add(c.side);
+      entry.snippetIds.push(c.snippetId);
+    } else {
+      supportingSnippets++;
+      if (!supportingMap.has(c.nodeId)) {
+        supportingMap.set(c.nodeId, {
+          nodeId: c.nodeId,
+          name: c.name,
+          path: c.path,
+          roles: new Set(),
+          sides: new Set(),
+          snippetIds: [],
+        });
+      }
+      const sup = supportingMap.get(c.nodeId);
+      sup.roles.add(c.kind);
+      sup.sides.add(c.side);
+      sup.snippetIds.push(c.snippetId);
     }
-    const entry = entryMap.get(c.entryId);
-    entry.roles.add(c.kind);
-    entry.sides.add(c.side);
-    entry.snippetIds.push(c.snippetId);
   }
+
   const entries = [...entryMap.values()]
     .map((e) => ({
       entryId: e.entryId,
@@ -867,6 +1020,32 @@ export function collectContext(report, selection = {}) {
       snippetIds: e.snippetIds,
     }))
     .sort((a, b) => a.entryId.localeCompare(b.entryId));
+
+  const supporting = [...supportingMap.values()]
+    .map((s) => ({
+      nodeId: s.nodeId,
+      name: s.name,
+      path: s.path,
+      roles: [...s.roles].sort(),
+      sides: [...s.sides].sort(),
+      snippetIds: s.snippetIds,
+    }))
+    .sort((a, b) => a.nodeId.localeCompare(b.nodeId));
+
+  const supportingByKind = { callee: 0, type: 0 };
+  for (const s of supporting) {
+    if (s.roles.includes('callee')) supportingByKind.callee++;
+    if (s.roles.includes('type')) supportingByKind.type++;
+  }
+
+  const taskLinks = criteriaMeta.map((cm) => ({
+    requirementId: cm.requirementId,
+    text: cm.text,
+    matchedNodeIds: [...cm.directNodes].sort(),
+    candidateSnippetIds: candidates
+      .filter((c) => c.requirementIds.includes(cm.requirementId))
+      .map((c) => c.snippetId),
+  }));
 
   const excludedPathList = dedupeStrings(excluded.map((e) => e.path)).sort();
 
@@ -884,6 +1063,8 @@ export function collectContext(report, selection = {}) {
     sourceVersions,
     candidates,
     entries,
+    supporting,
+    taskLinks,
     missing,
     excluded,
     provenanceIssues,
@@ -893,11 +1074,22 @@ export function collectContext(report, selection = {}) {
         product: { discovered: entries.filter((e) => !e.test).length },
         test: { discovered: entries.filter((e) => e.test).length },
       },
+      supporting: {
+        unit: 'unique_node_id',
+        discovered: supporting.length,
+        byKind: supportingByKind,
+      },
       snippets: {
         unit: 'node_side_span_snippet_id',
         discovered: candidates.length,
+        entrySnippets,
+        supportingSnippets,
         byKind: countBy(candidates, (c) => c.kind),
         bySide: countBy(candidates, (c) => c.side),
+      },
+      taskLinks: {
+        total: taskLinks.length,
+        linked: taskLinks.filter((t) => t.matchedNodeIds.length > 0 || t.candidateSnippetIds.length > 0).length,
       },
       missing: {
         total: missing.length,

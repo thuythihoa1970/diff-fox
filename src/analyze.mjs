@@ -90,6 +90,9 @@ export function indexSnapshot(files) {
   const contracts = [];
   const sources = program.getSourceFiles();
   const resolvedModules = new Map();
+  const wildcardAdjCache = new Map();
+  const wildcardResultCache = new Map();
+  let wildcardVisits = 0;
 
   const resolveModule = (specifier, containingFile) => {
     const key = containingFile + '\0' + specifier;
@@ -119,19 +122,12 @@ export function indexSnapshot(files) {
     return out;
   };
 
-  // Traverse `export * from '...'` barrels so wildcard hops are captured in viaPaths.
-  const traceWildcardBarrels = (startFileName, targetFileName) => {
-    if (!startFileName || !targetFileName || startFileName === targetFileName) {
-      return { ok: startFileName === targetFileName, paths: [] };
-    }
-    const maxDepth = 32;
-    const foundPaths = new Set();
-    let reached = false;
-    const stack = new Set([startFileName]);
-    const dfs = (currentFile, trail, depth) => {
-      if (depth > maxDepth) return;
-      const sf = program.getSourceFile(currentFile);
-      if (!sf) return;
+  const wildcardTargetsFor = (fileName) => {
+    if (wildcardAdjCache.has(fileName)) return wildcardAdjCache.get(fileName);
+    const sf = program.getSourceFile(fileName);
+    const targets = [];
+    const seen = new Set();
+    if (sf) {
       for (const stmt of sf.statements) {
         if (
           !ts.isExportDeclaration(stmt) ||
@@ -141,22 +137,68 @@ export function indexSnapshot(files) {
         ) {
           continue;
         }
-        const nextFile = resolveModule(stmt.moduleSpecifier.text, currentFile);
-        if (!nextFile) continue;
-        if (nextFile === targetFileName) {
-          reached = true;
-          for (const p of trail) foundPaths.add(p);
-          continue;
-        }
-        if (!stack.has(nextFile)) {
-          stack.add(nextFile);
-          dfs(nextFile, [...trail, nextFile], depth + 1);
-          stack.delete(nextFile);
+        const nextFile = resolveModule(stmt.moduleSpecifier.text, fileName);
+        if (nextFile && !seen.has(nextFile)) {
+          seen.add(nextFile);
+          targets.push(nextFile);
         }
       }
-    };
-    dfs(startFileName, [startFileName], 0);
-    return { ok: reached, paths: [...foundPaths] };
+    }
+    wildcardAdjCache.set(fileName, targets);
+    return targets;
+  };
+
+  // Traverse `export * from '...'` barrels with forward + backward BFS in O(V + E).
+  const traceWildcardBarrels = (startFileName, targetFileName) => {
+    if (!startFileName || !targetFileName || startFileName === targetFileName) {
+      return { ok: startFileName === targetFileName, paths: [] };
+    }
+    const cacheKey = startFileName + '\0' + targetFileName;
+    if (wildcardResultCache.has(cacheKey)) return wildcardResultCache.get(cacheKey);
+
+    const forwardVisited = new Set([startFileName]);
+    const queue = [startFileName];
+    const reverseAdj = new Map();
+    let reached = false;
+
+    for (let i = 0; i < queue.length; i++) {
+      const u = queue[i];
+      if (u === targetFileName) continue;
+      wildcardVisits++;
+      for (const v of wildcardTargetsFor(u)) {
+        if (!reverseAdj.has(v)) reverseAdj.set(v, []);
+        reverseAdj.get(v).push(u);
+        if (v === targetFileName) reached = true;
+        if (!forwardVisited.has(v)) {
+          forwardVisited.add(v);
+          queue.push(v);
+        }
+      }
+    }
+
+    if (!reached) {
+      const empty = { ok: false, paths: [] };
+      wildcardResultCache.set(cacheKey, empty);
+      return empty;
+    }
+
+    const backwardVisited = new Set([targetFileName]);
+    const bQueue = [targetFileName];
+    for (let i = 0; i < bQueue.length; i++) {
+      const v = bQueue[i];
+      wildcardVisits++;
+      for (const u of reverseAdj.get(v) || []) {
+        if (!backwardVisited.has(u)) {
+          backwardVisited.add(u);
+          bQueue.push(u);
+        }
+      }
+    }
+
+    const paths = [...forwardVisited].filter((f) => f !== targetFileName && backwardVisited.has(f));
+    const result = { ok: true, paths };
+    wildcardResultCache.set(cacheKey, result);
+    return result;
   };
 
   const traceViaPaths = (expr, from, to) => {
@@ -478,7 +520,7 @@ export function indexSnapshot(files) {
       });
     }
   }
-  return { nodes, calls, callMeta, errors, contracts, fileCount: sources.length };
+  return { nodes, calls, callMeta, errors, contracts, fileCount: sources.length, wildcardVisits };
 }
 
 function groupEdgeMeta(calls, callMeta = []) {
