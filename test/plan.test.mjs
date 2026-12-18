@@ -1032,15 +1032,15 @@ test('Review P1·B03 · preserve valid leading/trailing path whitespace and bloc
   }
 });
 
-test('Review P1·B05 · reject column spans without reliable column coordinates or out of line bounds', () => {
+test('Review P1·B05 · reject column spans unconditionally even when node has valid column coordinates', () => {
   const pricingOld = 'export function calc(x: number) { return x * 1.08; }';
   const pricingCurrent = 'export function calc(x: number) { return x * 1.10; }';
   const billingSource = [
     "import { calc } from './pricing';",
-    'export class A { get price() { return calc(12); } /* PRIVATE_OUTSIDE_COL */ }',
+    'export class A { get price() { return calc(12); /* PRIVATE_IN_NODE_OUTSIDE_COL */ } }',
   ].join('\n');
-  const task = '- Từ chối phạm vi cột khi thiếu tọa độ cột gốc.';
-  const report = analyze(
+  const task = '- Từ chối phạm vi cột cho tới khi hỗ trợ cắt cột chính xác.';
+  const baseReport = analyze(
     new Map([
       ['pricing.ts', pricingOld],
       ['billing.ts', billingSource],
@@ -1051,10 +1051,15 @@ test('Review P1·B05 · reject column spans without reliable column coordinates 
     ]),
     { ...meta, task },
   );
-  const getterNode = report.nodes.find((n) => n.id === 'billing.ts::A.price');
+  // Clone report and attach valid integer startCol/endCol to the node whose code contains PRIVATE_IN_NODE_OUTSIDE_COL.
+  const reportWithCols = structuredClone(baseReport);
+  const getterNode = reportWithCols.nodes.find((n) => n.id === 'billing.ts::A.price');
   assert.ok(getterNode);
+  assert.equal(getterNode.current.code.includes('PRIVATE_IN_NODE_OUTSIDE_COL'), true);
+  getterNode.current.startCol = 1;
+  getterNode.current.endCol = getterNode.current.code.length;
 
-  // Within line length but lacking node column coordinates -> inseparable_same_line.
+  // Even when node has valid integer startCol/endCol, column spans within line bounds must fail closed.
   assert.deepEqual(
     extractSpanSource(getterNode, 'current', { startLine: 2, endLine: 2, startCol: 1, endCol: 15 }),
     { ok: false, reason: 'missing_source', missingDetail: 'inseparable_same_line' },
@@ -1065,7 +1070,8 @@ test('Review P1·B05 · reject column spans without reliable column coordinates 
     { ok: false, reason: 'missing_source', missingDetail: 'span_out_of_bounds' },
   );
 
-  const plan = planReview(report, task, {
+  // Column approval C1-C15 with whole-node hash must be rejected before packing (no PRIVATE_IN_NODE_OUTSIDE_COL leak).
+  const plan = planReview(reportWithCols, task, {
     changedPaths: ['pricing.ts'],
     requestedSpans: [
       { nodeId: getterNode.id, side: 'current', span: { startLine: 2, endLine: 2, startCol: 1, endCol: 15 } },
@@ -1090,7 +1096,7 @@ test('Review P1·B05 · reject column spans without reliable column coordinates 
   });
   assert.equal(plan.planStatus, 'ready');
   assert.deepEqual(plan.packets[0].context, []);
-  assert.equal(JSON.stringify(plan.packets).includes('PRIVATE_OUTSIDE_COL'), false);
+  assert.equal(JSON.stringify(plan.packets).includes('PRIVATE_IN_NODE_OUTSIDE_COL'), false);
   assert.equal(
     plan.manifest.items.some(
       (i) => i.reason === 'missing_source' && i.missingDetail === 'inseparable_same_line',
@@ -1103,6 +1109,26 @@ test('Review P1·B05 · reject column spans without reliable column coordinates 
     ),
     true,
   );
+
+  // Line-based approval (startCol: null, endCol: null) on the same node continues to work normally.
+  const linePlan = planReview(reportWithCols, task, {
+    changedPaths: ['pricing.ts'],
+    approvedContexts: [
+      {
+        id: `${getterNode.id}#current:L2-L2`,
+        nodeId: getterNode.id,
+        path: 'billing.ts',
+        side: 'current',
+        span: { startLine: 2, endLine: 2, startCol: null, endCol: null, excerptMode: 'node_code' },
+        sourceVersion: meta.headSha,
+        contentHash: contentHash(getterNode.current.code),
+        taskVersion: computeTaskVersion(task),
+      },
+    ],
+  });
+  assert.equal(linePlan.planStatus, 'ready');
+  assert.equal(linePlan.packets[0].context.length, 1);
+  assert.equal(linePlan.packets[0].context[0].id, `${getterNode.id}#current:L2-L2`);
 });
 
 test('Review P2·B06 · scope callSites by span lines/side and record exact fromParts/toParts', () => {

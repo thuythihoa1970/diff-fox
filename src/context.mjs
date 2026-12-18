@@ -113,13 +113,8 @@ export function extractSpanSource(reportNode, side, span = null) {
     if (!colsInBounds) {
       return { ok: false, reason: 'missing_source', missingDetail: 'span_out_of_bounds' };
     }
-    // Fail-closed when reportNode[side] lacks reliable source column coordinates.
-    if (
-      !Number.isSafeInteger(reportNode[side]?.startCol) ||
-      !Number.isSafeInteger(reportNode[side]?.endCol)
-    ) {
-      return { ok: false, reason: 'missing_source', missingDetail: 'inseparable_same_line' };
-    }
+    // Fail-closed for all column-scoped requests until exact column slicing is supported.
+    return { ok: false, reason: 'missing_source', missingDetail: 'inseparable_same_line' };
   }
   const isFullNode =
     startLine === extracted.line && endLine === extracted.endLine && startCol === null && endCol === null;
