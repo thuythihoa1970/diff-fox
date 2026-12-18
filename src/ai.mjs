@@ -152,21 +152,26 @@ function parseRawReviewPayload(raw) {
 
 function matchContextRef(ctx, side, findingSnippetId, findingNodeId) {
   if (!ctx || typeof ctx !== 'object') return null;
-  if (findingSnippetId && ctx.id !== findingSnippetId) {
-    const refs = Array.isArray(ctx.sourceRefs) ? ctx.sourceRefs : [];
-    if (!refs.some((r) => r && r.snippetId === findingSnippetId)) return null;
-  }
   if (findingNodeId && ctx.nodeId !== findingNodeId) return null;
   const refs = Array.isArray(ctx.sourceRefs) ? ctx.sourceRefs : [];
   if (ctx.side === 'both') {
     const ref = refs.find((r) => r && r.side === side);
-    return ref ? { matched: true, ref } : null;
+    if (!ref) return null;
+    if (findingSnippetId && findingSnippetId !== ctx.id && findingSnippetId !== ref.snippetId) {
+      return null;
+    }
+    return { matched: true, ref };
   }
   if (ctx.side !== side) return null;
   if (refs.length > 0) {
     const ref = refs.find((r) => r && r.side === side);
-    return ref ? { matched: true, ref } : null;
+    if (!ref) return null;
+    if (findingSnippetId && findingSnippetId !== ctx.id && findingSnippetId !== ref.snippetId) {
+      return null;
+    }
+    return { matched: true, ref };
   }
+  if (findingSnippetId && findingSnippetId !== ctx.id) return null;
   return { matched: true, ref: null };
 }
 
@@ -294,6 +299,16 @@ function classifyCitationRejection(f, packet, opts) {
 
   // 8. Explicit snippetId or nodeId did not match any context entry on this path/side.
   if (hasSnippetId || hasNodeId) {
+    if (
+      hasSnippetId &&
+      ctxEntries.some(
+        (ctx) =>
+          Array.isArray(ctx.sourceRefs) &&
+          ctx.sourceRefs.some((r) => r && r.snippetId === f.snippetId && r.side !== side),
+      )
+    ) {
+      return 'side_mismatch';
+    }
     const matchesAnyId = ctxEntries.some((ctx) =>
       Boolean(matchContextRef(ctx, side, hasSnippetId ? f.snippetId : null, hasNodeId ? f.nodeId : null)),
     );
@@ -743,6 +758,8 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
   }
 
   const revokedMidRun = Boolean(opts.revokedMidRun);
+  const liveStateUnavailable = Boolean(opts.liveStateUnavailable);
+  const liveStateError = opts.liveStateError ?? null;
   const blockReason =
     opts.blockReason ?? (plan.planStatus !== 'ready' ? (plan.blockReason ?? 'blocked') : null);
 
@@ -762,7 +779,7 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
   const issues = [];
   const summaries = [];
   const seen = new Set();
-  if (!revokedMidRun) {
+  if (!revokedMidRun && !liveStateUnavailable) {
     for (const outcome of partOutcomes) {
       if (outcome.deliveryStatus !== 'completed_valid') continue;
       if (outcome.summary || outcome.impact) {
@@ -784,7 +801,7 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
   let runStatus;
   if (blockReason || plan.planStatus !== 'ready' || plan.blockedBeforeNetwork) {
     runStatus = 'blocked';
-  } else if (revokedMidRun) {
+  } else if (revokedMidRun || liveStateUnavailable) {
     runStatus = 'cancelled';
   } else if (total > 0 && completedParts.length === total) {
     runStatus = 'completed';
@@ -847,6 +864,7 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
   const incompleteReasons = [];
   if (blockReason) incompleteReasons.push(blockReason);
   if (revokedMidRun) incompleteReasons.push('revoked_mid_run');
+  if (liveStateUnavailable) incompleteReasons.push('live_state_unavailable');
   if (failedParts.length > 0) incompleteReasons.push('failed_packets');
   if (unprocessedParts.length > 0) incompleteReasons.push('unprocessed_packets');
   if (rejected > 0) incompleteReasons.push('rejected_citations');
@@ -855,13 +873,15 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
 
   const allPacketsValid =
     !revokedMidRun &&
+    !liveStateUnavailable &&
     !blockReason &&
     plan.planStatus === 'ready' &&
     total > 0 &&
     completedParts.length === total &&
     failedParts.length === 0 &&
     unprocessedParts.length === 0;
-  const complete = allPacketsValid && !hasPartialScope && rejected === 0 && !revokedMidRun;
+  const complete =
+    allPacketsValid && !hasPartialScope && rejected === 0 && !revokedMidRun && !liveStateUnavailable;
 
   return {
     provider: providerId,
@@ -885,6 +905,8 @@ export function combinePlannedReview(plan, outcomes = [], opts = {}) {
     runStatus,
     deliveryStatus,
     revokedMidRun,
+    liveStateUnavailable,
+    liveStateError,
     invalidatedPreviousPlan: opts.invalidatedPreviousPlan ?? null,
     nextPlan: opts.nextPlan ?? null,
     rejectedDetails,
@@ -946,21 +968,27 @@ export function aiFindings(report, ai) {
   if (cached?.report === report) return cached.out;
   const out = [];
   if (ai.runStatus !== undefined) {
-    if (ai.runStatus !== 'completed' || !ai.allPacketsValid || ai.revokedMidRun) {
+    if (ai.runStatus !== 'completed' || !ai.allPacketsValid || ai.revokedMidRun || ai.liveStateUnavailable) {
       const total = Array.isArray(ai.partOutcomes) ? ai.partOutcomes.length : 0;
       const done = Array.isArray(ai.completedParts) ? ai.completedParts.length : 0;
       out.push({
         id: 'ai:incomplete',
         kind: 'check',
         rule: 'ai',
-        title: ai.revokedMidRun
-          ? 'AI · Đã dừng giữa chừng do thu hồi quyền'
-          : 'AI · Kết quả chưa đầy đủ (' + done + '/' + total + ' gói)',
-        detail: ai.blockReason
-          ? 'Kế hoạch AI bị chặn trước mạng (' +
-            ai.blockReason +
-            '). Không thể dùng kết quả chưa hoàn tất để kết luận an toàn.'
-          : 'Có gói bị lỗi hoặc chưa được xử lý (' + (ai.runStatus || 'unknown') + ').',
+        title: ai.liveStateUnavailable
+          ? 'AI · Đã dừng do không đọc được trạng thái quyền hiện hành'
+          : ai.revokedMidRun
+            ? 'AI · Đã dừng giữa chừng do thu hồi quyền'
+            : 'AI · Kết quả chưa đầy đủ (' + done + '/' + total + ' gói)',
+        detail: ai.liveStateUnavailable
+          ? 'Không xác minh được phạm vi quyền hiện hành giữa chừng (' +
+            (ai.liveStateError || 'live_state_unavailable') +
+            '). Đã dừng gửi và không dùng phát hiện chưa xác minh làm bằng chứng.'
+          : ai.blockReason
+            ? 'Kế hoạch AI bị chặn trước mạng (' +
+              ai.blockReason +
+              '). Không thể dùng kết quả chưa hoàn tất để kết luận an toàn.'
+            : 'Có gói bị lỗi hoặc chưa được xử lý (' + (ai.runStatus || 'unknown') + ').',
         action: 'Kiểm tra các gói lỗi/chưa xử lý và xác minh thủ công trước khi kết luận.',
       });
     }

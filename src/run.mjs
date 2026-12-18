@@ -316,6 +316,17 @@ function isReusablePartOutcome(prevPart, pkt, pktHash, plan, providerId, modelId
   }
 }
 
+function isAuthorizedPreviousResult(previousResult) {
+  if (!previousResult || typeof previousResult !== 'object') return false;
+  if (typeof previousResult.planId !== 'string' || !previousResult.planId.trim()) return false;
+  if (previousResult.blockedBeforeNetwork === true) return false;
+  if (previousResult.runStatus === 'blocked') return false;
+  if (previousResult.revokedMidRun === true) return false;
+  if (previousResult.liveStateUnavailable === true) return false;
+  if (previousResult.planStatus !== 'ready') return false;
+  return true;
+}
+
 async function executePlannedReview({
   isRetry = false,
   previousResult = null,
@@ -370,10 +381,13 @@ async function executePlannedReview({
     });
   }
 
+  const prevAuthorized = isRetry && isAuthorizedPreviousResult(previousResult);
   const effectiveExpectedPlanId = isRetry
     ? expectedPlanId !== undefined
       ? expectedPlanId
-      : prevPlanId
+      : prevAuthorized
+        ? prevPlanId
+        : null
     : expectedPlanId;
 
   if (isRetry && !prevPlanId) {
@@ -418,7 +432,7 @@ async function executePlannedReview({
 
   // Prevent mixing outputs from two providers/models sharing the same planId on retry.
   if (isRetry) {
-    if (prevPlanId === freshPlan.planId) {
+    if (prevAuthorized && prevPlanId === freshPlan.planId) {
       let prevProvider = null;
       let prevModel = null;
       let sameSource = false;
@@ -445,7 +459,7 @@ async function executePlannedReview({
           nextPlan: freshPlan,
         });
       }
-    } else {
+    } else if (prevPlanId && prevPlanId !== freshPlan.planId) {
       invalidatedPreviousPlan = {
         planId: prevPlanId,
         provider: previousResult.provider ?? null,
@@ -477,7 +491,7 @@ async function executePlannedReview({
   }
 
   const reusableByPart = new Map();
-  if (isRetry && !invalidatedPreviousPlan && prevPlanId === freshPlan.planId) {
+  if (prevAuthorized && !invalidatedPreviousPlan && prevPlanId === freshPlan.planId) {
     for (const prevPart of previousResult.partOutcomes || []) {
       const pkt = sanitizedPackets.find((p) => p.part === prevPart?.part);
       if (!pkt) continue;
@@ -494,29 +508,87 @@ async function executePlannedReview({
   }
 
   const checkLivePlan = async () => {
-    const providerFn =
-      typeof getCurrentState === 'function'
-        ? getCurrentState
-        : typeof getCurrentSelection === 'function'
-          ? getCurrentSelection
-          : null;
-    if (!providerFn) return { changed: false, livePlan: null };
-    const state = await providerFn();
-    const liveReport = state?.report ?? report;
-    const liveTask = state?.task ?? task;
-    const liveSelection =
-      state?.selection ??
-      (state && typeof state === 'object' && !state.report && !state.task && !state.limits
-        ? state
-        : selection);
-    const liveLimits = state?.limits ?? limits;
-    const livePlan = planReview(liveReport, liveTask, liveSelection, liveLimits);
-    return { changed: livePlan.planId !== freshPlan.planId, livePlan };
+    const usingGetCurrentState = typeof getCurrentState === 'function';
+    const usingGetCurrentSelection = !usingGetCurrentState && typeof getCurrentSelection === 'function';
+    if (!usingGetCurrentState && !usingGetCurrentSelection) {
+      return { ok: true, changed: false, unavailable: false, livePlan: null, reason: null, error: null };
+    }
+    const failUnavailable = (message) => ({
+      ok: false,
+      changed: true,
+      unavailable: true,
+      livePlan: null,
+      reason: 'live_state_unavailable',
+      error: message,
+    });
+    let state;
+    try {
+      state = usingGetCurrentState ? await getCurrentState() : await getCurrentSelection();
+    } catch (err) {
+      return failUnavailable(sanitizeErrorMessage(err, env));
+    }
+    if (!state || typeof state !== 'object' || Array.isArray(state)) {
+      return failUnavailable('Không đọc được trạng thái quyền hiện hành.');
+    }
+    let liveReport = report;
+    let liveTask = task;
+    let liveSelection = selection;
+    let liveLimits = limits;
+    if (usingGetCurrentState) {
+      const hasAnyStateKey = ['report', 'task', 'selection', 'limits'].some((k) => Object.hasOwn(state, k));
+      if (!hasAnyStateKey) {
+        return failUnavailable('Trạng thái quyền hiện hành không hợp lệ.');
+      }
+      if (Object.hasOwn(state, 'report')) {
+        if (!state.report || typeof state.report !== 'object' || Array.isArray(state.report)) {
+          return failUnavailable('Báo cáo trạng thái hiện hành không hợp lệ.');
+        }
+        liveReport = state.report;
+      }
+      if (Object.hasOwn(state, 'task')) {
+        if (typeof state.task !== 'string') {
+          return failUnavailable('Task hiện hành không hợp lệ.');
+        }
+        liveTask = state.task;
+      }
+      if (Object.hasOwn(state, 'selection')) {
+        if (!state.selection || typeof state.selection !== 'object' || Array.isArray(state.selection)) {
+          return failUnavailable('Phạm vi chọn hiện hành không hợp lệ.');
+        }
+        liveSelection = state.selection;
+      }
+      if (Object.hasOwn(state, 'limits')) {
+        if (!state.limits || typeof state.limits !== 'object' || Array.isArray(state.limits)) {
+          return failUnavailable('Giới hạn hiện hành không hợp lệ.');
+        }
+        liveLimits = state.limits;
+      }
+    } else {
+      liveSelection = state;
+    }
+    try {
+      const livePlan = planReview(liveReport, liveTask, liveSelection, liveLimits);
+      if (livePlan.planId !== freshPlan.planId) {
+        return {
+          ok: true,
+          changed: true,
+          unavailable: false,
+          livePlan,
+          reason: 'revoked_mid_run',
+          error: null,
+        };
+      }
+      return { ok: true, changed: false, unavailable: false, livePlan, reason: null, error: null };
+    } catch (err) {
+      return failUnavailable(sanitizeErrorMessage(err, env));
+    }
   };
 
   const outcomes = [];
   let revokedMidRun = false;
   let revokedNextPlan = null;
+  let liveStateUnavailable = false;
+  let liveStateError = null;
   const sendPacket = typeof transport === 'function' ? transport : generate;
 
   const markRemainingCancelled = (startIndex, error = null, errorCode = null) => {
@@ -556,6 +628,12 @@ async function executePlannedReview({
     }
 
     const preCheck = await checkLivePlan();
+    if (preCheck.unavailable) {
+      liveStateUnavailable = true;
+      liveStateError = preCheck.error;
+      markRemainingCancelled(i, preCheck.error, 'live_state_unavailable');
+      break;
+    }
     if (preCheck.changed) {
       revokedMidRun = true;
       revokedNextPlan = preCheck.livePlan;
@@ -604,6 +682,12 @@ async function executePlannedReview({
       });
 
       const postErrCheck = await checkLivePlan();
+      if (postErrCheck.unavailable) {
+        liveStateUnavailable = true;
+        liveStateError = postErrCheck.error;
+        markRemainingCancelled(i + 1, postErrCheck.error, 'live_state_unavailable');
+        break;
+      }
       if (postErrCheck.changed) {
         revokedMidRun = true;
         revokedNextPlan = postErrCheck.livePlan;
@@ -641,6 +725,12 @@ async function executePlannedReview({
         partMismatch: false,
       });
       const postAbortCheck = await checkLivePlan();
+      if (postAbortCheck.unavailable) {
+        liveStateUnavailable = true;
+        liveStateError = postAbortCheck.error;
+        markRemainingCancelled(i + 1, postAbortCheck.error, 'live_state_unavailable');
+        break;
+      }
       if (postAbortCheck.changed) {
         revokedMidRun = true;
         revokedNextPlan = postAbortCheck.livePlan;
@@ -650,6 +740,33 @@ async function executePlannedReview({
     }
 
     const postCheck = await checkLivePlan();
+    if (postCheck.unavailable) {
+      liveStateUnavailable = true;
+      liveStateError = postCheck.error;
+      outcomes.push({
+        part: pkt.part,
+        total: pkt.total,
+        planId: freshPlan.planId,
+        provider: providerId,
+        model: modelId,
+        packetHash: hash,
+        deliveryStatus: 'sent_no_valid_result',
+        attempted: 0,
+        valid: 0,
+        rejected: 0,
+        rejectedDetails: [],
+        summary: '',
+        impact: '',
+        issues: [],
+        error: postCheck.error,
+        errorCode: 'live_state_unavailable',
+        reused: false,
+        stalePlan: false,
+        partMismatch: false,
+      });
+      markRemainingCancelled(i + 1, postCheck.error, 'live_state_unavailable');
+      break;
+    }
     if (postCheck.changed) {
       revokedMidRun = true;
       revokedNextPlan = postCheck.livePlan;
@@ -756,6 +873,8 @@ async function executePlannedReview({
     task,
     executionKey,
     revokedMidRun,
+    liveStateUnavailable,
+    liveStateError,
     invalidatedPreviousPlan,
     nextPlan: revokedMidRun ? revokedNextPlan : null,
   });

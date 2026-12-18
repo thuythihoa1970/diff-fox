@@ -130,6 +130,26 @@ function makeValidReplyForPacket(pkt, extra = {}) {
   });
 }
 
+function extractPacketFromWireBody(provider, rawBody) {
+  const parsed = JSON.parse(rawBody);
+  const packetJson =
+    provider === 'openai'
+      ? parsed.input
+      : provider === 'anthropic'
+        ? parsed.messages[0].content
+        : provider === 'gemini'
+          ? parsed.contents[0].parts[0].text
+          : parsed.messages[1].content;
+  return JSON.parse(packetJson);
+}
+
+function makeAdapterResponsePayload(provider, replyText) {
+  if (provider === 'openai') return { output: [{ content: [{ type: 'output_text', text: replyText }] }] };
+  if (provider === 'anthropic') return { content: [{ type: 'text', text: replyText }] };
+  if (provider === 'gemini') return { candidates: [{ content: { parts: [{ text: replyText }] } }] };
+  return { message: { content: replyText } };
+}
+
 test('T1.1 · blocks B08, empty_selection, invalid_limits, and missing expectedPlanId with 0 provider calls', async (t) => {
   const getRealFetch = installNoRealFetchGuard(t);
   const rp = roundingPair();
@@ -351,6 +371,148 @@ test('T1.2b · widening scope (A -> A+B) blocks retry with 0 calls so unapproved
   assert.equal(sentPayloads[0].includes('renewPlan'), true);
 });
 
+test('T1.2c · blocked or revoked results never authorize retry without explicit expectedPlanId confirmation', async (t) => {
+  installNoRealFetchGuard(t);
+  const rp = roundingPair();
+  const selA = { changedPaths: ['pricing.ts'], approvedContexts: [] };
+  const selAB = {
+    changedPaths: ['pricing.ts'],
+    approvedContexts: makeApprovals(rp.direct, rp.task, { changedPaths: ['pricing.ts'] }),
+  };
+
+  let calls = 0;
+  const spyTransport = async (_p, _m, pkt) => {
+    calls++;
+    return makeValidReplyForPacket(pkt);
+  };
+
+  // 1. Unconfirmed blocked result -> retry without expectedPlanId must remain blocked (0 calls)
+  const unconfirmed = await runPlannedReview({
+    report: rp.direct,
+    task: rp.task,
+    selection: selA,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    transport: spyTransport,
+  });
+  assert.equal(unconfirmed.runStatus, 'blocked');
+  assert.equal(unconfirmed.blockReason, 'plan_confirmation_required');
+
+  const retryBlockedUnconfirmed = await retryPlannedReview(unconfirmed, {
+    report: rp.direct,
+    task: rp.task,
+    selection: selA,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    transport: spyTransport,
+  });
+  assert.equal(retryBlockedUnconfirmed.runStatus, 'blocked');
+  assert.equal(retryBlockedUnconfirmed.blockReason, 'plan_confirmation_required');
+  assert.equal(calls, 0);
+
+  // 2. Widening A -> A+B produces blockedAB (whose .planId already equals planAB); retrying blockedAB without expectedPlanId must still stay blocked (0 calls)
+  const planA = planReview(rp.direct, rp.task, selA);
+  const blockedAB = await runPlannedReview({
+    report: rp.direct,
+    task: rp.task,
+    selection: selAB,
+    expectedPlanId: planA.planId,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    transport: spyTransport,
+  });
+  assert.equal(blockedAB.runStatus, 'blocked');
+  assert.equal(blockedAB.blockReason, 'plan_changed_reconfirmation_required');
+  assert.equal(calls, 0);
+
+  const retryBlockedAB = await retryPlannedReview(blockedAB, {
+    report: rp.direct,
+    task: rp.task,
+    selection: selAB,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    transport: spyTransport,
+  });
+  assert.equal(retryBlockedAB.runStatus, 'blocked');
+  assert.equal(retryBlockedAB.blockReason, 'plan_confirmation_required');
+  assert.equal(calls, 0);
+
+  // Explicit confirmation on blockedAB.nextPlan.planId sends A+B
+  const confirmedAB = await retryPlannedReview(blockedAB, {
+    report: rp.direct,
+    task: rp.task,
+    selection: selAB,
+    expectedPlanId: retryBlockedAB.nextPlan.planId,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    transport: spyTransport,
+  });
+  assert.equal(confirmedAB.runStatus, 'completed');
+  assert.equal(calls, 1);
+
+  // 3. Narrowing A+B -> A produces blockedA; retrying blockedA without expectedPlanId must stay blocked (0 calls)
+  calls = 0;
+  const blockedA = await runPlannedReview({
+    report: rp.direct,
+    task: rp.task,
+    selection: selA,
+    expectedPlanId: retryBlockedAB.nextPlan.planId,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    transport: spyTransport,
+  });
+  assert.equal(blockedA.runStatus, 'blocked');
+  assert.equal(blockedA.blockReason, 'plan_changed_reconfirmation_required');
+
+  const retryBlockedA = await retryPlannedReview(blockedA, {
+    report: rp.direct,
+    task: rp.task,
+    selection: selA,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    transport: spyTransport,
+  });
+  assert.equal(retryBlockedA.runStatus, 'blocked');
+  assert.equal(retryBlockedA.blockReason, 'plan_confirmation_required');
+  assert.equal(calls, 0);
+
+  // 4. Mid-run revoked result cannot authorize retry without explicit expectedPlanId
+  const fx = makeMultiPacketFixture(2);
+  let revokeFlag = false;
+  const revokedRes = await runPlannedReview({
+    report: fx.report,
+    task: fx.task,
+    selection: fx.selection,
+    limits: fx.limits,
+    expectedPlanId: fx.plan.planId,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    getCurrentState: () => ({ selection: revokeFlag ? { changedPaths: ['mod1.ts'] } : fx.selection }),
+    transport: async (_p, _m, pkt) => {
+      revokeFlag = true;
+      return makeValidReplyForPacket(pkt);
+    },
+  });
+  assert.equal(revokedRes.revokedMidRun, true);
+
+  let revokedRetryCalls = 0;
+  const retryRevoked = await retryPlannedReview(revokedRes, {
+    report: fx.report,
+    task: fx.task,
+    selection: fx.selection,
+    limits: fx.limits,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    transport: async () => {
+      revokedRetryCalls++;
+      return '{}';
+    },
+  });
+  assert.equal(retryRevoked.runStatus, 'blocked');
+  assert.equal(retryRevoked.blockReason, 'plan_confirmation_required');
+  assert.equal(revokedRetryCalls, 0);
+});
+
 test('T1.3 & T1.4 · allowlist sanitization, UTF-16/UTF-8 dual limits, and DF-503 line-only span restriction', async (t) => {
   installNoRealFetchGuard(t);
   const rp = roundingPair();
@@ -509,6 +671,120 @@ test('T1.5 · mid-run revocation during Part 1 stops Part 2..N with 0 calls and 
   assert.ok(resB.nextPlan?.planId);
 });
 
+test('T1.5b · getCurrentState returning null/undefined or throwing fails closed without continuing or leaking findings', async (t) => {
+  installNoRealFetchGuard(t);
+  const fx = makeMultiPacketFixture(3);
+  const rows = [{ kind: 'task', key: 't0', ids: [], text: fx.task }];
+
+  // Variant 1: preCheck before Part 2 returns null (and undefined)
+  for (const badState of [null, undefined]) {
+    let calls = 0;
+    let step = 0;
+    const res = await runPlannedReview({
+      report: fx.report,
+      task: fx.task,
+      selection: fx.selection,
+      limits: fx.limits,
+      expectedPlanId: fx.plan.planId,
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      getCurrentState: () => {
+        step++;
+        if (step >= 3) return badState; // preCheck(1)->1, postCheck(1)->2, preCheck(2)->3
+        return { selection: fx.selection };
+      },
+      transport: async (_p, _m, pkt) => {
+        calls++;
+        return makeValidReplyForPacket(pkt);
+      },
+    });
+    assert.equal(calls, 1);
+    assert.equal(res.liveStateUnavailable, true);
+    assert.equal(res.runStatus, 'cancelled');
+    assert.equal(res.complete, false);
+    assert.equal(res.issues.length, 0);
+    assert.ok(res.incompleteReasons.includes('live_state_unavailable'));
+    assert.equal(res.partOutcomes[0].deliveryStatus, 'completed_valid');
+    assert.equal(res.partOutcomes[1].deliveryStatus, 'cancelled_before_send');
+    assert.equal(res.partOutcomes[2].deliveryStatus, 'cancelled_before_send');
+
+    const review = {
+      findings: {},
+      results: { t0: { status: 'pass' } },
+      confirm: true,
+      notes: [],
+      viewed: fx.report.files.map((f) => f.path),
+      ai: res,
+    };
+    attest(fx.report, rows, review);
+    assert.equal(assess(fx.report, rows, review, []).status, 'review');
+  }
+
+  // Variant 2: preCheck before Part 2 rejects/throws with a secret in error message
+  let callsThrow = 0;
+  let stepThrow = 0;
+  const resThrow = await runPlannedReview({
+    report: fx.report,
+    task: fx.task,
+    selection: fx.selection,
+    limits: fx.limits,
+    expectedPlanId: fx.plan.planId,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    env: MOCK_ENV,
+    getCurrentState: async () => {
+      stepThrow++;
+      if (stepThrow >= 3) {
+        throw new Error(`Session store closed with ${MOCK_ENV.OPENAI_API_KEY}`);
+      }
+      return { selection: fx.selection };
+    },
+    transport: async (_p, _m, pkt) => {
+      callsThrow++;
+      return makeValidReplyForPacket(pkt);
+    },
+  });
+  assert.equal(callsThrow, 1);
+  assert.equal(resThrow.liveStateUnavailable, true);
+  assert.equal(resThrow.runStatus, 'cancelled');
+  assert.equal(resThrow.complete, false);
+  assert.equal(resThrow.issues.length, 0);
+  assert.equal(resThrow.partOutcomes[0].deliveryStatus, 'completed_valid');
+  assert.equal(resThrow.partOutcomes[1].deliveryStatus, 'cancelled_before_send');
+  assert.equal(resThrow.partOutcomes[2].deliveryStatus, 'cancelled_before_send');
+  assert.equal(JSON.stringify(resThrow).includes(MOCK_ENV.OPENAI_API_KEY), false);
+
+  // Variant 3: postCheck immediately after Part 1 returns null
+  let callsPostNull = 0;
+  let stepPost = 0;
+  const resPostNull = await runPlannedReview({
+    report: fx.report,
+    task: fx.task,
+    selection: fx.selection,
+    limits: fx.limits,
+    expectedPlanId: fx.plan.planId,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    getCurrentState: () => {
+      stepPost++;
+      if (stepPost >= 2) return null; // postCheck right after Part 1
+      return { selection: fx.selection };
+    },
+    transport: async (_p, _m, pkt) => {
+      callsPostNull++;
+      return makeValidReplyForPacket(pkt);
+    },
+  });
+  assert.equal(callsPostNull, 1);
+  assert.equal(resPostNull.liveStateUnavailable, true);
+  assert.equal(resPostNull.runStatus, 'cancelled');
+  assert.equal(resPostNull.complete, false);
+  assert.equal(resPostNull.issues.length, 0);
+  assert.equal(resPostNull.partOutcomes[0].deliveryStatus, 'sent_no_valid_result');
+  assert.equal(resPostNull.partOutcomes[1].deliveryStatus, 'cancelled_before_send');
+  assert.equal(resPostNull.partOutcomes[2].deliveryStatus, 'cancelled_before_send');
+});
+
 test('T2.1–T2.6 · verifies per-packet citations from files/context and rejects fabricated, same-line, cross-packet, and stale-plan claims', async (t) => {
   installNoRealFetchGuard(t);
 
@@ -559,6 +835,48 @@ test('T2.1–T2.6 · verifies per-packet citations from files/context and reject
         fix: 'Xác minh kỳ vọng.',
         test: 'Chạy ca renewPlan.',
       },
+      {
+        severity: 'low',
+        requirement: 1,
+        path: 'billing.ts',
+        side: 'current',
+        line: 4,
+        quote: 'return raw;',
+        snippetId: 'billing.ts::renewPlan#current:L2-L5',
+        nodeId: 'billing.ts::renewPlan',
+        title: 'Hàm gọi mới không tự làm tròn',
+        why: 'Phụ thuộc calculateTotal.',
+        fix: 'Xác minh kỳ vọng.',
+        test: 'Chạy ca renewPlan.',
+      },
+      {
+        severity: 'low',
+        requirement: 1,
+        path: 'billing.ts',
+        side: 'current',
+        line: 4,
+        quote: 'return raw;',
+        snippetId: 'billing.ts::renewPlan#both:L2-L5',
+        nodeId: 'billing.ts::renewPlan',
+        title: 'Nhận xét gắn ID chung khối both cho current',
+        why: 'Dùng snippetId chung khi đúng side.',
+        fix: 'Xác minh.',
+        test: 'Test.',
+      },
+      {
+        severity: 'low',
+        requirement: 1,
+        path: 'billing.ts',
+        side: 'old',
+        line: 4,
+        quote: 'return raw;',
+        snippetId: 'billing.ts::renewPlan#both:L2-L5',
+        nodeId: 'billing.ts::renewPlan',
+        title: 'Nhận xét gắn ID chung khối both cho old',
+        why: 'Dùng snippetId chung khi đúng side.',
+        fix: 'Xác minh.',
+        test: 'Test.',
+      },
     ],
   });
   const verifiedBoth = verifyPacketReview(validReply, pktBoth, {
@@ -567,10 +885,63 @@ test('T2.1–T2.6 · verifies per-packet citations from files/context and reject
     allPackets: planBoth.packets,
   });
   assert.equal(verifiedBoth.deliveryStatus, 'completed_valid');
-  assert.equal(verifiedBoth.issues.length, 2);
+  assert.equal(verifiedBoth.issues.length, 5);
   assert.equal(verifiedBoth.issues[0].evidenceSource, 'file');
   assert.equal(verifiedBoth.issues[1].evidenceSource, 'context');
   assert.equal(verifiedBoth.issues[1].snippetId, 'billing.ts::renewPlan#old:L2-L5');
+  assert.equal(verifiedBoth.issues[2].snippetId, 'billing.ts::renewPlan#current:L2-L5');
+  assert.equal(verifiedBoth.issues[3].snippetId, 'billing.ts::renewPlan#current:L2-L5');
+  assert.equal(verifiedBoth.issues[4].snippetId, 'billing.ts::renewPlan#old:L2-L5');
+
+  // Negative both-side binding: mismatched snippetId vs side in BOTH directions must be rejected as side_mismatch
+  const crossSideRefReply = JSON.stringify({
+    planId: planBoth.planId,
+    part: 1,
+    summary: 'Kiểm tra chéo phía snippetId trong khối both.',
+    impact: 'Không được tự chuyển ref sang phía kia.',
+    findings: [
+      {
+        severity: 'high',
+        requirement: 1,
+        path: 'billing.ts',
+        side: 'current',
+        line: 4,
+        quote: 'return raw;',
+        snippetId: 'billing.ts::renewPlan#old:L2-L5',
+        nodeId: 'billing.ts::renewPlan',
+        title: 'side=current nhưng snippetId=#old',
+        why: 'Sai phía nguồn.',
+        fix: 'Loại bỏ.',
+        test: 'Test.',
+      },
+      {
+        severity: 'high',
+        requirement: 1,
+        path: 'billing.ts',
+        side: 'old',
+        line: 4,
+        quote: 'return raw;',
+        snippetId: 'billing.ts::renewPlan#current:L2-L5',
+        nodeId: 'billing.ts::renewPlan',
+        title: 'side=old nhưng snippetId=#current',
+        why: 'Sai phía nguồn.',
+        fix: 'Loại bỏ.',
+        test: 'Test.',
+      },
+    ],
+  });
+  const crossSideRefVerified = verifyPacketReview(crossSideRefReply, pktBoth, {
+    expectedPlanId: planBoth.planId,
+    expectedPart: 1,
+    allPackets: planBoth.packets,
+  });
+  assert.equal(crossSideRefVerified.valid, 0);
+  assert.equal(crossSideRefVerified.allRejected, true);
+  assert.equal(crossSideRefVerified.deliveryStatus, 'sent_no_valid_result');
+  assert.deepEqual(
+    crossSideRefVerified.rejectedDetails.map((d) => d.reason),
+    ['side_mismatch', 'side_mismatch'],
+  );
 
   const combinedBoth = combinePlannedReview(
     planBoth,
@@ -578,7 +949,7 @@ test('T2.1–T2.6 · verifies per-packet citations from files/context and reject
     { provider: 'openai', model: 'gpt-5.4-mini', task: rp.task },
   );
   const findingsOut = aiFindings(rp.direct, combinedBoth).filter((x) => Boolean(x.quote));
-  assert.equal(findingsOut.length, 2);
+  assert.equal(findingsOut.length, 5);
   assert.equal(findingsOut[0].citation, 'matched');
   assert.equal(findingsOut[0].reasoning, 'unverified');
   assert.equal(findingsOut[1].planId, planBoth.planId);
@@ -969,26 +1340,22 @@ test('T3.1–T3.5 · partial failures, malformed JSON, cancellation, total failu
   assert.ok(state2.items.some((x) => x.id === findingId && x.prior === true));
 });
 
-test('T4.1 · 4 adapters execute through runPlannedReview via mock fetcher with 0 real network calls', async (t) => {
+test('T4.1 · 4 adapters execute through runPlannedReview via mock fetcher and inspect wire bodies with 0 real network calls', async (t) => {
   const getRealFetch = installNoRealFetchGuard(t);
   const rp = roundingPair();
   const plan = planReview(rp.direct, rp.task, { changedPaths: ['pricing.ts'] });
   const pktReply = makeValidReplyForPacket(plan.packets[0]);
 
   const adapterCases = [
-    ['openai', '/v1/responses', { output: [{ content: [{ type: 'output_text', text: pktReply }] }] }],
-    ['anthropic', '/v1/messages', { content: [{ type: 'text', text: pktReply }] }],
-    [
-      'gemini',
-      '/v1beta/models/gemini-3.8-flash:generateContent',
-      { candidates: [{ content: { parts: [{ text: pktReply }] } }] },
-    ],
-    ['ollama', '/api/chat', { message: { content: pktReply } }],
+    ['openai', '/v1/responses'],
+    ['anthropic', '/v1/messages'],
+    ['gemini', '/v1beta/models/gemini-3.8-flash:generateContent'],
+    ['ollama', '/api/chat'],
   ];
 
-  for (const [provider, endpoint, payload] of adapterCases) {
+  for (const [provider, endpoint] of adapterCases) {
     const model = provider === 'gemini' ? 'gemini-3.8-flash' : 'mine-model';
-    const seenUrls = [];
+    const captured = [];
     const res = await runPlannedReview({
       report: rp.direct,
       task: rp.task,
@@ -998,24 +1365,38 @@ test('T4.1 · 4 adapters execute through runPlannedReview via mock fetcher with 
       model,
       timeoutMs: 1500,
       env: MOCK_ENV,
-      fetcher: async (url) => {
-        seenUrls.push(url);
-        return Response.json(payload);
+      fetcher: async (url, init) => {
+        captured.push({ url, body: init.body });
+        return Response.json(makeAdapterResponsePayload(provider, pktReply));
       },
     });
     assert.equal(res.runStatus, 'completed');
     assert.equal(res.provider, provider);
     assert.equal(res.model, model);
     assert.equal(res.issues.length, 1);
-    assert.equal(seenUrls.length, 1);
-    assert.ok(seenUrls[0].endsWith(endpoint));
+    assert.equal(captured.length, 1);
+    assert.ok(captured[0].url.endsWith(endpoint));
+    assert.equal(captured[0].body.includes(MOCK_ENV.OPENAI_API_KEY), false);
+    assert.equal(captured[0].body.includes(MOCK_ENV.ANTHROPIC_API_KEY), false);
+    assert.equal(captured[0].body.includes(MOCK_ENV.GEMINI_API_KEY), false);
+    assert.equal(captured[0].body.includes('manifest'), false);
+    const wirePacket = extractPacketFromWireBody(provider, captured[0].body);
+    assert.equal(Object.hasOwn(wirePacket, 'callers'), false);
+    assert.equal(Object.hasOwn(wirePacket, 'manifest'), false);
+    assert.deepEqual(Object.keys(wirePacket).sort(), [...ALLOWED_PACKET_KEYS].sort());
+    assert.deepEqual(wirePacket, plan.packets[0]);
   }
   assert.equal(getRealFetch(), 0);
 });
 
-test('T4.2 · payload diff before vs after revocation proves 0 revoked markers and 0/7 CANARIES even on retry', async (t) => {
-  installNoRealFetchGuard(t);
+test('T4.2 · real generate()+fetcher wire body diff before vs after revocation across 4 adapters proves 0 revoked markers and 0/7 CANARIES even on retry', async (t) => {
+  const getRealFetch = installNoRealFetchGuard(t);
   const leak = leakAndExclusion();
+  const canaryEnv = {
+    OPENAI_API_KEY: CANARIES.mockKey,
+    ANTHROPIC_API_KEY: CANARIES.mockKey,
+    GEMINI_API_KEY: CANARIES.mockKey,
+  };
   const pad = 'x'.repeat(250);
   const revokeCtxCode = [
     "import { calculateTotal } from './pricing';",
@@ -1095,74 +1476,112 @@ test('T4.2 · payload diff before vs after revocation proves 0 revoked markers a
   const planBefore = planReview(report, leak.task, selBefore, limits);
   assert.ok(planBefore.packets.length >= 2);
 
-  const beforePayloads = [];
-  const prevPartial = await runPlannedReview({
-    report,
-    task: leak.task,
-    selection: selBefore,
-    limits,
-    expectedPlanId: planBefore.planId,
-    provider: 'openai',
-    model: 'gpt-5.4-mini',
-    transport: async (_p, _m, pkt) => {
-      beforePayloads.push(JSON.stringify(pkt));
-      if (pkt.part === 2) throw new Error('timeout');
-      return makeValidReplyForPacket(pkt);
-    },
-  });
-  assert.equal(prevPartial.runStatus, 'partial');
-  const beforeJoined = beforePayloads.join('\n');
-  assert.equal(beforeJoined.includes('REVOKE_CTX_MARKER_504'), true);
-  assert.equal(beforeJoined.includes('REVOKE_FILE_MARKER_504'), true);
-  for (const canary of Object.values(CANARIES)) {
-    assert.equal(beforeJoined.includes(canary), false);
-  }
-
-  // Revoke approved.ts::approvedCaller and deselect secondary.ts
   const selAfter = {
     changedPaths: ['pricing.ts'],
     excludedPaths: [...leak.excludedPaths, 'secondary.ts'],
     approvedContexts: [],
     taskVersion: tv,
   };
-  const blockedRetry = await retryPlannedReview(prevPartial, {
-    report,
-    task: leak.task,
-    selection: selAfter,
-    limits,
-    provider: 'openai',
-    model: 'gpt-5.4-mini',
-    transport: async () => {
-      throw new Error('Must not send before reconfirmation');
-    },
-  });
-  assert.equal(blockedRetry.runStatus, 'blocked');
-  assert.equal(blockedRetry.blockReason, 'plan_changed_reconfirmation_required');
-  assert.notEqual(blockedRetry.nextPlan.planId, planBefore.planId);
 
-  const afterPayloads = [];
-  const afterConfirmed = await retryPlannedReview(prevPartial, {
-    report,
-    task: leak.task,
-    selection: selAfter,
-    limits,
-    expectedPlanId: blockedRetry.nextPlan.planId,
-    provider: 'openai',
-    model: 'gpt-5.4-mini',
-    transport: async (_p, _m, pkt) => {
-      afterPayloads.push(JSON.stringify(pkt));
-      return makeValidReplyForPacket(pkt);
-    },
-  });
-  assert.equal(afterConfirmed.runStatus, 'completed');
-  assert.ok(afterPayloads.length >= 1);
-  for (const payload of afterPayloads) {
-    assert.equal(payload.includes('REVOKE_CTX_MARKER_504'), false);
-    assert.equal(payload.includes('REVOKE_FILE_MARKER_504'), false);
+  for (const [provider, model] of [
+    ['openai', 'gpt-5.4-mini'],
+    ['anthropic', 'claude-sonnet-5-5'],
+    ['gemini', 'gemini-3.8-flash'],
+    ['ollama', 'qwen2.5-coder:7b'],
+  ]) {
+    const beforeBodies = [];
+    const prevPartial = await runPlannedReview({
+      report,
+      task: leak.task,
+      selection: selBefore,
+      limits,
+      expectedPlanId: planBefore.planId,
+      provider,
+      model,
+      env: canaryEnv,
+      fetcher: async (_url, init) => {
+        beforeBodies.push(init.body);
+        const pkt = extractPacketFromWireBody(provider, init.body);
+        if (pkt.part === 2) throw new Error('ETIMEDOUT');
+        return Response.json(makeAdapterResponsePayload(provider, makeValidReplyForPacket(pkt)));
+      },
+    });
+    assert.equal(prevPartial.runStatus, 'partial');
+    const beforeJoined = beforeBodies.join('\n');
+    assert.equal(beforeJoined.includes('REVOKE_CTX_MARKER_504'), true);
+    assert.equal(beforeJoined.includes('REVOKE_FILE_MARKER_504'), true);
     for (const canary of Object.values(CANARIES)) {
-      assert.equal(payload.includes(canary), false);
+      assert.equal(beforeJoined.includes(canary), false);
+    }
+
+    // Blocked retry without confirmation -> 0 fetcher calls
+    let blockedFetcherCalls = 0;
+    const blockedRetry = await retryPlannedReview(prevPartial, {
+      report,
+      task: leak.task,
+      selection: selAfter,
+      limits,
+      provider,
+      model,
+      env: canaryEnv,
+      fetcher: async () => {
+        blockedFetcherCalls++;
+        return Response.json({});
+      },
+    });
+    assert.equal(blockedRetry.runStatus, 'blocked');
+    assert.equal(blockedRetry.blockReason, 'plan_changed_reconfirmation_required');
+    assert.equal(blockedFetcherCalls, 0);
+    assert.notEqual(blockedRetry.nextPlan.planId, planBefore.planId);
+
+    // Retrying the blocked result without expectedPlanId must ALSO make 0 fetcher calls
+    const retryBlockedAgain = await retryPlannedReview(blockedRetry, {
+      report,
+      task: leak.task,
+      selection: selAfter,
+      limits,
+      provider,
+      model,
+      env: canaryEnv,
+      fetcher: async () => {
+        blockedFetcherCalls++;
+        return Response.json({});
+      },
+    });
+    assert.equal(retryBlockedAgain.runStatus, 'blocked');
+    assert.equal(retryBlockedAgain.blockReason, 'plan_confirmation_required');
+    assert.equal(blockedFetcherCalls, 0);
+
+    // Reconfirmed retry through real generate() + mock fetcher -> 0 revoked markers & 0/7 CANARIES in EVERY wire body
+    const afterBodies = [];
+    const afterConfirmed = await retryPlannedReview(prevPartial, {
+      report,
+      task: leak.task,
+      selection: selAfter,
+      limits,
+      expectedPlanId: blockedRetry.nextPlan.planId,
+      provider,
+      model,
+      env: canaryEnv,
+      fetcher: async (_url, init) => {
+        afterBodies.push(init.body);
+        const pkt = extractPacketFromWireBody(provider, init.body);
+        return Response.json(makeAdapterResponsePayload(provider, makeValidReplyForPacket(pkt)));
+      },
+    });
+    assert.equal(afterConfirmed.runStatus, 'completed');
+    assert.ok(afterBodies.length >= 1);
+    for (const rawBody of afterBodies) {
+      assert.equal(rawBody.includes('REVOKE_CTX_MARKER_504'), false);
+      assert.equal(rawBody.includes('REVOKE_FILE_MARKER_504'), false);
+      for (const canary of Object.values(CANARIES)) {
+        assert.equal(rawBody.includes(canary), false);
+      }
+      const wirePacket = extractPacketFromWireBody(provider, rawBody);
+      assert.deepEqual(Object.keys(wirePacket).sort(), [...ALLOWED_PACKET_KEYS].sort());
     }
   }
+  assert.equal(getRealFetch(), 0);
 });
 
 test('T4.3a & T4.3b · retry reuses Part 1 only for identical (planId, provider, model, packetHash) and blocks model/provider switch', async (t) => {
