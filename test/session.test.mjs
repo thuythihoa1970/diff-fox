@@ -703,6 +703,40 @@ test('TC4 (B13, A08, A13) · distinguishes verified vs readOnlyHistory vs fail-c
   rejExport.ai.rejected = 0;
   invalidPayloads.push(rejExport);
 
+  // Tampering packetPart or planId on a 2-packet verified session (keeping quote and packetHash intact) must fail closed.
+  const sTwo = createAiSessionState({ report, task, provider: 'openai', model: 'gpt-5.4-mini', limits: tightLimits });
+  sTwo.confirmCurrentPlan();
+  const twoRes = await sTwo.runApiReview({
+    transport: async (_p, _m, pkt) => makeReplyForPkt(pkt, { planId: sTwo.getState().plan.planId, part: pkt.part }),
+  });
+  assert.equal(twoRes.partOutcomes.length, 2);
+  assert.equal(twoRes.issues.length, 2);
+  const rTwo = reviewed(report);
+  replaceAI(rTwo.review, twoRes, report);
+  const twoExport = JSON.parse(JSON.stringify(portable(report, rTwo.review, assess(report, rTwo.rows, rTwo.review))));
+  assert.equal(importSession(twoExport).mode, 'verified');
+
+  const tamperedPacketPart = structuredClone(twoExport);
+  tamperedPacketPart.ai.partOutcomes[0].issues[0].packetPart = 2;
+  tamperedPacketPart.ai.issues[0].packetPart = 2;
+  invalidPayloads.push(tamperedPacketPart);
+
+  const tamperedIssuePlanId = structuredClone(twoExport);
+  const forgedPlanId = 'plan:sha256:9999999999999999';
+  tamperedIssuePlanId.ai.partOutcomes[0].issues[0].planId = forgedPlanId;
+  tamperedIssuePlanId.ai.issues[0].planId = forgedPlanId;
+  invalidPayloads.push(tamperedIssuePlanId);
+
+  const tamperedRedactedPart = structuredClone(redactedExport);
+  tamperedRedactedPart.ai.partOutcomes[0].issues[0].packetPart = 2;
+  tamperedRedactedPart.ai.issues[0].packetPart = 2;
+  invalidPayloads.push(tamperedRedactedPart);
+
+  const tamperedRedactedPlanId = structuredClone(redactedExport);
+  tamperedRedactedPlanId.ai.partOutcomes[0].issues[0].planId = forgedPlanId;
+  tamperedRedactedPlanId.ai.issues[0].planId = forgedPlanId;
+  invalidPayloads.push(tamperedRedactedPlanId);
+
   for (const badPayload of invalidPayloads) {
     assert.throws(
       () => importSession(badPayload),
@@ -1124,9 +1158,11 @@ test('TC7 · redacts revoked finding/notes (including non-CANARY strings) even a
   }
 });
 
-test('TC8 · CLI redacts secrets in task/model across both JSON and HTML outputs (with and without --ai)', async (t) => {
+test('TC8 · CLI redacts secrets in task/filenames/model across JSON and HTML (with and without --ai)', async (t) => {
   const taskSecret = 'sk-cli-task-secret-7788';
   const apiSecret = 'sk-cli-env-key-9911';
+  const filenameSecret = 'sk-filename-secret-5566';
+  const fileContentSecret = 'sk-filecontent-secret-7788';
   const cwd = mkdtempSync(join(tmpdir(), 'difffox-cli-redact-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const git = (...args) =>
@@ -1135,18 +1171,21 @@ test('TC8 · CLI redacts secrets in task/model across both JSON and HTML outputs
       encoding: 'utf8',
     });
   git('init', '-q', '-b', 'main');
+  mkdirSync(join(cwd, 'src'), { recursive: true });
   writeFileSync(join(cwd, 'a.ts'), 'export function fnA(x: number) { return x + 1; }\n');
+  writeFileSync(join(cwd, `src/${filenameSecret}.ts`), "export const cfg = 'old';\n");
   git('add', '.');
   git('commit', '-qm', 'base');
   git('checkout', '-qb', 'feature');
   writeFileSync(join(cwd, 'a.ts'), 'export function fnA(x: number) { return x + 10; }\n');
+  writeFileSync(join(cwd, `src/${filenameSecret}.ts`), `export const cfg = '${fileContentSecret}';\n`);
   git('add', '.');
   git('commit', '-qm', 'feature');
 
   const taskFile = join(cwd, 'task.md');
   writeFileSync(taskFile, `Kiểm tra fnA với token ${taskSecret}\n`);
 
-  // 1) Without --ai: JSON and HTML must redact secret from embedded model and stdout/stderr.
+  // 1) Without --ai: JSON and HTML must redact all secrets (including filename/content secrets in session.redactions & scope).
   const outNoAiJson = join(cwd, 'no-ai.json');
   const outNoAiHtml = join(cwd, 'no-ai.html');
   let outLog = '';
@@ -1171,17 +1210,26 @@ test('TC8 · CLI redacts secrets in task/model across both JSON and HTML outputs
   );
   const noAiJsonRaw = readFileSync(outNoAiJson, 'utf8');
   const noAiHtmlRaw = readFileSync(outNoAiHtml, 'utf8');
-  assert.equal(noAiJsonRaw.includes(taskSecret), false);
-  assert.equal(noAiHtmlRaw.includes(taskSecret), false);
-  assert.equal(outLog.includes(taskSecret), false);
-  assert.equal(errLog.includes(taskSecret), false);
+  for (const s of [taskSecret, apiSecret, filenameSecret, fileContentSecret]) {
+    assert.equal(noAiJsonRaw.includes(s), false);
+    assert.equal(noAiHtmlRaw.includes(s), false);
+    assert.equal(outLog.includes(s), false);
+    assert.equal(errLog.includes(s), false);
+  }
+  const noAiDoc = JSON.parse(noAiJsonRaw);
+  assert.ok(noAiDoc.session.redactions.some((r) => r.kind === 'secret_redaction' && String(r.path || '').includes('[REDACTED]')));
+  assert.equal(JSON.stringify(noAiDoc.session.redactions).includes(filenameSecret), false);
+  assert.equal(JSON.stringify(noAiDoc.session.scope).includes(filenameSecret), false);
   const htmlMatch1 = noAiHtmlRaw.match(/<script id="model" type="application\/json">([\s\S]*?)<\/script>/);
   assert.ok(htmlMatch1);
   const embeddedModel1 = JSON.parse(htmlMatch1[1].replace(/\\u003c/g, '<'));
   assert.ok(embeddedModel1.metadata.task.includes('[REDACTED]'));
+  assert.equal(JSON.stringify(embeddedModel1.session.redactions).includes(filenameSecret), false);
+  assert.equal(JSON.stringify(embeddedModel1.session.scope).includes(filenameSecret), false);
   assert.equal(importSession(embeddedModel1).mode, 'readOnlyHistory');
+  assert.equal(importSession(noAiDoc).mode, 'readOnlyHistory');
 
-  // 2) With --ai: JSON and HTML redact taskSecret & apiSecret, and CLI JSON imports cleanly as readOnlyHistory.
+  // 2) With --ai: JSON and HTML redact task/filename/content/API secrets, including session.redactions & scope.
   let prevJson = '';
   assert.equal(
     await runCli(['--repo', cwd, '--task', taskFile, '--preview-ai', '--format', 'json'], {
@@ -1230,10 +1278,15 @@ test('TC8 · CLI redacts secrets in task/model across both JSON and HTML outputs
   }
   const aiJsonRaw = readFileSync(outAiJson, 'utf8');
   const aiHtmlRaw = readFileSync(outAiHtml, 'utf8');
-  assert.equal(aiJsonRaw.includes(taskSecret), false);
-  assert.equal(aiJsonRaw.includes(apiSecret), false);
-  assert.equal(aiHtmlRaw.includes(taskSecret), false);
-  assert.equal(aiHtmlRaw.includes(apiSecret), false);
+  for (const s of [taskSecret, apiSecret, filenameSecret, fileContentSecret]) {
+    assert.equal(aiJsonRaw.includes(s), false);
+    assert.equal(aiHtmlRaw.includes(s), false);
+  }
+  const aiHtmlMatch = aiHtmlRaw.match(/<script id="model" type="application\/json">([\s\S]*?)<\/script>/);
+  assert.ok(aiHtmlMatch);
+  const embeddedAiModel = JSON.parse(aiHtmlMatch[1].replace(/\\u003c/g, '<'));
+  assert.equal(JSON.stringify(embeddedAiModel.session.redactions).includes(filenameSecret), false);
+  assert.equal(JSON.stringify(embeddedAiModel.session.scope).includes(filenameSecret), false);
   const importedCliAi = importSession(aiJsonRaw);
   assert.equal(importedCliAi.mode, 'readOnlyHistory');
   assert.equal(importedCliAi.retryReusable, false);

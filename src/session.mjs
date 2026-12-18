@@ -988,6 +988,7 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
       });
     }
     if (
+      redactSecrets(file.path, redactOpts) !== file.path ||
       (typeof file.old === 'string' && redactSecrets(file.old, redactOpts) !== file.old) ||
       (typeof file.current === 'string' && redactSecrets(file.current, redactOpts) !== file.current)
     ) {
@@ -1430,6 +1431,7 @@ export function sanitizeReportForOutput(model, opts = {}) {
       continue;
     }
     if (
+      redactSecrets(file.path, redactOpts) !== file.path ||
       (typeof file.old === 'string' && redactSecrets(file.old, redactOpts) !== file.old) ||
       (typeof file.current === 'string' && redactSecrets(file.current, redactOpts) !== file.current)
     ) {
@@ -1515,29 +1517,29 @@ export function sanitizeReportForOutput(model, opts = {}) {
     clean.ai = sanitizeAiForExport(clean.ai, effectiveScope, { ...redactOpts, redactions });
   }
 
-  const out = redactDeep(clean, redactOpts);
-  const uniqueRedactions = [];
+  const redactedEntries = [];
   const seen = new Set();
   for (const r of redactions) {
-    const k = JSON.stringify(r);
+    const redactedEntry = redactDeep(r, redactOpts);
+    const k = JSON.stringify(redactedEntry);
     if (!seen.has(k)) {
       seen.add(k);
-      uniqueRedactions.push(r);
+      redactedEntries.push(redactedEntry);
     }
   }
-  if (uniqueRedactions.length > 0 || out.session) {
-    out.session = {
+  if (redactedEntries.length > 0 || clean.session) {
+    clean.session = {
       sessionSchema: SESSION_SCHEMA,
-      exportedWithNotes: Boolean(out.session?.exportedWithNotes),
-      scope: out.session?.scope || {
-        dir: out.metadata?.dir || '',
+      exportedWithNotes: Boolean(clean.session?.exportedWithNotes),
+      scope: clean.session?.scope || {
+        dir: clean.metadata?.dir || '',
         excludedPaths: effectiveScope.excludedPaths,
         revokedPaths: effectiveScope.revokedPaths,
         revokedSnippetIds: effectiveScope.revokedSnippetIds,
         revokedSpans: effectiveScope.revokedSpans,
       },
-      redactions: uniqueRedactions,
-      decisions: out.session?.decisions || {
+      redactions: redactedEntries,
+      decisions: clean.session?.decisions || {
         results: {},
         findings: {},
         links: {},
@@ -1550,7 +1552,7 @@ export function sanitizeReportForOutput(model, opts = {}) {
       },
     };
   }
-  return out;
+  return redactDeep(clean, redactOpts);
 }
 
 // Verify a single citation against unredacted report files/nodes.
@@ -1835,8 +1837,17 @@ function issueComparisonKey(f) {
     f?.title ?? null,
     f?.severity ?? null,
     f?.requirement ?? null,
+    f?.why ?? null,
+    f?.fix ?? null,
+    f?.test ?? null,
+    f?.planId ?? null,
+    f?.packetPart ?? null,
+    f?.evidenceSource ?? null,
     f?.snippetId ?? null,
     f?.nodeId ?? null,
+    f?.sourceVersion ?? null,
+    f?.contentHash ?? null,
+    f?.span ? [f.span.startLine ?? null, f.span.endLine ?? null] : null,
   ]);
 }
 
@@ -2025,6 +2036,12 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
 
     for (const outcome of ai.partOutcomes) {
       for (const issue of outcome.issues || []) {
+        if (issue?.planId !== ai.planId || issue?.packetPart !== outcome.part) {
+          throw new SessionImportError(
+            'citation_tampered',
+            `Thông tin planId/packetPart của nhận xét ở gói ${outcome.part} không khớp.`,
+          );
+        }
         const res = verifyCitationAgainstModel(model, issue);
         if (!res.ok) {
           throw new SessionImportError(
@@ -2035,6 +2052,12 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
       }
     }
     for (const issue of ai.issues || []) {
+      if (issue?.planId !== ai.planId) {
+        throw new SessionImportError(
+          'citation_tampered',
+          'Thông tin planId của nhận xét trong ai.issues không khớp lượt chạy.',
+        );
+      }
       const res = verifyCitationAgainstModel(model, issue);
       if (!res.ok) {
         throw new SessionImportError(
@@ -2110,6 +2133,7 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
     }
   }
 
+  let verifiedPartOutcomes = ai.partOutcomes;
   if (rebuiltPlan.planStatus === 'ready' && !rebuiltPlan.blockedBeforeNetwork) {
     const sanitizedPackets = rebuiltPlan.packets.map((pkt) => sanitizeOutgoingPacket(pkt, rebuiltPlan.limits));
     const expectedHashes = sanitizedPackets.map((pkt) => packetHash(pkt));
@@ -2119,6 +2143,7 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
         'Số lượng gói partOutcomes không khớp kế hoạch.',
       );
     }
+    verifiedPartOutcomes = [];
     for (const outcome of ai.partOutcomes) {
       const idx = outcome.part - 1;
       const expectedHash = expectedHashes[idx];
@@ -2158,6 +2183,16 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
             `Trích dẫn ở gói ${outcome.part} không khớp mã nguồn của gói.`,
           );
         }
+        // Verify full finding provenance (planId, packetPart, evidence metadata) matches authoritative recheck.
+        for (let j = 0; j < recheck.issues.length; j++) {
+          if (issueComparisonKey(outcome.issues[j]) !== issueComparisonKey(recheck.issues[j])) {
+            throw new SessionImportError(
+              'citation_tampered',
+              `Nguồn gốc nhận xét (planId/packetPart/ngữ cảnh) ở gói ${outcome.part} bị sai lệch.`,
+            );
+          }
+        }
+        verifiedPartOutcomes.push({ ...outcome, issues: recheck.issues });
       } else if (
         outcome.packetHash !== null &&
         outcome.packetHash !== undefined &&
@@ -2167,11 +2202,13 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
           'packet_hash_mismatch',
           `packetHash ở gói ${outcome.part} không khớp dữ liệu nguồn.`,
         );
+      } else {
+        verifiedPartOutcomes.push(outcome);
       }
     }
   }
 
-  const recomputed = combinePlannedReview(rebuiltPlan, ai.partOutcomes, {
+  const recomputed = combinePlannedReview(rebuiltPlan, verifiedPartOutcomes, {
     provider: normProv,
     model: normMod,
     task,
@@ -2182,7 +2219,7 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
     blockReason: ai.blockReason ?? null,
   });
 
-  verifyAiMetricsIntegrity(ai, recomputed, ai.partOutcomes);
+  verifyAiMetricsIntegrity(ai, recomputed, verifiedPartOutcomes);
   verifyAiIssuesAndSummariesTwoWay(ai, recomputed.issues, recomputed.summaries);
 
   const outAi = structuredClone(ai);
@@ -2196,6 +2233,7 @@ export function verifyPlannedAiForModel(ai, model, task, opts = {}) {
   outAi.deliveryStatus = recomputed.deliveryStatus;
   outAi.allPacketsValid = recomputed.allPacketsValid;
   outAi.complete = recomputed.complete;
+  outAi.partOutcomes = structuredClone(verifiedPartOutcomes);
   outAi.issues = structuredClone(recomputed.issues);
   outAi.summaries = structuredClone(recomputed.summaries);
   return { ai: outAi, isLegacy: false, limits: limitsOut };
