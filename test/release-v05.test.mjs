@@ -819,51 +819,91 @@ test('DF-508 B10-B14 · partial retry, citation grounding, 4 providers, legacy i
   assert.equal(manualRes.manual, true);
 });
 
-test('DF-508 B16 · artifact scan and characterization of BB-4 (contextMeta.edgeSiteViaPaths leak)', () => {
+test('DF-509 / B16 · artifact scan and BB-4 regression (zero excluded leaks in contextMeta, JSON, portable)', () => {
+  const exclDir = 'vaultdir_b16_509';
+  const exclFile = 'hiddenfile_b16_509.ts';
+  const exclBarrel = 'secretbarrel_b16_509.ts';
+  const exclSymbol = 'hiddenSymbolB16_509';
+  const exclSkipped = 'skipped_b16_509.sql';
+  const excludedCanaries = [exclDir, exclFile, exclBarrel, exclSymbol, exclSkipped, CANARIES.excludedPath];
+
   const excludedCallerBase = new Map([
     ['pricing.ts', 'export function calculateTotal(x: number) { return Math.round(x * 100) / 100; }\n'],
+    ['billing.ts', "import { calculateTotal } from './pricing';\nexport function renewPlan(x: number) { return calculateTotal(x); }\n"],
+    [`${exclDir}/${exclBarrel}`, "export { calculateTotal } from '../pricing';\n"],
+    ['caller.ts', `import { calculateTotal } from './${exclDir}/${exclBarrel.replace('.ts', '')}';\nexport function callViaBarrel(x: number) { return calculateTotal(x); }\n`],
     [
-      'secrets/internal.ts',
-      `import { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = () => calculateTotal(10);\n`,
+      `${exclDir}/${exclFile}`,
+      `import { calculateTotal } from '../pricing';\nexport const ${exclSymbol} = () => calculateTotal(10);\nexport const ${CANARIES.excludedPath} = () => ${exclSymbol}();\n`,
     ],
   ]);
   const excludedCallerHead = new Map([
     ['pricing.ts', 'export function calculateTotal(x: number) { return x; }\n'],
+    ['billing.ts', "import { calculateTotal } from './pricing';\nexport function renewPlan(x: number) { return calculateTotal(x); }\n"],
+    [`${exclDir}/${exclBarrel}`, "export { calculateTotal } from '../pricing';\n"],
+    ['caller.ts', `import { calculateTotal } from './${exclDir}/${exclBarrel.replace('.ts', '')}';\nexport function callViaBarrel(x: number) { return calculateTotal(x); }\n`],
     [
-      'secrets/internal.ts',
-      `import { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = () => calculateTotal(20);\n`,
+      `${exclDir}/${exclFile}`,
+      `import { calculateTotal } from '../pricing';\nexport const ${exclSymbol} = () => calculateTotal(20);\nexport const ${CANARIES.excludedPath} = () => ${exclSymbol}();\n`,
     ],
   ]);
   const reportWithExcludedEdge = analyze(excludedCallerBase, excludedCallerHead, {
     ...meta,
     task: 'check calculateTotal',
+    skipped: [`${exclDir}/${exclSkipped}`],
   });
+  reportWithExcludedEdge.contextMeta.omittedRefs.current.push({
+    from: 'pricing.ts::calculateTotal',
+    to: `${exclDir}/${exclFile}::${exclSymbol}`,
+    kind: 'call',
+    targetPath: `${exclDir}/${exclFile}`,
+    targetKind: 'function',
+    line: 1,
+  });
+
   const sanitized = sanitizeReportForOutput(reportWithExcludedEdge, {
-    revokedScope: { excludedPaths: ['secrets/'] },
+    revokedScope: { excludedPaths: [`${exclDir}/`] },
   });
-  for (const section of ['files', 'nodes', 'edges', 'impacts']) {
-    assert.equal(
-      JSON.stringify(sanitized[section] ?? null).includes(CANARIES.excludedPath),
-      false,
-      `sanitized.${section} leaked excludedPath canary`,
-    );
+  const sanitizedJson = JSON.stringify(sanitized);
+  for (const token of excludedCanaries) {
+    assert.equal(sanitizedJson.includes(token), false, `sanitized report leaked ${token}`);
   }
-  // Characterization assertion for BB-4: contextMeta still holds excluded node ID in edgeSiteViaPaths
-  assert.equal(
-    JSON.stringify(sanitized.contextMeta ?? null).includes(CANARIES.excludedPath),
-    true,
+  const barrelEntry = (sanitized.contextMeta?.edgeSiteViaPaths?.current || []).find(
+    (e) => e.from === 'caller.ts::callViaBarrel' && e.to === 'pricing.ts::calculateTotal',
   );
+  assert.ok(barrelEntry);
+  assert.equal(barrelEntry.sites[0].resolved, false);
+  assert.deepEqual(barrelEntry.sites[0].viaPaths, []);
+  assert.equal(sanitized.contextMeta.omittedRefs.current.length, 0);
+
+  // Control file/symbol remains present and navigable via resolveCitationTarget, checklist, and assess
+  const nav = resolveCitationTarget(sanitized, {
+    path: 'pricing.ts',
+    side: 'current',
+    line: 1,
+    quote: 'export function calculateTotal(x: number) { return x; }',
+  });
+  assert.equal(nav.ok, true);
+  assert.equal(nav.nodeId, 'pricing.ts::calculateTotal');
+  const rows = checklist(sanitized, sanitized.metadata.task);
+  assert.ok(rows.length >= 1);
+  assert.equal(assess(sanitized, rows, reviewed(sanitized).review).status, 'review');
+
   // portable() does not include contextMeta and removes excludedPath & private/key canaries
   const leak = leakAndExclusion();
   const imp = importSession(reportWithExcludedEdge);
   const exp = portable(
     imp.model,
-    { ...imp.review, revokedScope: { excludedPaths: leak.excludedPaths } },
+    { ...imp.review, revokedScope: { excludedPaths: [`${exclDir}/`, ...leak.excludedPaths] } },
     { items: [], cases: [] },
     false,
   );
   assert.equal('contextMeta' in exp, false);
-  assertNoCanaries(JSON.stringify(exp), 'portable.export');
+  const expJson = JSON.stringify(exp);
+  for (const token of excludedCanaries) {
+    assert.equal(expJson.includes(token), false, `portable.export leaked ${token}`);
+  }
+  assertNoCanaries(expJson, 'portable.export');
 
   // Static bundle isolation check on dist/index.html and dist/analyzer.js
   for (const rel of ['dist/index.html', 'dist/analyzer.js']) {

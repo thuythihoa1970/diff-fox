@@ -14,7 +14,9 @@ import { checklist } from './review.mjs';
 import { packetHash, retryPlannedReview, runPlannedReview, sanitizeOutgoingPacket } from './run.mjs';
 import {
   FORBIDDEN_AI_EXPORT_KEYS,
+  formatSafeErrorByCode,
   sanitizeReportForOutput,
+  sanitizeSafeErrorCode,
 } from './session.mjs';
 import { redactSecrets } from './shared.mjs';
 
@@ -569,8 +571,9 @@ export function formatPreviewText(preview, { showPackets = false } = {}) {
   return lines.join('\n') + '\n';
 }
 
-function writeReportOutput(outPath, model, force, env = {}) {
-  const cleanModel = sanitizeReportForOutput(model, { env });
+function writeReportOutput(outPath, model, force, env = {}, excludedPaths = []) {
+  const revokedScope = Array.isArray(excludedPaths) && excludedPaths.length > 0 ? { excludedPaths } : undefined;
+  const cleanModel = sanitizeReportForOutput(model, { env, revokedScope });
   const json = JSON.stringify(cleanModel);
   const result = /\.html$/i.test(outPath)
     ? readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8').replace(
@@ -796,9 +799,22 @@ export async function runCli(argv, opts = {}) {
 
     const model = buildModel(snap);
 
+    const effectiveExcludedPaths = [
+      ...(Array.isArray(selectionData?.excludedPaths) ? selectionData.excludedPaths : []),
+      ...cliExcludes,
+    ];
+
     if (!provider && !isPreview) {
-      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env);
-      writeAssessSummary(stdout, stderr, outLabel, cleanModel, cleanModel.metadata.task, snap.skipped, env);
+      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env, effectiveExcludedPaths);
+      writeAssessSummary(
+        stdout,
+        stderr,
+        outLabel,
+        cleanModel,
+        cleanModel.metadata.task,
+        cleanModel.metadata.skipped || [],
+        env,
+      );
       return 0;
     }
 
@@ -898,8 +914,16 @@ export async function runCli(argv, opts = {}) {
 
     if (shouldWriteAiOutput(ai)) {
       model.ai = ai;
-      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env);
-      writeAssessSummary(stdout, stderr, outLabel, cleanModel, cleanModel.metadata.task, snap.skipped, env);
+      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env, effectiveExcludedPaths);
+      writeAssessSummary(
+        stdout,
+        stderr,
+        outLabel,
+        cleanModel,
+        cleanModel.metadata.task,
+        cleanModel.metadata.skipped || [],
+        env,
+      );
       if (exitCode !== 0) {
         const reasons =
           Array.isArray(ai.incompleteReasons) && ai.incompleteReasons.length
@@ -915,22 +939,46 @@ export async function runCli(argv, opts = {}) {
       return exitCode;
     }
 
+    const hasRestrictedScope =
+      effectiveExcludedPaths.length > 0 ||
+      Boolean(ai.selection?.excludedPaths?.length) ||
+      Boolean(ai.revokedMidRun) ||
+      Boolean(ai.liveStateUnavailable);
     const detail =
       ai.blockReason ||
       (ai.revokedMidRun ? 'revoked_mid_run' : '') ||
       (ai.liveStateUnavailable ? 'live_state_unavailable' : '') ||
       ai.deliveryStatus;
+    const safeDetail = hasRestrictedScope ? sanitizeSafeErrorCode(detail, 'provider_error') : detail;
     const nextHint = ai.nextPlan?.planId ? ` · confirm=${ai.nextPlan.planId}` : '';
     const errCodes = (ai.partOutcomes || [])
-      .map((p) => p.errorCode)
+      .map((p) =>
+        p?.errorCode
+          ? hasRestrictedScope
+            ? sanitizeSafeErrorCode(p.errorCode, 'provider_error')
+            : p.errorCode
+          : null,
+      )
       .filter(Boolean)
       .slice(0, 3)
       .join(',');
     const errHint = errCodes ? ` · codes=${errCodes}` : '';
-    const errMsg = (ai.partOutcomes || []).map((p) => p.error).find(Boolean);
+    const failedWithErr = (ai.partOutcomes || []).find((p) => Boolean(p?.error));
+    const errMsg = failedWithErr
+      ? hasRestrictedScope
+        ? formatSafeErrorByCode(
+            failedWithErr.errorCode || failedWithErr.deliveryStatus || safeDetail || 'provider_error',
+            'provider_error',
+          )
+        : failedWithErr.error
+      : ai.liveStateError
+        ? hasRestrictedScope
+          ? formatSafeErrorByCode('live_state_unavailable', 'live_state_unavailable')
+          : ai.liveStateError
+        : null;
     stderr(
       sanitizeCliText(
-        `DiffFox [${category}]: plan=${ai.planId} · runStatus=${ai.runStatus} · reason=${detail}${errHint}${nextHint}${errMsg ? ' · ' + errMsg : ''}\n`,
+        `DiffFox [${category}]: plan=${ai.planId} · runStatus=${ai.runStatus} · reason=${safeDetail}${errHint}${nextHint}${errMsg ? ' · ' + errMsg : ''}\n`,
         env,
       ),
     );

@@ -18,16 +18,18 @@ import {
 } from '../src/ai.mjs';
 import { runCli } from '../src/cli.mjs';
 import { computeTaskVersion, planReview } from '../src/plan.mjs';
+import { formatPromptForPacket } from '../src/run-core.mjs';
 import { checklist, markdown } from '../src/review.mjs';
 import {
+  SessionImportError,
   FORBIDDEN_AI_EXPORT_KEYS,
   FORBIDDEN_SESSION_KEYS,
-  SessionImportError,
   describeExportPayload,
   importSession,
   localReview,
   mergeRevokedScope,
   restoreIssues,
+  sanitizeReportForOutput,
   sessionKeys,
   portable,
 } from '../src/session.mjs';
@@ -1536,4 +1538,493 @@ test('TC9 · UI session export with secret in task reimports cleanly as readOnly
   forgedRedaction.metadata.task = 'Task changed without redaction marker';
   forgedRedaction.ai.task = forgedRedaction.metadata.task;
   assert.throws(() => importSession(forgedRedaction), SessionImportError);
+});
+
+test('DF-509 · redacts excluded dir/file/symbol/barrel/skipped across contextMeta, manifest, metadata, session, partial runs, round-trip, and manual prompt', async () => {
+  const exclDir = 'vaultdir_sess_509';
+  const exclFile = 'hiddenfile_sess_509.ts';
+  const exclBarrel = 'secretbarrel_sess_509.ts';
+  const exclSymbol = 'hiddenSymbolSess509';
+  const exclSkipped = 'skipped_sess_509.sql';
+  const exclPath = `${exclDir}/${exclFile}`;
+  const excludedTokens = [exclDir, exclFile, exclBarrel, exclSymbol, exclSkipped];
+  const assertNoExcluded = (value, label) => {
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    for (const tok of excludedTokens) {
+      assert.equal(text.includes(tok), false, `${label} leaked ${tok}`);
+    }
+  };
+
+  const task = 'Kiểm tra calculateTotal và renewPlan.';
+  const base = new Map([
+    ['pricing.ts', 'export function calculateTotal(x: number) {\n  return Math.round(x * 100) / 100;\n}\n'],
+    ['billing.ts', "import { calculateTotal } from './pricing';\nexport function renewPlan(x: number) {\n  return calculateTotal(x);\n}\n"],
+    [`${exclDir}/${exclBarrel}`, "export { calculateTotal } from '../pricing';\n"],
+    ['caller.ts', `import { calculateTotal } from './${exclDir}/${exclBarrel.replace('.ts', '')}';\nexport function callViaBarrel(x: number) {\n  return calculateTotal(x);\n}\n`],
+    [exclPath, `import { calculateTotal } from '../pricing';\nexport const ${exclSymbol} = () => {\n  return calculateTotal(10);\n};\n`],
+  ]);
+  const head = new Map([
+    ['pricing.ts', 'export function calculateTotal(x: number) {\n  return x * 1.08;\n}\n'],
+    ['billing.ts', "import { calculateTotal } from './pricing';\nexport function renewPlan(x: number) {\n  return calculateTotal(x);\n}\n"],
+    [`${exclDir}/${exclBarrel}`, "export { calculateTotal } from '../pricing';\n"],
+    ['caller.ts', `import { calculateTotal } from './${exclDir}/${exclBarrel.replace('.ts', '')}';\nexport function callViaBarrel(x: number) {\n  return calculateTotal(x);\n}\n`],
+    [exclPath, `import { calculateTotal } from '../pricing';\nexport const ${exclSymbol} = () => {\n  return calculateTotal(20);\n};\n`],
+  ]);
+
+  const report = analyze(base, head, {
+    ...meta,
+    task,
+    skipped: [`${exclDir}/${exclSkipped}`, 'docs/allowed.md'],
+    checks: [
+      { name: `test:${exclSymbol}`, status: 'failed', path: exclPath, line: 2, symbol: `${exclPath}::${exclSymbol}`, detail: `fail ${exclSymbol}`, suggestion: `fix ${exclFile}` },
+      { name: 'test:pricing', status: 'passed', path: 'pricing.ts', line: 1, symbol: 'pricing.ts::calculateTotal', detail: 'ok' },
+    ],
+    examples: {
+      [exclPath]: { path: exclPath, line: 2, value: exclSymbol },
+      'pricing.ts': { path: 'pricing.ts', line: 1, value: 'ok' },
+    },
+  });
+  report.stats.diagnostics.push({ path: exclPath, line: 1, side: 'current', text: `syntax ${exclSymbol}` });
+  report.stats.contracts.push({ path: exclPath, line: 1, owner: `${exclPath}::${exclSymbol}`, code: 2305, text: `contract ${exclSymbol}` });
+  report.contextMeta.omittedRefs.current.push({
+    from: 'pricing.ts::calculateTotal',
+    to: `${exclPath}::${exclSymbol}`,
+    kind: 'call',
+    targetPath: exclPath,
+    targetKind: 'function',
+    line: 1,
+  });
+
+  // 1. Manual prompt (formatPromptForPacket) with --exclude contains zero excluded tokens
+  const plan = planReview(report, task, {
+    changedPaths: ['pricing.ts', exclPath],
+    excludedPaths: [`${exclDir}/`],
+  });
+  for (const pkt of plan.packets) {
+    assertNoExcluded(formatPromptForPacket(pkt, plan.limits, { planId: plan.planId }), 'manualPrompt');
+  }
+
+  // 2. Partial AI run with excluded file preserves partial state & manifest.files count across sanitize + importSession
+  const sPartial = createAiSessionState({
+    report,
+    task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: { maxPacketChars: 900, maxPayloadBytes: 2000, maxRequests: 5 },
+  });
+  sPartial.toggleExcludedPath(`${exclDir}/`, true);
+  // Add a second changed file via custom two-file report with partial run
+  const twoBase = new Map([
+    ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 1; }\n`],
+    [exclPath, `export function ${exclSymbol}() { const pad = '${'b'.repeat(40)}'; return pad.length + 2; }\n`],
+  ]);
+  const twoHead = new Map([
+    ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 10; }\n`],
+    [exclPath, `export function ${exclSymbol}() { const pad = '${'b'.repeat(40)}'; return pad.length + 20; }\n`],
+  ]);
+  const twoReport = analyze(twoBase, twoHead, { ...meta, task: 'Check fnA.' });
+  const twoLimits = { maxPacketChars: 440, maxPayloadBytes: 1500, maxRequests: 5 };
+  const sTwoPartial = createAiSessionState({
+    report: twoReport,
+    task: 'Check fnA.',
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: twoLimits,
+  });
+  sTwoPartial.confirmCurrentPlan();
+  const partialRes = await sTwoPartial.runApiReview({
+    transport: async (_p, _m, pkt) => {
+      if (pkt.part === 2) throw new Error(`provider failed on ${exclPath}`);
+      return makeReplyForPkt(pkt, { planId: sTwoPartial.getState().plan.planId, part: pkt.part });
+    },
+  });
+  assert.equal(partialRes.runStatus, 'partial');
+  const partialWithExcluded = structuredClone(twoReport);
+  partialWithExcluded.ai = partialRes;
+  const origManifestFileCount = partialRes.manifest.files.length;
+  partialWithExcluded.ai.rejectedDetails.push({ path: exclPath, reason: 'invalid_field', line: 1 });
+  partialWithExcluded.ai.partOutcomes[1].rejectedDetails.push({ path: exclPath, reason: 'invalid_field', line: 1 });
+  const sanitizedPartial = sanitizeReportForOutput(partialWithExcluded, {
+    revokedScope: { excludedPaths: [`${exclDir}/`] },
+  });
+  assertNoExcluded(sanitizedPartial, 'sanitizedPartial');
+  assert.equal(sanitizedPartial.ai.manifest.files.length, origManifestFileCount);
+  assert.equal(sanitizedPartial.ai.runStatus, 'partial');
+  assert.deepEqual(sanitizedPartial.ai.completedParts, [1]);
+  assert.deepEqual(sanitizedPartial.ai.failedParts, [2]);
+  assert.equal(sanitizedPartial.ai.incompleteReasons.length > 0, true);
+  assert.equal(sanitizedPartial.ai.hasPartialScope, false);
+  const impPartial = importSession(sanitizedPartial);
+  assert.equal(impPartial.mode, 'readOnlyHistory');
+  assert.equal(impPartial.retryReusable, false);
+  assert.equal(impPartial.review.ai.runStatus, 'partial');
+
+  // 3. Full sanitizeReportForOutput on rich BB-4 report + round-trip import -> portable -> import (withNotes false & true)
+  const sanitized = sanitizeReportForOutput(report, {
+    revokedScope: { excludedPaths: [`${exclDir}/`] },
+  });
+  assertNoExcluded(sanitized, 'sanitizeReportForOutput');
+  assert.deepEqual(sanitized.metadata.skipped, ['docs/allowed.md']);
+  const barrelEntry = sanitized.contextMeta.edgeSiteViaPaths.current.find(
+    (e) => e.from === 'caller.ts::callViaBarrel' && e.to === 'pricing.ts::calculateTotal',
+  );
+  assert.ok(barrelEntry);
+  assert.equal(barrelEntry.sites[0].resolved, false);
+  assert.deepEqual(barrelEntry.sites[0].viaPaths, []);
+  assert.equal(sanitized.contextMeta.omittedRefs.current.length, 0);
+  assert.ok(sanitized.session.redactions.some((r) => r.kind === 'scope' && r.reason === 'revoked_scope'));
+
+  // Pre-export revocation with plaintext excludedPaths also strips private notes on excluded paths
+  const preRevReview = reviewed(report).review;
+  preRevReview.revokedScope = { excludedPaths: [`${exclDir}/`] };
+  preRevReview.notes.push({ location: `${exclPath}:2`, text: `private ${exclSymbol}` });
+  for (const withNotes of [false, true]) {
+    const expPre = JSON.parse(
+      JSON.stringify(
+        portable(report, preRevReview, assess(report, checklist(report, task), preRevReview), withNotes),
+      ),
+    );
+    assert.equal('contextMeta' in expPre, false);
+    assertNoExcluded(expPre, `portablePre(withNotes=${withNotes})`);
+  }
+
+  const imp1 = importSession(sanitized);
+  assert.equal(imp1.mode, 'readOnlyHistory');
+  assert.equal(imp1.retryReusable, false);
+  for (const withNotes of [false, true]) {
+    const exp1 = JSON.parse(
+      JSON.stringify(
+        portable(imp1.model, imp1.review, assess(imp1.model, checklist(imp1.model, imp1.review.task), imp1.review), withNotes),
+      ),
+    );
+    assert.equal('contextMeta' in exp1, false);
+    assertNoExcluded(exp1, `portable(withNotes=${withNotes})`);
+    const imp2 = importSession(exp1);
+    assert.equal(imp2.mode, 'readOnlyHistory');
+    assert.equal(imp2.retryReusable, false);
+    const exp2 = JSON.parse(
+      JSON.stringify(
+        portable(imp2.model, imp2.review, assess(imp2.model, checklist(imp2.model, imp2.review.task), imp2.review), withNotes),
+      ),
+    );
+    // Idempotency: scope/path/node tokens must NOT be double-hashed on re-export
+    assert.deepEqual(exp2.session.scope.excludedPaths, exp1.session.scope.excludedPaths);
+    assert.deepEqual(
+      exp2.files.map((f) => f.path),
+      exp1.files.map((f) => f.path),
+    );
+    assert.deepEqual(
+      exp2.nodes.map((n) => n.id),
+      exp1.nodes.map((n) => n.id),
+    );
+    assertNoExcluded(exp2, `reExport(withNotes=${withNotes})`);
+  }
+
+  // 4. Control without --exclude: contextMeta untouched, importSession returns verified & retryReusable: true
+  const controlReport = makeTwoFileReport('Kiểm tra hàm A và hàm B.');
+  const controlOrigMeta = structuredClone(controlReport.contextMeta);
+  const controlSanitized = sanitizeReportForOutput(controlReport);
+  assert.deepEqual(controlSanitized.contextMeta, controlOrigMeta);
+  const sControl = createAiSessionState({
+    report: controlReport,
+    task: 'Kiểm tra hàm A và hàm B.',
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+  sControl.confirmCurrentPlan();
+  const controlAi = await sControl.runApiReview({
+    transport: async (_p, _m, pkt) => makeReplyForPkt(pkt, { planId: sControl.getState().plan.planId, part: pkt.part }),
+  });
+  const revCtrl = reviewed(controlReport);
+  replaceAI(revCtrl.review, controlAi, controlReport);
+  const expCtrl = JSON.parse(
+    JSON.stringify(portable(controlReport, revCtrl.review, assess(controlReport, revCtrl.rows, revCtrl.review))),
+  );
+  const impCtrl = importSession(expCtrl);
+  assert.equal(impCtrl.mode, 'verified');
+  assert.equal(impCtrl.retryReusable, true);
+});
+
+test('DF-509 review 1 & 3 · safe error policy on bare filename/symbol/nodeId and strict prefix-colliding filenames', async () => {
+  // --- Review 1: bare filename, bare symbol, and full nodeId in partOutcomes[].error & liveStateError ---
+  const exclDir = 'vaultdir_err_509';
+  const exclFile = 'hiddenfile_err_509.ts';
+  const exclSym = 'hiddenSymbolErr509';
+  const exclPath = `${exclDir}/${exclFile}`;
+  const exclNodeId = `${exclPath}::${exclSym}`;
+  const errTokens = [exclDir, exclFile, exclSym, exclNodeId];
+  const assertNoErrTokens = (text, label) => {
+    const s = typeof text === 'string' ? text : JSON.stringify(text);
+    for (const tok of errTokens) {
+      assert.equal(s.includes(tok), false, `${label} leaked ${tok}`);
+    }
+  };
+
+  const errReport = analyze(
+    new Map([
+      ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 1; }\n`],
+      ['b.ts', `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 2; }\n`],
+      [exclPath, `export function ${exclSym}() { return 1; }\n`],
+    ]),
+    new Map([
+      ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 10; }\n`],
+      ['b.ts', `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 20; }\n`],
+      [exclPath, `export function ${exclSym}() { return 2; }\n`],
+    ]),
+    { ...meta, task: 'Check fnA and fnB.' },
+  );
+  const sErr = createAiSessionState({
+    report: errReport,
+    task: 'Check fnA and fnB.',
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: { maxPacketChars: 440, maxPayloadBytes: 1500, maxRequests: 5 },
+  });
+  sErr.toggleExcludedPath(`${exclDir}/`, true);
+  sErr.confirmCurrentPlan();
+  const errAi = await sErr.runApiReview({
+    transport: async (_p, _m, pkt) => {
+      if (pkt.part === 2) {
+        const e = new Error(`Failed reading ${exclFile} symbol ${exclSym} node ${exclNodeId}`);
+        e.code = 'provider_500';
+        throw e;
+      }
+      return makeReplyForPkt(pkt, { planId: sErr.getState().plan.planId, part: pkt.part });
+    },
+  });
+  errAi.liveStateError = `Live error on ${exclFile} ${exclSym} ${exclNodeId}`;
+  const fullErrReport = structuredClone(errReport);
+  fullErrReport.ai = errAi;
+
+  const sanitizedErr = sanitizeReportForOutput(fullErrReport, {
+    revokedScope: { excludedPaths: [`${exclDir}/`] },
+  });
+  assertNoErrTokens(sanitizedErr, 'sanitizedErr.json');
+  assert.equal(sanitizedErr.ai.runStatus, 'partial');
+  assert.deepEqual(sanitizedErr.ai.completedParts, [1]);
+  assert.deepEqual(sanitizedErr.ai.failedParts, [2]);
+  assert.equal(sanitizedErr.ai.partOutcomes.length, 2);
+  assert.equal(sanitizedErr.ai.partOutcomes[1].errorCode, 'provider_500');
+  assert.match(sanitizedErr.ai.partOutcomes[1].error, /provider_500/);
+  assert.match(sanitizedErr.ai.liveStateError, /live_state_unavailable/);
+
+  // Simulated HTML <script id="model"> embed & decode
+  const htmlTemplate = readFileSync(resolve('dist/index.html'), 'utf8');
+  const htmlOut = htmlTemplate.replace(
+    /<script id="model" type="application\/json">[\s\S]*?<\/script>/,
+    () =>
+      '<script id="model" type="application/json">' +
+      JSON.stringify(sanitizedErr).replace(/</g, '\\u003c') +
+      '</script>',
+  );
+  const m = htmlOut.match(/<script id="model" type="application\/json">([\s\S]*?)<\/script>/);
+  assert.ok(m);
+  const decoded = m[1].replace(/\\u003c/g, '<');
+  assertNoErrTokens(htmlOut, 'sanitizedErr.htmlRaw');
+  assertNoErrTokens(decoded, 'sanitizedErr.htmlDecoded');
+
+  // Round-trip portable -> importSession -> portable
+  const revErr = reviewed(errReport).review;
+  revErr.revokedScope = { excludedPaths: [`${exclDir}/`] };
+  replaceAI(revErr, errAi, errReport);
+  const expErr = JSON.parse(
+    JSON.stringify(portable(errReport, revErr, assess(errReport, checklist(errReport, 'Check fnA and fnB.'), revErr))),
+  );
+  assertNoErrTokens(expErr, 'portableErr');
+  const impErr = importSession(expErr);
+  assert.equal(impErr.mode, 'readOnlyHistory');
+  assert.equal(impErr.retryReusable, false);
+  const reExpErr = JSON.parse(
+    JSON.stringify(
+      portable(impErr.model, impErr.review, assess(impErr.model, checklist(impErr.model, impErr.review.task), impErr.review)),
+    ),
+  );
+  assertNoErrTokens(reExpErr, 'reExportErr');
+  assert.equal(reExpErr.ai.runStatus, 'partial');
+  assert.equal(reExpErr.ai.partOutcomes.length, 2);
+
+  // --- Review 3: real files starting with "redacted:path:" (including exact 16-hex shape) ---
+  const pfxFile1 = 'redacted:path:secret_prefix_509.ts';
+  const pfxDir = 'redacted:path:vault_509';
+  const pfxFile2 = `${pfxDir}/nested_prefix_509.ts`;
+  const pfxExactHex = 'redacted:path:0123456789abcdef';
+  const pfxAllowed = 'redacted:path:allowed_509.ts';
+  const pfxTokens = [
+    pfxFile1,
+    'prefixLeakSym509',
+    'prefixSecretBody509',
+    pfxFile2,
+    'nestedPrefixSym509',
+    'hexExactSym509',
+  ];
+  const assertNoPfxTokens = (text, label) => {
+    const s = typeof text === 'string' ? text : JSON.stringify(text);
+    for (const tok of pfxTokens) {
+      assert.equal(s.includes(tok), false, `${label} leaked ${tok}`);
+    }
+  };
+
+  const pfxReport = analyze(
+    new Map([
+      ['pricing.ts', 'export function calculateTotal(x: number) { return x; }\n'],
+      [pfxFile1, "export function prefixLeakSym509() { return 'prefixSecretBody509_old'; }\n"],
+      [pfxFile2, 'export function nestedPrefixSym509() { return 1; }\n'],
+      [pfxExactHex, 'export function hexExactSym509() { return 1; }\n'],
+      [pfxAllowed, 'export function allowedPrefixSym509() { return 1; }\n'],
+    ]),
+    new Map([
+      ['pricing.ts', 'export function calculateTotal(x: number) { return x * 2; }\n'],
+      [pfxFile1, "export function prefixLeakSym509() { return 'prefixSecretBody509_new'; }\n"],
+      [pfxFile2, 'export function nestedPrefixSym509() { return 2; }\n'],
+      [pfxExactHex, 'export function hexExactSym509() { return 2; }\n'],
+      [pfxAllowed, 'export function allowedPrefixSym509() { return 2; }\n'],
+    ]),
+    { ...meta, task: 'Check calculateTotal.' },
+  );
+  const pfxScope = { excludedPaths: [pfxFile1, `${pfxDir}/`, pfxExactHex] };
+  const pfxSanitized = sanitizeReportForOutput(pfxReport, { revokedScope: pfxScope });
+  assertNoPfxTokens(pfxSanitized.files, 'pfxSanitized.files');
+  assertNoPfxTokens(pfxSanitized.nodes, 'pfxSanitized.nodes');
+  assertNoPfxTokens(pfxSanitized, 'pfxSanitized.full');
+  assert.ok(pfxSanitized.files.some((f) => f.path === pfxAllowed));
+  assert.ok(pfxSanitized.nodes.some((n) => n.name === 'allowedPrefixSym509'));
+  assert.ok(pfxSanitized.files.some((f) => f.path === 'pricing.ts'));
+
+  // Round-trip stability: redacted tokens must NOT be double-hashed on re-export
+  const impPfx1 = importSession(pfxSanitized);
+  assert.equal(impPfx1.mode, 'readOnlyHistory');
+  assert.equal(impPfx1.retryReusable, false);
+  const expPfx1 = JSON.parse(
+    JSON.stringify(portable(impPfx1.model, impPfx1.review, assess(impPfx1.model, checklist(impPfx1.model, impPfx1.review.task), impPfx1.review))),
+  );
+  assertNoPfxTokens(expPfx1, 'expPfx1');
+  const impPfx2 = importSession(expPfx1);
+  const expPfx2 = JSON.parse(
+    JSON.stringify(portable(impPfx2.model, impPfx2.review, assess(impPfx2.model, checklist(impPfx2.model, impPfx2.review.task), impPfx2.review))),
+  );
+  assertNoPfxTokens(expPfx2, 'expPfx2');
+  assert.deepEqual(expPfx2.session.scope.excludedPaths, expPfx1.session.scope.excludedPaths);
+  assert.deepEqual(
+    expPfx2.files.map((f) => f.path),
+    expPfx1.files.map((f) => f.path),
+  );
+  assert.deepEqual(
+    expPfx2.nodes.map((n) => n.id),
+    expPfx1.nodes.map((n) => n.id),
+  );
+  assert.ok(expPfx2.files.some((f) => f.path === pfxAllowed));
+  assert.ok(expPfx2.nodes.some((n) => n.name === 'allowedPrefixSym509'));
+});
+
+test('DF-509 allowlist · custom err.code holding excluded filename or symbol with benign message is replaced by provider_error', async () => {
+  const exclDir = 'vaultdir_code_509';
+  const exclFile = 'hiddenfile_code_509.ts';
+  const exclSym = 'hiddenSymbolCode509';
+  const exclPath = `${exclDir}/${exclFile}`;
+  const assertNoCodeLeak = (value, label) => {
+    const s = typeof value === 'string' ? value : JSON.stringify(value);
+    for (const tok of [exclDir, exclFile, exclSym]) {
+      assert.equal(s.includes(tok), false, `${label} leaked ${tok}`);
+    }
+  };
+  const report = analyze(
+    new Map([
+      ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 1; }\n`],
+      ['b.ts', `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 2; }\n`],
+      [exclPath, `export function ${exclSym}() { return 1; }\n`],
+    ]),
+    new Map([
+      ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 10; }\n`],
+      ['b.ts', `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 20; }\n`],
+      [exclPath, `export function ${exclSym}() { return 2; }\n`],
+    ]),
+    { ...meta, task: 'Check fnA and fnB.' },
+  );
+  const htmlTemplate = readFileSync(resolve('dist/index.html'), 'utf8');
+
+  for (const [label, badCode] of [
+    ['filename', exclFile],
+    ['symbol', exclSym],
+  ]) {
+    const s = createAiSessionState({
+      report,
+      task: 'Check fnA and fnB.',
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      limits: { maxPacketChars: 440, maxPayloadBytes: 1500, maxRequests: 5 },
+    });
+    s.toggleExcludedPath(`${exclDir}/`, true);
+    s.confirmCurrentPlan();
+    const ai = await s.runApiReview({
+      transport: async (_p, _m, pkt) => {
+        if (pkt.part === 2) {
+          const e = new Error('Request failed');
+          e.code = badCode;
+          e.deliveryStatus = 'sent_no_valid_result';
+          throw e;
+        }
+        return makeReplyForPkt(pkt, { planId: s.getState().plan.planId, part: pkt.part });
+      },
+    });
+    const full = structuredClone(report);
+    full.ai = ai;
+    const sanitized = sanitizeReportForOutput(full, { revokedScope: { excludedPaths: [`${exclDir}/`] } });
+    assertNoCodeLeak(sanitized, `sanitized(${label})`);
+    assert.equal(sanitized.ai.runStatus, 'partial');
+    assert.equal(sanitized.ai.partOutcomes.length, 2);
+    assert.equal(sanitized.ai.partOutcomes[1].errorCode, 'provider_error');
+    assert.equal(sanitized.ai.sentDisclosure[1].errorCode, 'provider_error');
+    assert.match(sanitized.ai.partOutcomes[1].error, /provider_error/);
+
+    const html = htmlTemplate.replace(
+      /<script id="model" type="application\/json">[\s\S]*?<\/script>/,
+      () => '<script id="model" type="application/json">' + JSON.stringify(sanitized).replace(/</g, '\\u003c') + '</script>',
+    );
+    const m = html.match(/<script id="model" type="application\/json">([\s\S]*?)<\/script>/);
+    assert.ok(m);
+    assertNoCodeLeak(m[1].replace(/\\u003c/g, '<'), `htmlDecoded(${label})`);
+
+    const rev = reviewed(report).review;
+    rev.revokedScope = { excludedPaths: [`${exclDir}/`] };
+    replaceAI(rev, ai, report);
+    const exp = JSON.parse(JSON.stringify(portable(report, rev, assess(report, checklist(report, 'Check fnA and fnB.'), rev))));
+    assertNoCodeLeak(exp, `portable(${label})`);
+    const imp = importSession(exp);
+    assert.equal(imp.mode, 'readOnlyHistory');
+    assert.equal(imp.retryReusable, false);
+    const reExp = JSON.parse(JSON.stringify(portable(imp.model, imp.review, assess(imp.model, checklist(imp.model, imp.review.task), imp.review))));
+    assertNoCodeLeak(reExp, `reExport(${label})`);
+    assert.equal(reExp.ai.partOutcomes[1].errorCode, 'provider_error');
+    assert.equal(reExp.ai.sentDisclosure[1].errorCode, 'provider_error');
+  }
+
+  // Verify legitimate codes remain preserved
+  const sValid = createAiSessionState({
+    report,
+    task: 'Check fnA and fnB.',
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: { maxPacketChars: 440, maxPayloadBytes: 1500, maxRequests: 5 },
+  });
+  sValid.toggleExcludedPath(`${exclDir}/`, true);
+  sValid.confirmCurrentPlan();
+  const validCodes = ['http_500', 'provider_502', 'timeout'];
+  for (const vc of validCodes) {
+    const aiValid = await sValid.runApiReview({
+      transport: async (_p, _m, pkt) => {
+        if (pkt.part === 2) {
+          const e = new Error('Request failed');
+          e.code = vc;
+          e.deliveryStatus = vc === 'timeout' ? 'transport_unknown' : 'sent_no_valid_result';
+          throw e;
+        }
+        return makeReplyForPkt(pkt, { planId: sValid.getState().plan.planId, part: pkt.part });
+      },
+    });
+    const fullV = structuredClone(report);
+    fullV.ai = aiValid;
+    const sanitizedV = sanitizeReportForOutput(fullV, { revokedScope: { excludedPaths: [`${exclDir}/`] } });
+    assert.equal(sanitizedV.ai.partOutcomes[1].errorCode, vc);
+    assert.equal(sanitizedV.ai.sentDisclosure[1].errorCode, vc);
+  }
 });
