@@ -1744,3 +1744,174 @@ test('DF-509 · redacts excluded dir/file/symbol/barrel/skipped across contextMe
   assert.equal(impCtrl.mode, 'verified');
   assert.equal(impCtrl.retryReusable, true);
 });
+
+test('DF-509 review 1 & 3 · safe error policy on bare filename/symbol/nodeId and strict prefix-colliding filenames', async () => {
+  // --- Review 1: bare filename, bare symbol, and full nodeId in partOutcomes[].error & liveStateError ---
+  const exclDir = 'vaultdir_err_509';
+  const exclFile = 'hiddenfile_err_509.ts';
+  const exclSym = 'hiddenSymbolErr509';
+  const exclPath = `${exclDir}/${exclFile}`;
+  const exclNodeId = `${exclPath}::${exclSym}`;
+  const errTokens = [exclDir, exclFile, exclSym, exclNodeId];
+  const assertNoErrTokens = (text, label) => {
+    const s = typeof text === 'string' ? text : JSON.stringify(text);
+    for (const tok of errTokens) {
+      assert.equal(s.includes(tok), false, `${label} leaked ${tok}`);
+    }
+  };
+
+  const errReport = analyze(
+    new Map([
+      ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 1; }\n`],
+      ['b.ts', `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 2; }\n`],
+      [exclPath, `export function ${exclSym}() { return 1; }\n`],
+    ]),
+    new Map([
+      ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 10; }\n`],
+      ['b.ts', `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 20; }\n`],
+      [exclPath, `export function ${exclSym}() { return 2; }\n`],
+    ]),
+    { ...meta, task: 'Check fnA and fnB.' },
+  );
+  const sErr = createAiSessionState({
+    report: errReport,
+    task: 'Check fnA and fnB.',
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: { maxPacketChars: 440, maxPayloadBytes: 1500, maxRequests: 5 },
+  });
+  sErr.toggleExcludedPath(`${exclDir}/`, true);
+  sErr.confirmCurrentPlan();
+  const errAi = await sErr.runApiReview({
+    transport: async (_p, _m, pkt) => {
+      if (pkt.part === 2) {
+        const e = new Error(`Failed reading ${exclFile} symbol ${exclSym} node ${exclNodeId}`);
+        e.code = 'provider_500';
+        throw e;
+      }
+      return makeReplyForPkt(pkt, { planId: sErr.getState().plan.planId, part: pkt.part });
+    },
+  });
+  errAi.liveStateError = `Live error on ${exclFile} ${exclSym} ${exclNodeId}`;
+  const fullErrReport = structuredClone(errReport);
+  fullErrReport.ai = errAi;
+
+  const sanitizedErr = sanitizeReportForOutput(fullErrReport, {
+    revokedScope: { excludedPaths: [`${exclDir}/`] },
+  });
+  assertNoErrTokens(sanitizedErr, 'sanitizedErr.json');
+  assert.equal(sanitizedErr.ai.runStatus, 'partial');
+  assert.deepEqual(sanitizedErr.ai.completedParts, [1]);
+  assert.deepEqual(sanitizedErr.ai.failedParts, [2]);
+  assert.equal(sanitizedErr.ai.partOutcomes.length, 2);
+  assert.equal(sanitizedErr.ai.partOutcomes[1].errorCode, 'provider_500');
+  assert.match(sanitizedErr.ai.partOutcomes[1].error, /provider_500/);
+  assert.match(sanitizedErr.ai.liveStateError, /live_state_unavailable/);
+
+  // Simulated HTML <script id="model"> embed & decode
+  const htmlTemplate = readFileSync(resolve('dist/index.html'), 'utf8');
+  const htmlOut = htmlTemplate.replace(
+    /<script id="model" type="application\/json">[\s\S]*?<\/script>/,
+    () =>
+      '<script id="model" type="application/json">' +
+      JSON.stringify(sanitizedErr).replace(/</g, '\\u003c') +
+      '</script>',
+  );
+  const m = htmlOut.match(/<script id="model" type="application\/json">([\s\S]*?)<\/script>/);
+  assert.ok(m);
+  const decoded = m[1].replace(/\\u003c/g, '<');
+  assertNoErrTokens(htmlOut, 'sanitizedErr.htmlRaw');
+  assertNoErrTokens(decoded, 'sanitizedErr.htmlDecoded');
+
+  // Round-trip portable -> importSession -> portable
+  const revErr = reviewed(errReport).review;
+  revErr.revokedScope = { excludedPaths: [`${exclDir}/`] };
+  replaceAI(revErr, errAi, errReport);
+  const expErr = JSON.parse(
+    JSON.stringify(portable(errReport, revErr, assess(errReport, checklist(errReport, 'Check fnA and fnB.'), revErr))),
+  );
+  assertNoErrTokens(expErr, 'portableErr');
+  const impErr = importSession(expErr);
+  assert.equal(impErr.mode, 'readOnlyHistory');
+  assert.equal(impErr.retryReusable, false);
+  const reExpErr = JSON.parse(
+    JSON.stringify(
+      portable(impErr.model, impErr.review, assess(impErr.model, checklist(impErr.model, impErr.review.task), impErr.review)),
+    ),
+  );
+  assertNoErrTokens(reExpErr, 'reExportErr');
+  assert.equal(reExpErr.ai.runStatus, 'partial');
+  assert.equal(reExpErr.ai.partOutcomes.length, 2);
+
+  // --- Review 3: real files starting with "redacted:path:" (including exact 16-hex shape) ---
+  const pfxFile1 = 'redacted:path:secret_prefix_509.ts';
+  const pfxDir = 'redacted:path:vault_509';
+  const pfxFile2 = `${pfxDir}/nested_prefix_509.ts`;
+  const pfxExactHex = 'redacted:path:0123456789abcdef';
+  const pfxAllowed = 'redacted:path:allowed_509.ts';
+  const pfxTokens = [
+    pfxFile1,
+    'prefixLeakSym509',
+    'prefixSecretBody509',
+    pfxFile2,
+    'nestedPrefixSym509',
+    'hexExactSym509',
+  ];
+  const assertNoPfxTokens = (text, label) => {
+    const s = typeof text === 'string' ? text : JSON.stringify(text);
+    for (const tok of pfxTokens) {
+      assert.equal(s.includes(tok), false, `${label} leaked ${tok}`);
+    }
+  };
+
+  const pfxReport = analyze(
+    new Map([
+      ['pricing.ts', 'export function calculateTotal(x: number) { return x; }\n'],
+      [pfxFile1, "export function prefixLeakSym509() { return 'prefixSecretBody509_old'; }\n"],
+      [pfxFile2, 'export function nestedPrefixSym509() { return 1; }\n'],
+      [pfxExactHex, 'export function hexExactSym509() { return 1; }\n'],
+      [pfxAllowed, 'export function allowedPrefixSym509() { return 1; }\n'],
+    ]),
+    new Map([
+      ['pricing.ts', 'export function calculateTotal(x: number) { return x * 2; }\n'],
+      [pfxFile1, "export function prefixLeakSym509() { return 'prefixSecretBody509_new'; }\n"],
+      [pfxFile2, 'export function nestedPrefixSym509() { return 2; }\n'],
+      [pfxExactHex, 'export function hexExactSym509() { return 2; }\n'],
+      [pfxAllowed, 'export function allowedPrefixSym509() { return 2; }\n'],
+    ]),
+    { ...meta, task: 'Check calculateTotal.' },
+  );
+  const pfxScope = { excludedPaths: [pfxFile1, `${pfxDir}/`, pfxExactHex] };
+  const pfxSanitized = sanitizeReportForOutput(pfxReport, { revokedScope: pfxScope });
+  assertNoPfxTokens(pfxSanitized.files, 'pfxSanitized.files');
+  assertNoPfxTokens(pfxSanitized.nodes, 'pfxSanitized.nodes');
+  assertNoPfxTokens(pfxSanitized, 'pfxSanitized.full');
+  assert.ok(pfxSanitized.files.some((f) => f.path === pfxAllowed));
+  assert.ok(pfxSanitized.nodes.some((n) => n.name === 'allowedPrefixSym509'));
+  assert.ok(pfxSanitized.files.some((f) => f.path === 'pricing.ts'));
+
+  // Round-trip stability: redacted tokens must NOT be double-hashed on re-export
+  const impPfx1 = importSession(pfxSanitized);
+  assert.equal(impPfx1.mode, 'readOnlyHistory');
+  assert.equal(impPfx1.retryReusable, false);
+  const expPfx1 = JSON.parse(
+    JSON.stringify(portable(impPfx1.model, impPfx1.review, assess(impPfx1.model, checklist(impPfx1.model, impPfx1.review.task), impPfx1.review))),
+  );
+  assertNoPfxTokens(expPfx1, 'expPfx1');
+  const impPfx2 = importSession(expPfx1);
+  const expPfx2 = JSON.parse(
+    JSON.stringify(portable(impPfx2.model, impPfx2.review, assess(impPfx2.model, checklist(impPfx2.model, impPfx2.review.task), impPfx2.review))),
+  );
+  assertNoPfxTokens(expPfx2, 'expPfx2');
+  assert.deepEqual(expPfx2.session.scope.excludedPaths, expPfx1.session.scope.excludedPaths);
+  assert.deepEqual(
+    expPfx2.files.map((f) => f.path),
+    expPfx1.files.map((f) => f.path),
+  );
+  assert.deepEqual(
+    expPfx2.nodes.map((n) => n.id),
+    expPfx1.nodes.map((n) => n.id),
+  );
+  assert.ok(expPfx2.files.some((f) => f.path === pfxAllowed));
+  assert.ok(expPfx2.nodes.some((n) => n.name === 'allowedPrefixSym509'));
+});

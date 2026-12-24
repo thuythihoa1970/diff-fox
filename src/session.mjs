@@ -65,37 +65,92 @@ const REVOKED_BLOCKER_ACTION = 'Xác minh lại vấn đề ngoài tệp xuất 
 const REDACTED_PATH_PREFIX = 'redacted:path:';
 const REDACTED_SCOPE_PREFIX = 'redacted:scope:';
 const REDACTED_NODE_PREFIX = 'redacted:node:';
+const REDACTED_PATH_TOKEN_RE = /^redacted:path:[a-f0-9]{16}$/;
+const REDACTED_SCOPE_TOKEN_RE = /^redacted:scope:[a-f0-9]{16}$/;
+const REDACTED_NODE_TOKEN_RE = /^redacted:node:[a-f0-9]{16}$/;
+const SAFE_ERROR_CODE_RE = /^[a-z0-9_.-]{1,64}$/i;
 
-function redactPathToken(rawPath) {
+function isExactRedactedPathToken(val) {
+  return typeof val === 'string' && REDACTED_PATH_TOKEN_RE.test(val);
+}
+
+function isExactRedactedScopeToken(val) {
+  return typeof val === 'string' && REDACTED_SCOPE_TOKEN_RE.test(val);
+}
+
+function isExactRedactedNodeToken(val) {
+  return typeof val === 'string' && REDACTED_NODE_TOKEN_RE.test(val);
+}
+
+function redactPathToken(rawPath, { preserveExactToken = false } = {}) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return REDACTED_PATH_PREFIX + sha256Hex16('');
   const trimmed = rawPath.trim();
-  if (trimmed.startsWith(REDACTED_PATH_PREFIX)) return trimmed;
+  if (preserveExactToken && isExactRedactedPathToken(trimmed)) return trimmed;
   const norm = normalizeRelativePath(trimmed) || trimmed;
   return REDACTED_PATH_PREFIX + sha256Hex16(norm);
 }
 
-function redactScopeRuleToken(rawRule) {
+function redactScopeRuleToken(rawRule, { preserveExactToken = false } = {}) {
   if (typeof rawRule !== 'string' || !rawRule.trim()) return REDACTED_SCOPE_PREFIX + sha256Hex16('');
   const trimmed = rawRule.trim();
-  if (trimmed.startsWith(REDACTED_SCOPE_PREFIX)) return trimmed;
+  if (preserveExactToken && isExactRedactedScopeToken(trimmed)) return trimmed;
   const norm = normalizeRelativePath(trimmed) || trimmed;
   return REDACTED_SCOPE_PREFIX + sha256Hex16(norm);
 }
 
-function redactNodeIdToken(rawNodeId) {
+function redactNodeIdToken(rawNodeId, { preserveExactToken = false } = {}) {
   if (typeof rawNodeId !== 'string' || !rawNodeId.trim()) return REDACTED_NODE_PREFIX + sha256Hex16('');
   const trimmed = rawNodeId.trim();
-  if (trimmed.startsWith(REDACTED_NODE_PREFIX)) return trimmed;
+  if (preserveExactToken && isExactRedactedNodeToken(trimmed)) return trimmed;
   return REDACTED_NODE_PREFIX + sha256Hex16(trimmed);
 }
 
 function inferPathFromNodeId(id) {
   if (typeof id !== 'string' || !id) return null;
-  if (id.startsWith(REDACTED_NODE_PREFIX) || id.startsWith(REDACTED_PATH_PREFIX)) return null;
+  if (isExactRedactedNodeToken(id) || isExactRedactedPathToken(id)) return null;
   const cleaned = id.startsWith('excluded:') ? id.slice('excluded:'.length) : id;
   if (cleaned.includes('::')) return cleaned.split('::')[0];
   if (cleaned.includes('#')) return cleaned.split('#')[0];
   return null;
+}
+
+export function sanitizeSafeErrorCode(errorCode, fallbackCode = 'provider_error') {
+  const raw = typeof errorCode === 'string' && errorCode.trim() ? errorCode.trim() : fallbackCode;
+  return SAFE_ERROR_CODE_RE.test(raw) ? raw : fallbackCode;
+}
+
+export function formatSafeErrorByCode(errorCode, fallbackCode = 'provider_error') {
+  const safeCode = sanitizeSafeErrorCode(errorCode, fallbackCode);
+  return `Lỗi xử lý gói (${safeCode}; chi tiết lỗi đã lược để bảo vệ phạm vi loại trừ).`;
+}
+
+function collectPriorRedactedTokens(priorRedactions, priorScope, priorAi) {
+  const hasPriorScopeRedaction =
+    Array.isArray(priorRedactions) &&
+    priorRedactions.some((r) => r?.kind === 'scope' && r?.reason === 'revoked_scope');
+  const scopeTokens = new Set();
+  const pathTokens = new Set();
+  const nodeTokens = new Set();
+
+  if (hasPriorScopeRedaction || priorAi?.verificationMode === 'readOnlyHistory') {
+    for (const r of priorScope?.excludedPaths || []) {
+      if (isExactRedactedScopeToken(r)) scopeTokens.add(r);
+    }
+    for (const r of priorScope?.revokedPaths || []) {
+      if (isExactRedactedScopeToken(r)) scopeTokens.add(r);
+    }
+    for (const r of priorAi?.selection?.excludedPaths || []) {
+      if (isExactRedactedScopeToken(r)) scopeTokens.add(r);
+    }
+    for (const p of priorAi?.selection?.excludedChangedPaths || []) {
+      if (isExactRedactedPathToken(p)) pathTokens.add(p);
+    }
+  }
+  for (const r of Array.isArray(priorRedactions) ? priorRedactions : []) {
+    if (isExactRedactedPathToken(r?.path)) pathTokens.add(r.path);
+    if (isExactRedactedNodeToken(r?.nodeId)) nodeTokens.add(r.nodeId);
+  }
+  return { scopeTokens, pathTokens, nodeTokens };
 }
 
 function hasAnyRevokedScope(scope) {
@@ -149,7 +204,7 @@ function sanitizeRedactionEntry(entry, effectiveScope, redactedNodeIds) {
   return out;
 }
 
-function buildSanitizedExportedScope(dir, effectiveScope, redactedNodeIds, redactions) {
+function buildSanitizedExportedScope(dir, effectiveScope, redactedNodeIds, redactions, priorTokens = null) {
   if (
     Array.isArray(redactions) &&
     (effectiveScope.excludedPaths.length > 0 || effectiveScope.revokedPaths.length > 0)
@@ -158,8 +213,12 @@ function buildSanitizedExportedScope(dir, effectiveScope, redactedNodeIds, redac
   }
   return {
     dir: dir || '',
-    excludedPaths: effectiveScope.excludedPaths.map(redactScopeRuleToken),
-    revokedPaths: effectiveScope.revokedPaths.map(redactScopeRuleToken),
+    excludedPaths: effectiveScope.excludedPaths.map((r) =>
+      redactScopeRuleToken(r, { preserveExactToken: Boolean(priorTokens?.scopeTokens?.has(r)) }),
+    ),
+    revokedPaths: effectiveScope.revokedPaths.map((r) =>
+      redactScopeRuleToken(r, { preserveExactToken: Boolean(priorTokens?.scopeTokens?.has(r)) }),
+    ),
     revokedSnippetIds: effectiveScope.revokedSnippetIds.filter((sid) => !isSnippetIdInRevokedPath(sid, effectiveScope)),
     revokedSpans: effectiveScope.revokedSpans
       .filter((rs) => {
@@ -712,7 +771,10 @@ function sanitizeDisclosureList(list, redactOpts, scope, redactions) {
       providerDelivery: d.providerDelivery ?? d.deliveryStatus ?? 'unknown',
       deliveryStatus: d.deliveryStatus ?? 'unknown',
       localServerRejected: Boolean(d.localServerRejected),
-      errorCode: d.errorCode ?? null,
+      errorCode:
+        d.errorCode && hasAnyRevokedScope(scope)
+          ? sanitizeSafeErrorCode(d.errorCode, d.deliveryStatus || 'provider_error')
+          : d.errorCode ?? null,
     };
     if (d.id !== undefined) entry.id = d.id;
     if (Number.isSafeInteger(d.runToken)) entry.runToken = d.runToken;
@@ -784,46 +846,14 @@ function sanitizeIssueItem(issue, redactOpts) {
   );
 }
 
-function buildRevokedPathLiterals(ai, scope) {
-  const literals = new Set();
-  const addLit = (p) => {
-    if (typeof p !== 'string') return;
-    const norm = normalizeRelativePath(p.trim());
-    if (!norm || norm.startsWith(REDACTED_PATH_PREFIX) || norm.startsWith(REDACTED_SCOPE_PREFIX)) return;
-    if (norm.length >= 2) literals.add(norm);
-    const noTrail = norm.replace(/\/+$/, '');
-    if (noTrail.length >= 2) literals.add(noTrail);
-  };
-  for (const p of scope.excludedPaths) addLit(p);
-  for (const p of scope.revokedPaths) addLit(p);
-  for (const f of ai?.manifest?.files || []) {
-    if (f?.path && isPathInRevokedScope(f.path, scope)) addLit(f.path);
-  }
-  for (const d of ai?.sentDisclosure || []) {
-    for (const f of d?.files || []) {
-      if (f?.path && isPathInRevokedScope(f.path, scope)) addLit(f.path);
-    }
-  }
-  for (const ex of ai?.manifest?.excluded || []) {
-    if (ex?.path) addLit(ex.path);
-  }
-  return [...literals].sort((a, b) => b.length - a.length);
-}
-
-function redactRevokedPathsInText(text, revokedLiterals, redactOpts) {
-  if (typeof text !== 'string' || !text) return text;
-  let out = redactSecrets(text, redactOpts);
-  for (const lit of revokedLiterals) {
-    out = out.split(lit).join('[REDACTED_PATH]');
-  }
-  return out;
-}
-
 // Strictly allowlist and redact AI state before exporting to JSON or CLI output.
 export function sanitizeAiForExport(ai, revokedScope = null, opts = {}) {
   if (!ai || typeof ai !== 'object') return undefined;
   const scope = collectEffectiveRevokedScope({ ai }, revokedScope);
-  const revokedLiterals = hasAnyRevokedScope(scope) ? buildRevokedPathLiterals(ai, scope) : [];
+  const priorTokens =
+    opts.priorTokens || collectPriorRedactedTokens(opts.priorRedactions, null, ai);
+  const useSafeErrorPolicy =
+    hasAnyRevokedScope(scope) || Boolean(ai.revokedMidRun) || Boolean(ai.liveStateUnavailable);
   const redactOpts = {
     env: opts.env || null,
     secretEnvOnly: true,
@@ -923,6 +953,11 @@ export function sanitizeAiForExport(ai, revokedScope = null, opts = {}) {
               ),
           )
           .map((f) => sanitizeIssueItem(f, redactOpts));
+    const safeErrorCode = o.errorCode
+      ? useSafeErrorPolicy
+        ? sanitizeSafeErrorCode(o.errorCode, o.deliveryStatus || 'provider_error')
+        : o.errorCode
+      : null;
     return {
       part: o.part,
       total: o.total,
@@ -939,8 +974,12 @@ export function sanitizeAiForExport(ai, revokedScope = null, opts = {}) {
       summary: stripPart ? '' : redactSecrets(o.summary || '', redactOpts),
       impact: stripPart ? '' : redactSecrets(o.impact || '', redactOpts),
       issues: filteredIssues,
-      error: o.error ? redactRevokedPathsInText(o.error, revokedLiterals, redactOpts) : null,
-      errorCode: o.errorCode ?? null,
+      error: o.error
+        ? useSafeErrorPolicy
+          ? formatSafeErrorByCode(safeErrorCode || o.deliveryStatus || 'provider_error')
+          : redactSecrets(o.error, redactOpts)
+        : null,
+      errorCode: safeErrorCode,
       reused: Boolean(o.reused),
       stalePlan: Boolean(o.stalePlan),
       partMismatch: Boolean(o.partMismatch),
@@ -968,10 +1007,14 @@ export function sanitizeAiForExport(ai, revokedScope = null, opts = {}) {
           ? rawSelection.deselectedChangedPaths.filter((p) => !isPathInRevokedScope(p, scope))
           : [],
         excludedPaths: Array.isArray(rawSelection.excludedPaths)
-          ? rawSelection.excludedPaths.map(redactScopeRuleToken)
+          ? rawSelection.excludedPaths.map((r) =>
+              redactScopeRuleToken(r, { preserveExactToken: Boolean(priorTokens.scopeTokens.has(r)) }),
+            )
           : [],
         excludedChangedPaths: Array.isArray(rawSelection.excludedChangedPaths)
-          ? rawSelection.excludedChangedPaths.map(redactPathToken)
+          ? rawSelection.excludedChangedPaths.map((p) =>
+              redactPathToken(p, { preserveExactToken: Boolean(priorTokens.pathTokens.has(p)) }),
+            )
           : [],
         taskVersion: rawSelection.taskVersion ?? null,
         requestedTaskVersion: rawSelection.requestedTaskVersion ?? null,
@@ -1006,7 +1049,11 @@ export function sanitizeAiForExport(ai, revokedScope = null, opts = {}) {
     deliveryStatus: ai.deliveryStatus,
     revokedMidRun: Boolean(ai.revokedMidRun),
     liveStateUnavailable: Boolean(ai.liveStateUnavailable),
-    liveStateError: ai.liveStateError ? redactRevokedPathsInText(ai.liveStateError, revokedLiterals, redactOpts) : null,
+    liveStateError: ai.liveStateError
+      ? useSafeErrorPolicy
+        ? formatSafeErrorByCode('live_state_unavailable', 'live_state_unavailable')
+        : redactSecrets(ai.liveStateError, redactOpts)
+      : null,
     rejectedDetails: sanitizeRejectedDetails(ai.rejectedDetails, scope, redactOpts),
     partOutcomes,
     completedParts: Array.isArray(ai.completedParts) ? [...ai.completedParts] : [],
@@ -1201,11 +1248,16 @@ export function describeExportPayload(model, review, advice, withNotes = false, 
   };
 }
 
-function sanitizeModelCore(target, effectiveScope, redactOpts, redactions, { includeSpans = false } = {}) {
-  // 1. Redact revoked files and spans in files[].
+function sanitizeModelCore(
+  target,
+  effectiveScope,
+  redactOpts,
+  redactions,
+  { includeSpans = false, priorTokens = null } = {},
+) {
+  // 1. Redact revoked files and spans in files[]. Check excluded scope BEFORE recognizing prior tokens.
   for (const file of target.files || []) {
     if (!file || typeof file.path !== 'string') continue;
-    if (file.path.startsWith(REDACTED_PATH_PREFIX)) continue;
     if (isPathInRevokedScope(file.path, effectiveScope)) {
       const anonPath = redactPathToken(file.path);
       const hadContent = Boolean(file.old || file.current);
@@ -1215,6 +1267,14 @@ function sanitizeModelCore(target, effectiveScope, redactOpts, redactions, { inc
       if (includeSpans || hadContent) {
         redactions.push({ kind: 'file', path: anonPath, reason: 'revoked_scope' });
       }
+      continue;
+    }
+    if (
+      isExactRedactedPathToken(file.path) &&
+      !file.old &&
+      !file.current &&
+      priorTokens?.pathTokens?.has(file.path)
+    ) {
       continue;
     }
     if (includeSpans) {
@@ -1247,15 +1307,22 @@ function sanitizeModelCore(target, effectiveScope, redactOpts, redactions, { inc
   }
 
   // 2. Redact revoked nodes, steps, and call examples in nodes[], remapping node IDs safely.
+  // Check excluded scope BEFORE recognizing prior redacted tokens so real prefix-colliding files are redacted.
   const redactedNodeIds = new Map();
   const revokedNodeNewIds = new Set();
   for (const node of target.nodes || []) {
     if (!node || typeof node.path !== 'string') continue;
-    if (node.id?.startsWith(REDACTED_NODE_PREFIX) || node.path.startsWith(REDACTED_PATH_PREFIX)) {
+    const wholeRevoked = isPathInRevokedScope(node.path, effectiveScope);
+    if (
+      !wholeRevoked &&
+      isExactRedactedNodeToken(node.id) &&
+      isExactRedactedPathToken(node.path) &&
+      node.name === '[REDACTED]' &&
+      priorTokens?.nodeTokens?.has(node.id)
+    ) {
       revokedNodeNewIds.add(node.id);
       continue;
     }
-    const wholeRevoked = isPathInRevokedScope(node.path, effectiveScope);
     let effectiveNodeId = node.id;
     let anonPath = node.path;
     if (wholeRevoked) {
@@ -1480,18 +1547,20 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
   }
 
   const origNodesById = new Map((model.nodes || []).map((n) => [n.id, n]));
+  const priorTokens = collectPriorRedactedTokens(priorRedactions, review?.revokedScope, review?.ai);
   const { redactedNodeIds, revokedNodeNewIds, nodesById } = sanitizeModelCore(
     cloned,
     effectiveScope,
     redactOpts,
     redactions,
-    { includeSpans: true },
+    { includeSpans: true, priorTokens },
   );
 
   // 6. Sanitize AI block with allowlist & secret redaction.
   const sanitizedAi = sanitizeAiForExport(review.ai, effectiveScope, {
     ...redactOpts,
     redactions,
+    priorTokens,
   });
 
   // 7. Preserve blockers neutrally and strip notes/details in revoked scope (even when withNotes=true).
@@ -1670,6 +1739,7 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
     effectiveScope,
     redactedNodeIds,
     redactions,
+    priorTokens,
   );
 
   let sharedNotes;
@@ -1785,12 +1855,13 @@ export function sanitizeReportForOutput(model, opts = {}) {
     redactions.push({ kind: 'secret_redaction', field: 'metadata.task', reason: 'secret_redacted' });
   }
 
+  const priorTokens = collectPriorRedactedTokens(redactions, clean.session?.scope, clean.ai);
   const { redactedNodeIds, revokedNodeNewIds } = sanitizeModelCore(
     clean,
     effectiveScope,
     redactOpts,
     redactions,
-    { includeSpans: false },
+    { includeSpans: false, priorTokens },
   );
 
   if (isPlainObject(clean.contextMeta)) {
@@ -1804,7 +1875,7 @@ export function sanitizeReportForOutput(model, opts = {}) {
   }
 
   if (clean.ai) {
-    clean.ai = sanitizeAiForExport(clean.ai, effectiveScope, { ...redactOpts, redactions });
+    clean.ai = sanitizeAiForExport(clean.ai, effectiveScope, { ...redactOpts, redactions, priorTokens });
   }
 
   const exportedScope = buildSanitizedExportedScope(
@@ -1812,6 +1883,7 @@ export function sanitizeReportForOutput(model, opts = {}) {
     effectiveScope,
     redactedNodeIds,
     redactions,
+    priorTokens,
   );
 
   const redactedEntries = [];

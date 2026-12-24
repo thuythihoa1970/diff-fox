@@ -14,7 +14,9 @@ import { checklist } from './review.mjs';
 import { packetHash, retryPlannedReview, runPlannedReview, sanitizeOutgoingPacket } from './run.mjs';
 import {
   FORBIDDEN_AI_EXPORT_KEYS,
+  formatSafeErrorByCode,
   sanitizeReportForOutput,
+  sanitizeSafeErrorCode,
 } from './session.mjs';
 import { redactSecrets } from './shared.mjs';
 
@@ -937,6 +939,11 @@ export async function runCli(argv, opts = {}) {
       return exitCode;
     }
 
+    const hasRestrictedScope =
+      effectiveExcludedPaths.length > 0 ||
+      Boolean(ai.selection?.excludedPaths?.length) ||
+      Boolean(ai.revokedMidRun) ||
+      Boolean(ai.liveStateUnavailable);
     const detail =
       ai.blockReason ||
       (ai.revokedMidRun ? 'revoked_mid_run' : '') ||
@@ -944,12 +951,29 @@ export async function runCli(argv, opts = {}) {
       ai.deliveryStatus;
     const nextHint = ai.nextPlan?.planId ? ` · confirm=${ai.nextPlan.planId}` : '';
     const errCodes = (ai.partOutcomes || [])
-      .map((p) => p.errorCode)
+      .map((p) =>
+        p?.errorCode
+          ? hasRestrictedScope
+            ? sanitizeSafeErrorCode(p.errorCode, p.deliveryStatus || 'provider_error')
+            : p.errorCode
+          : null,
+      )
       .filter(Boolean)
       .slice(0, 3)
       .join(',');
     const errHint = errCodes ? ` · codes=${errCodes}` : '';
-    const errMsg = (ai.partOutcomes || []).map((p) => p.error).find(Boolean);
+    const failedWithErr = (ai.partOutcomes || []).find((p) => Boolean(p?.error));
+    const errMsg = failedWithErr
+      ? hasRestrictedScope
+        ? formatSafeErrorByCode(
+            failedWithErr.errorCode || failedWithErr.deliveryStatus || detail || 'provider_error',
+          )
+        : failedWithErr.error
+      : ai.liveStateError
+        ? hasRestrictedScope
+          ? formatSafeErrorByCode('live_state_unavailable', 'live_state_unavailable')
+          : ai.liveStateError
+        : null;
     stderr(
       sanitizeCliText(
         `DiffFox [${category}]: plan=${ai.planId} · runStatus=${ai.runStatus} · reason=${detail}${errHint}${nextHint}${errMsg ? ' · ' + errMsg : ''}\n`,
