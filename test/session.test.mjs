@@ -1915,3 +1915,116 @@ test('DF-509 review 1 & 3 · safe error policy on bare filename/symbol/nodeId an
   assert.ok(expPfx2.files.some((f) => f.path === pfxAllowed));
   assert.ok(expPfx2.nodes.some((n) => n.name === 'allowedPrefixSym509'));
 });
+
+test('DF-509 allowlist · custom err.code holding excluded filename or symbol with benign message is replaced by provider_error', async () => {
+  const exclDir = 'vaultdir_code_509';
+  const exclFile = 'hiddenfile_code_509.ts';
+  const exclSym = 'hiddenSymbolCode509';
+  const exclPath = `${exclDir}/${exclFile}`;
+  const assertNoCodeLeak = (value, label) => {
+    const s = typeof value === 'string' ? value : JSON.stringify(value);
+    for (const tok of [exclDir, exclFile, exclSym]) {
+      assert.equal(s.includes(tok), false, `${label} leaked ${tok}`);
+    }
+  };
+  const report = analyze(
+    new Map([
+      ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 1; }\n`],
+      ['b.ts', `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 2; }\n`],
+      [exclPath, `export function ${exclSym}() { return 1; }\n`],
+    ]),
+    new Map([
+      ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 10; }\n`],
+      ['b.ts', `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 20; }\n`],
+      [exclPath, `export function ${exclSym}() { return 2; }\n`],
+    ]),
+    { ...meta, task: 'Check fnA and fnB.' },
+  );
+  const htmlTemplate = readFileSync(resolve('dist/index.html'), 'utf8');
+
+  for (const [label, badCode] of [
+    ['filename', exclFile],
+    ['symbol', exclSym],
+  ]) {
+    const s = createAiSessionState({
+      report,
+      task: 'Check fnA and fnB.',
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      limits: { maxPacketChars: 440, maxPayloadBytes: 1500, maxRequests: 5 },
+    });
+    s.toggleExcludedPath(`${exclDir}/`, true);
+    s.confirmCurrentPlan();
+    const ai = await s.runApiReview({
+      transport: async (_p, _m, pkt) => {
+        if (pkt.part === 2) {
+          const e = new Error('Request failed');
+          e.code = badCode;
+          e.deliveryStatus = 'sent_no_valid_result';
+          throw e;
+        }
+        return makeReplyForPkt(pkt, { planId: s.getState().plan.planId, part: pkt.part });
+      },
+    });
+    const full = structuredClone(report);
+    full.ai = ai;
+    const sanitized = sanitizeReportForOutput(full, { revokedScope: { excludedPaths: [`${exclDir}/`] } });
+    assertNoCodeLeak(sanitized, `sanitized(${label})`);
+    assert.equal(sanitized.ai.runStatus, 'partial');
+    assert.equal(sanitized.ai.partOutcomes.length, 2);
+    assert.equal(sanitized.ai.partOutcomes[1].errorCode, 'provider_error');
+    assert.equal(sanitized.ai.sentDisclosure[1].errorCode, 'provider_error');
+    assert.match(sanitized.ai.partOutcomes[1].error, /provider_error/);
+
+    const html = htmlTemplate.replace(
+      /<script id="model" type="application\/json">[\s\S]*?<\/script>/,
+      () => '<script id="model" type="application/json">' + JSON.stringify(sanitized).replace(/</g, '\\u003c') + '</script>',
+    );
+    const m = html.match(/<script id="model" type="application\/json">([\s\S]*?)<\/script>/);
+    assert.ok(m);
+    assertNoCodeLeak(m[1].replace(/\\u003c/g, '<'), `htmlDecoded(${label})`);
+
+    const rev = reviewed(report).review;
+    rev.revokedScope = { excludedPaths: [`${exclDir}/`] };
+    replaceAI(rev, ai, report);
+    const exp = JSON.parse(JSON.stringify(portable(report, rev, assess(report, checklist(report, 'Check fnA and fnB.'), rev))));
+    assertNoCodeLeak(exp, `portable(${label})`);
+    const imp = importSession(exp);
+    assert.equal(imp.mode, 'readOnlyHistory');
+    assert.equal(imp.retryReusable, false);
+    const reExp = JSON.parse(JSON.stringify(portable(imp.model, imp.review, assess(imp.model, checklist(imp.model, imp.review.task), imp.review))));
+    assertNoCodeLeak(reExp, `reExport(${label})`);
+    assert.equal(reExp.ai.partOutcomes[1].errorCode, 'provider_error');
+    assert.equal(reExp.ai.sentDisclosure[1].errorCode, 'provider_error');
+  }
+
+  // Verify legitimate codes remain preserved
+  const sValid = createAiSessionState({
+    report,
+    task: 'Check fnA and fnB.',
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: { maxPacketChars: 440, maxPayloadBytes: 1500, maxRequests: 5 },
+  });
+  sValid.toggleExcludedPath(`${exclDir}/`, true);
+  sValid.confirmCurrentPlan();
+  const validCodes = ['http_500', 'provider_502', 'timeout'];
+  for (const vc of validCodes) {
+    const aiValid = await sValid.runApiReview({
+      transport: async (_p, _m, pkt) => {
+        if (pkt.part === 2) {
+          const e = new Error('Request failed');
+          e.code = vc;
+          e.deliveryStatus = vc === 'timeout' ? 'transport_unknown' : 'sent_no_valid_result';
+          throw e;
+        }
+        return makeReplyForPkt(pkt, { planId: sValid.getState().plan.planId, part: pkt.part });
+      },
+    });
+    const fullV = structuredClone(report);
+    fullV.ai = aiValid;
+    const sanitizedV = sanitizeReportForOutput(fullV, { revokedScope: { excludedPaths: [`${exclDir}/`] } });
+    assert.equal(sanitizedV.ai.partOutcomes[1].errorCode, vc);
+    assert.equal(sanitizedV.ai.sentDisclosure[1].errorCode, vc);
+  }
+});

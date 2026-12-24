@@ -68,7 +68,48 @@ const REDACTED_NODE_PREFIX = 'redacted:node:';
 const REDACTED_PATH_TOKEN_RE = /^redacted:path:[a-f0-9]{16}$/;
 const REDACTED_SCOPE_TOKEN_RE = /^redacted:scope:[a-f0-9]{16}$/;
 const REDACTED_NODE_TOKEN_RE = /^redacted:node:[a-f0-9]{16}$/;
-const SAFE_ERROR_CODE_RE = /^[a-z0-9_.-]{1,64}$/i;
+const KNOWN_INTERNAL_ERROR_CODES = new Set([
+  ...DELIVERY_STATUSES,
+  'provider_error',
+  'missing_api_key',
+  'timeout',
+  'network_error',
+  'invalid_api_json',
+  'incomplete_response',
+  'payload_too_large',
+  'packet_budget_exceeded',
+  'transport_required',
+  'invalid_json',
+  'invalid_schema',
+  'invalid_response',
+  'invalid_plan',
+  'invalid_part_outcome',
+  'invalid_packet_field',
+  'invalid_delivery_status',
+  'forbidden_packet_field',
+  'forbidden_column_span',
+  'plan_id_mismatch',
+  'provider_mismatch',
+  'model_mismatch',
+  'stale_plan',
+  'cross_packet_citation',
+  'all_citations_rejected',
+  'live_state_unavailable',
+  'revoked_mid_run',
+  'plan_not_confirmed',
+  'plan_id_changed',
+  'provider_or_model_changed',
+  'empty_selection',
+  'budget_exceeded',
+]);
+const SAFE_HTTP_OR_PROVIDER_CODE_RE = /^(?:http|provider)_[1-5]\d{2}$/;
+
+function isAllowedSafeErrorCode(code) {
+  return (
+    typeof code === 'string' &&
+    (KNOWN_INTERNAL_ERROR_CODES.has(code) || SAFE_HTTP_OR_PROVIDER_CODE_RE.test(code))
+  );
+}
 
 function isExactRedactedPathToken(val) {
   return typeof val === 'string' && REDACTED_PATH_TOKEN_RE.test(val);
@@ -115,8 +156,10 @@ function inferPathFromNodeId(id) {
 }
 
 export function sanitizeSafeErrorCode(errorCode, fallbackCode = 'provider_error') {
-  const raw = typeof errorCode === 'string' && errorCode.trim() ? errorCode.trim() : fallbackCode;
-  return SAFE_ERROR_CODE_RE.test(raw) ? raw : fallbackCode;
+  const safeFallback = isAllowedSafeErrorCode(fallbackCode) ? fallbackCode : 'provider_error';
+  if (typeof errorCode !== 'string') return safeFallback;
+  const trimmed = errorCode.trim();
+  return isAllowedSafeErrorCode(trimmed) ? trimmed : safeFallback;
 }
 
 export function formatSafeErrorByCode(errorCode, fallbackCode = 'provider_error') {
@@ -725,8 +768,9 @@ function sanitizeVerificationScope(raw, taskVersionFallback, revokedScope) {
   };
 }
 
-function sanitizeDisclosureList(list, redactOpts, scope, redactions) {
+function sanitizeDisclosureList(list, redactOpts, scope, redactions, useSafeErrorPolicy = false) {
   if (!Array.isArray(list)) return [];
+  const restrictError = Boolean(useSafeErrorPolicy || hasAnyRevokedScope(scope));
   const out = [];
   for (const d of list) {
     if (!isPlainObject(d)) continue;
@@ -771,10 +815,11 @@ function sanitizeDisclosureList(list, redactOpts, scope, redactions) {
       providerDelivery: d.providerDelivery ?? d.deliveryStatus ?? 'unknown',
       deliveryStatus: d.deliveryStatus ?? 'unknown',
       localServerRejected: Boolean(d.localServerRejected),
-      errorCode:
-        d.errorCode && hasAnyRevokedScope(scope)
-          ? sanitizeSafeErrorCode(d.errorCode, d.deliveryStatus || 'provider_error')
-          : d.errorCode ?? null,
+      errorCode: d.errorCode
+        ? restrictError
+          ? sanitizeSafeErrorCode(d.errorCode, 'provider_error')
+          : d.errorCode
+        : null,
     };
     if (d.id !== undefined) entry.id = d.id;
     if (Number.isSafeInteger(d.runToken)) entry.runToken = d.runToken;
@@ -955,7 +1000,7 @@ export function sanitizeAiForExport(ai, revokedScope = null, opts = {}) {
           .map((f) => sanitizeIssueItem(f, redactOpts));
     const safeErrorCode = o.errorCode
       ? useSafeErrorPolicy
-        ? sanitizeSafeErrorCode(o.errorCode, o.deliveryStatus || 'provider_error')
+        ? sanitizeSafeErrorCode(o.errorCode, 'provider_error')
         : o.errorCode
       : null;
     return {
@@ -976,7 +1021,7 @@ export function sanitizeAiForExport(ai, revokedScope = null, opts = {}) {
       issues: filteredIssues,
       error: o.error
         ? useSafeErrorPolicy
-          ? formatSafeErrorByCode(safeErrorCode || o.deliveryStatus || 'provider_error')
+          ? formatSafeErrorByCode(o.errorCode || o.deliveryStatus || 'provider_error', 'provider_error')
           : redactSecrets(o.error, redactOpts)
         : null,
       errorCode: safeErrorCode,
@@ -1069,10 +1114,22 @@ export function sanitizeAiForExport(ai, revokedScope = null, opts = {}) {
   };
 
   if (Array.isArray(ai.sentDisclosure)) {
-    out.sentDisclosure = sanitizeDisclosureList(ai.sentDisclosure, redactOpts, scope, redactions);
+    out.sentDisclosure = sanitizeDisclosureList(
+      ai.sentDisclosure,
+      redactOpts,
+      scope,
+      redactions,
+      useSafeErrorPolicy,
+    );
   }
   if (Array.isArray(ai.reusedDisclosures)) {
-    out.reusedDisclosures = sanitizeDisclosureList(ai.reusedDisclosures, redactOpts, scope, redactions);
+    out.reusedDisclosures = sanitizeDisclosureList(
+      ai.reusedDisclosures,
+      redactOpts,
+      scope,
+      redactions,
+      useSafeErrorPolicy,
+    );
   }
   if (Array.isArray(ai.priorSessionDisclosures)) {
     out.priorSessionDisclosures = sanitizeDisclosureList(
@@ -1080,10 +1137,17 @@ export function sanitizeAiForExport(ai, revokedScope = null, opts = {}) {
       redactOpts,
       scope,
       redactions,
+      useSafeErrorPolicy,
     );
   }
   if (Array.isArray(ai.allSentDisclosures)) {
-    out.allSentDisclosures = sanitizeDisclosureList(ai.allSentDisclosures, redactOpts, scope, redactions);
+    out.allSentDisclosures = sanitizeDisclosureList(
+      ai.allSentDisclosures,
+      redactOpts,
+      scope,
+      redactions,
+      useSafeErrorPolicy,
+    );
   }
 
   if (Number.isSafeInteger(ai.runToken)) out.runToken = ai.runToken;

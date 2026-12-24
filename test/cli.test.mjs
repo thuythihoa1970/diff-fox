@@ -2069,3 +2069,128 @@ test('DF-509 review 1 & 2 · CLI applies safe error policy on Packet 1 failure (
   assert.equal(parsedPart.ai.partOutcomes[1].errorCode, 'provider_502');
   assert.match(parsedPart.ai.partOutcomes[1].error, /provider_502/);
 });
+
+test('DF-509 allowlist CLI · custom err.code holding excluded filename or symbol with benign message is sanitized across stderr/JSON/HTML/re-export', async (t) => {
+  const exclDir = 'vaultdir_cli_code_509';
+  const exclFile = 'hiddenfile_cli_code_509.ts';
+  const exclSym = 'hiddenSymbolCliCode509';
+  const exclPath = `${exclDir}/${exclFile}`;
+  const tokens = [exclDir, exclFile, exclSym];
+  const assertClean = (text, label) => {
+    const s = typeof text === 'string' ? text : JSON.stringify(text);
+    for (const tok of tokens) {
+      assert.equal(s.includes(tok), false, `${label} leaked ${tok}`);
+    }
+  };
+  const decodeModel = (html) => {
+    const m = html.match(/<script id="model" type="application\/json">([\s\S]*?)<\/script>/);
+    assert.ok(m, 'missing embedded model script');
+    return m[1].replace(/\\u003c/g, '<');
+  };
+
+  const cwd = makeTempRepo(
+    t,
+    {
+      'a.ts': `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 1; }\n`,
+      'b.ts': `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 2; }\n`,
+      [exclPath]: `export function ${exclSym}() { return 1; }\n`,
+    },
+    {
+      'a.ts': `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 10; }\n`,
+      'b.ts': `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 20; }\n`,
+      [exclPath]: `export function ${exclSym}() { return 2; }\n`,
+    },
+  );
+  const taskFile = join(cwd, 'task.md');
+  writeFileSync(taskFile, 'Check fnA and fnB.\n');
+  const ioPrev = createMemoryIO();
+  assert.equal(
+    await runCli(
+      ['--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`, '--max-packet-chars', '440', '--preview-ai', '--format', 'json'],
+      { cwd, env: cleanNoKeyEnv(), stdout: ioPrev.stdout, stderr: ioPrev.stderr },
+    ),
+    0,
+  );
+  const plan = JSON.parse(ioPrev.getOut());
+  assert.equal(plan.packets.length, 2);
+
+  // Packet 1 failure with benign message and bad err.code (both symbol and filename)
+  for (const [label, badCode] of [
+    ['symbol', exclSym],
+    ['filename', exclFile],
+  ]) {
+    const outFail = join(cwd, `fail-code-${label}.json`);
+    const ioFail = createMemoryIO();
+    const exitCode = await runCli(
+      [
+        '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`, '--max-packet-chars', '440',
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan.planId, '--out', outFail,
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: ioFail.stdout,
+        stderr: ioFail.stderr,
+        transport: async () => {
+          const e = new Error('Transport failed');
+          e.code = badCode;
+          e.deliveryStatus = 'sent_no_valid_result';
+          throw e;
+        },
+      },
+    );
+    assert.equal(exitCode, 1);
+    assert.equal(existsSync(outFail), false);
+    assertClean(ioFail.getErr(), `packet1Code(${label}).stderr`);
+    assert.match(ioFail.getErr(), /codes=provider_error/);
+  }
+
+  // Partial failure with benign message and bad err.code=symbol -> JSON, HTML raw/decoded, stderr, and importSession
+  const outPartJson = join(cwd, 'part-code.json');
+  const outPartHtml = join(cwd, 'part-code.html');
+  const ioPart = createMemoryIO();
+  const mockPartial = async (_p, _m, pkt) => {
+    if (pkt.part === 2) {
+      const e = new Error('Upstream failed');
+      e.code = exclSym;
+      e.deliveryStatus = 'sent_no_valid_result';
+      throw e;
+    }
+    return JSON.stringify({ planId: plan.planId, part: pkt.part, summary: 'p1 ok', impact: 'none', findings: [] });
+  };
+  assert.equal(
+    await runCli(
+      [
+        '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`, '--max-packet-chars', '440',
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan.planId, '--out', outPartJson,
+      ],
+      { cwd, env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }), stdout: ioPart.stdout, stderr: ioPart.stderr, transport: mockPartial },
+    ),
+    5,
+  );
+  assert.equal(
+    await runCli(
+      [
+        '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`, '--max-packet-chars', '440',
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan.planId, '--out', outPartHtml,
+      ],
+      { cwd, env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }), stdout: ioPart.stdout, stderr: ioPart.stderr, transport: mockPartial },
+    ),
+    5,
+  );
+  const rawJson = readFileSync(outPartJson, 'utf8');
+  const rawHtml = readFileSync(outPartHtml, 'utf8');
+  assertClean(rawJson, 'partialCode.json');
+  assertClean(rawHtml, 'partialCode.htmlRaw');
+  assertClean(decodeModel(rawHtml), 'partialCode.htmlDecoded');
+  assertClean(ioPart.getErr(), 'partialCode.stderr');
+  const parsed = JSON.parse(rawJson);
+  assert.equal(parsed.ai.runStatus, 'partial');
+  assert.deepEqual(parsed.ai.completedParts, [1]);
+  assert.deepEqual(parsed.ai.failedParts, [2]);
+  assert.equal(parsed.ai.partOutcomes[1].errorCode, 'provider_error');
+  assert.equal(parsed.ai.sentDisclosure[1].errorCode, 'provider_error');
+  const imp = importSession(rawJson);
+  assert.equal(imp.mode, 'readOnlyHistory');
+  assert.equal(imp.retryReusable, false);
+});

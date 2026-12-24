@@ -949,12 +949,13 @@ export async function runCli(argv, opts = {}) {
       (ai.revokedMidRun ? 'revoked_mid_run' : '') ||
       (ai.liveStateUnavailable ? 'live_state_unavailable' : '') ||
       ai.deliveryStatus;
+    const safeDetail = hasRestrictedScope ? sanitizeSafeErrorCode(detail, 'provider_error') : detail;
     const nextHint = ai.nextPlan?.planId ? ` · confirm=${ai.nextPlan.planId}` : '';
     const errCodes = (ai.partOutcomes || [])
       .map((p) =>
         p?.errorCode
           ? hasRestrictedScope
-            ? sanitizeSafeErrorCode(p.errorCode, p.deliveryStatus || 'provider_error')
+            ? sanitizeSafeErrorCode(p.errorCode, 'provider_error')
             : p.errorCode
           : null,
       )
@@ -966,7 +967,8 @@ export async function runCli(argv, opts = {}) {
     const errMsg = failedWithErr
       ? hasRestrictedScope
         ? formatSafeErrorByCode(
-            failedWithErr.errorCode || failedWithErr.deliveryStatus || detail || 'provider_error',
+            failedWithErr.errorCode || failedWithErr.deliveryStatus || safeDetail || 'provider_error',
+            'provider_error',
           )
         : failedWithErr.error
       : ai.liveStateError
@@ -976,7 +978,7 @@ export async function runCli(argv, opts = {}) {
         : null;
     stderr(
       sanitizeCliText(
-        `DiffFox [${category}]: plan=${ai.planId} · runStatus=${ai.runStatus} · reason=${detail}${errHint}${nextHint}${errMsg ? ' · ' + errMsg : ''}\n`,
+        `DiffFox [${category}]: plan=${ai.planId} · runStatus=${ai.runStatus} · reason=${safeDetail}${errHint}${nextHint}${errMsg ? ' · ' + errMsg : ''}\n`,
         env,
       ),
     );
