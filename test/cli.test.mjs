@@ -19,6 +19,7 @@ import { assess } from '../src/advice.mjs';
 import { snapshots } from '../src/git.mjs';
 import { checklist } from '../src/review.mjs';
 import { importSession } from '../src/session.mjs';
+import { makeExecutionKey } from '../src/run-core.mjs';
 import { resolveCitationTarget } from '../web/ai-state.js';
 
 const CLI_BIN = resolve('bin/difffox.mjs');
@@ -275,6 +276,8 @@ test('TC1 (B06): offline scope inspection, zero auto-approval, both preview synt
       'gpt-5.4-mini',
       '--confirm-plan',
       standalonePlan.planId,
+      '--confirm-execution',
+      makeExecutionKey(standalonePlan.planId, 'openai', 'gpt-5.4-mini'),
       '--out',
       outPath,
     ],
@@ -542,6 +545,8 @@ test('TC3 (B09-B10): confirmation gate, scope mismatch exit 3, HEAD/task change 
         'gpt-5.4-mini',
         '--confirm-plan',
         plan.planId,
+        '--confirm-execution',
+        makeExecutionKey(plan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outMismatch,
       ],
@@ -589,6 +594,8 @@ test('TC3 (B09-B10): confirmation gate, scope mismatch exit 3, HEAD/task change 
       'gpt-5.4-mini',
       '--confirm-plan',
       fullPlan.planId,
+      '--confirm-execution',
+      makeExecutionKey(fullPlan.planId, 'openai', 'gpt-5.4-mini'),
       '--out',
       join(cwd, 'full.json'),
     ],
@@ -621,6 +628,8 @@ test('TC3 (B09-B10): confirmation gate, scope mismatch exit 3, HEAD/task change 
       'gpt-5.4-mini',
       '--confirm-plan',
       plan.planId,
+      '--confirm-execution',
+      makeExecutionKey(plan.planId, 'openai', 'gpt-5.4-mini'),
       '--out',
       join(cwd, 'narrow.json'),
     ],
@@ -655,6 +664,8 @@ test('TC3 (B09-B10): confirmation gate, scope mismatch exit 3, HEAD/task change 
       'gpt-5.4-mini',
       '--confirm-plan',
       plan.planId,
+      '--confirm-execution',
+      makeExecutionKey(plan.planId, 'openai', 'gpt-5.4-mini'),
       '--out',
       join(cwd, 'leak-check.json'),
     ],
@@ -693,6 +704,8 @@ test('TC3 (B09-B10): confirmation gate, scope mismatch exit 3, HEAD/task change 
         'gpt-5.4-mini',
         '--confirm-plan',
         plan.planId,
+        '--confirm-execution',
+        makeExecutionKey(plan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outAfterHead,
       ],
@@ -750,6 +763,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         singlePlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(singlePlan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outZero,
       ],
@@ -780,6 +795,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         singlePlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(singlePlan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outFour,
       ],
@@ -849,6 +866,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         twoPlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(twoPlan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outPartial,
       ],
@@ -887,6 +906,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         twoPlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(twoPlan.planId, 'openai', 'gpt-5.4-mini'),
         '--retry-from',
         outPartial,
         '--out',
@@ -956,6 +977,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         twoPlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(twoPlan.planId, 'openai', 'gpt-5.4-mini'),
         '--retry-from',
         tamperedRetryFile,
         '--out',
@@ -992,6 +1015,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         singlePlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(singlePlan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outFail,
       ],
@@ -1025,6 +1050,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         singlePlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(singlePlan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outAbortBefore,
       ],
@@ -1095,6 +1122,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         singlePlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(singlePlan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outSigintP1,
       ],
@@ -1135,6 +1164,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         twoPlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(twoPlan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outAbortAfterP1,
       ],
@@ -1173,6 +1204,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         twoPlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(twoPlan.planId, 'openai', 'gpt-5.4-mini'),
         '--retry-from',
         outAbortAfterP1,
         '--out',
@@ -1212,6 +1245,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         twoPlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(twoPlan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outRevoked,
       ],
@@ -1261,6 +1296,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         liveTwoPlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(liveTwoPlan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outLiveUnavail,
       ],
@@ -1392,6 +1429,8 @@ test('TC4 (B13): exit codes 0/4/5/1 and all 4 cancellation/revocation exit 6 cas
         'gpt-5.4-mini',
         '--confirm-plan',
         liveTwoPlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(liveTwoPlan.planId, 'openai', 'gpt-5.4-mini'),
         '--retry-from',
         badRetryFile,
         '--out',
@@ -1546,6 +1585,8 @@ test('Review P1-2 & TC3: stderr never leaks malformed JSON content or env secret
         'gpt-5.4-mini',
         '--confirm-plan',
         twoPlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(twoPlan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         partialPath,
       ],
@@ -1582,6 +1623,8 @@ test('Review P1-2 & TC3: stderr never leaks malformed JSON content or env secret
         'gpt-5.4-mini',
         '--confirm-plan',
         twoPlan.planId,
+        '--confirm-execution',
+        makeExecutionKey(twoPlan.planId, 'openai', 'gpt-5.4-mini'),
         ...(mode === 'retry' ? ['--retry-from', partialPath] : []),
         '--out',
         freshOut,
@@ -1658,6 +1701,8 @@ test('Review P1-2 & TC3: stderr never leaks malformed JSON content or env secret
       'gpt-5.4-mini',
       '--confirm-plan',
       midPlan.planId,
+      '--confirm-execution',
+      makeExecutionKey(midPlan.planId, 'openai', 'gpt-5.4-mini'),
       '--out',
       midOut,
     ],
@@ -1814,7 +1859,7 @@ test('DF-509 CLI · no leaks of excluded dir/file/symbol/barrel/skipped in JSON,
     await runCli(
       [
         '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`,
-        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', exclPlan.planId, '--out', aiJson,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', exclPlan.planId, '--confirm-execution', makeExecutionKey(exclPlan.planId, 'openai', 'gpt-5.4-mini'), '--out', aiJson,
       ],
       { cwd, env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }), stdout: ioAi.stdout, stderr: ioAi.stderr, fetcher: mockOk },
     ),
@@ -1824,7 +1869,7 @@ test('DF-509 CLI · no leaks of excluded dir/file/symbol/barrel/skipped in JSON,
     await runCli(
       [
         '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`,
-        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', exclPlan.planId, '--out', aiHtml,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', exclPlan.planId, '--confirm-execution', makeExecutionKey(exclPlan.planId, 'openai', 'gpt-5.4-mini'), '--out', aiHtml,
       ],
       { cwd, env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }), stdout: ioAi.stdout, stderr: ioAi.stderr, fetcher: mockOk },
     ),
@@ -1844,7 +1889,7 @@ test('DF-509 CLI · no leaks of excluded dir/file/symbol/barrel/skipped in JSON,
     await runCli(
       [
         '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`,
-        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', exclPlan.planId,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', exclPlan.planId, '--confirm-execution', makeExecutionKey(exclPlan.planId, 'openai', 'gpt-5.4-mini'),
         '--retry-from', aiJson, '--out', join(cwd, 'no-retry-excl.json'),
       ],
       {
@@ -1891,7 +1936,7 @@ test('DF-509 CLI · no leaks of excluded dir/file/symbol/barrel/skipped in JSON,
     await runCli(
       [
         '--repo', ctrlCwd, '--task', ctrlTask, '--max-packet-chars', '420',
-        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', ctrlPlan.planId, '--out', ctrlPartial,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', ctrlPlan.planId, '--confirm-execution', makeExecutionKey(ctrlPlan.planId, 'openai', 'gpt-5.4-mini'), '--out', ctrlPartial,
       ],
       {
         cwd: ctrlCwd,
@@ -1916,7 +1961,7 @@ test('DF-509 CLI · no leaks of excluded dir/file/symbol/barrel/skipped in JSON,
     await runCli(
       [
         '--repo', ctrlCwd, '--task', ctrlTask, '--max-packet-chars', '420',
-        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', ctrlPlan.planId,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', ctrlPlan.planId, '--confirm-execution', makeExecutionKey(ctrlPlan.planId, 'openai', 'gpt-5.4-mini'),
         '--retry-from', ctrlPartial, '--out', ctrlDone,
       ],
       {
@@ -1978,7 +2023,7 @@ test('DF-509 review 1 & 2 · CLI applies safe error policy on Packet 1 failure (
   const exitCode1 = await runCli(
     [
       '--repo', cwd1, '--task', task1, '--exclude', `${exclDir}/`,
-      '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan1.planId, '--out', outFail,
+      '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan1.planId, '--confirm-execution', makeExecutionKey(plan1.planId, 'openai', 'gpt-5.4-mini'), '--out', outFail,
     ],
     {
       cwd: cwd1,
@@ -2040,7 +2085,7 @@ test('DF-509 review 1 & 2 · CLI applies safe error policy on Packet 1 failure (
     await runCli(
       [
         '--repo', cwd2, '--task', task2, '--exclude', `${exclDir}/`, '--max-packet-chars', '440',
-        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan2.planId, '--out', outPartJson,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan2.planId, '--confirm-execution', makeExecutionKey(plan2.planId, 'openai', 'gpt-5.4-mini'), '--out', outPartJson,
       ],
       { cwd: cwd2, env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }), stdout: ioPart.stdout, stderr: ioPart.stderr, transport: mockPartial },
     ),
@@ -2050,7 +2095,7 @@ test('DF-509 review 1 & 2 · CLI applies safe error policy on Packet 1 failure (
     await runCli(
       [
         '--repo', cwd2, '--task', task2, '--exclude', `${exclDir}/`, '--max-packet-chars', '440',
-        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan2.planId, '--out', outPartHtml,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan2.planId, '--confirm-execution', makeExecutionKey(plan2.planId, 'openai', 'gpt-5.4-mini'), '--out', outPartHtml,
       ],
       { cwd: cwd2, env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }), stdout: ioPart.stdout, stderr: ioPart.stderr, transport: mockPartial },
     ),
@@ -2124,7 +2169,7 @@ test('DF-509 allowlist CLI · custom err.code holding excluded filename or symbo
     const exitCode = await runCli(
       [
         '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`, '--max-packet-chars', '440',
-        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan.planId, '--out', outFail,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan.planId, '--confirm-execution', makeExecutionKey(plan.planId, 'openai', 'gpt-5.4-mini'), '--out', outFail,
       ],
       {
         cwd,
@@ -2162,7 +2207,7 @@ test('DF-509 allowlist CLI · custom err.code holding excluded filename or symbo
     await runCli(
       [
         '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`, '--max-packet-chars', '440',
-        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan.planId, '--out', outPartJson,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan.planId, '--confirm-execution', makeExecutionKey(plan.planId, 'openai', 'gpt-5.4-mini'), '--out', outPartJson,
       ],
       { cwd, env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }), stdout: ioPart.stdout, stderr: ioPart.stderr, transport: mockPartial },
     ),
@@ -2172,7 +2217,7 @@ test('DF-509 allowlist CLI · custom err.code holding excluded filename or symbo
     await runCli(
       [
         '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`, '--max-packet-chars', '440',
-        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan.planId, '--out', outPartHtml,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', plan.planId, '--confirm-execution', makeExecutionKey(plan.planId, 'openai', 'gpt-5.4-mini'), '--out', outPartHtml,
       ],
       { cwd, env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }), stdout: ioPart.stdout, stderr: ioPart.stderr, transport: mockPartial },
     ),
@@ -2193,4 +2238,179 @@ test('DF-509 allowlist CLI · custom err.code holding excluded filename or symbo
   const imp = importSession(rawJson);
   assert.equal(imp.mode, 'readOnlyHistory');
   assert.equal(imp.retryReusable, false);
+});
+
+test('DF-510 CLI · executionKey locks the confirmed provider/model for send and retry, previews stay offline', async (t) => {
+  const cwd = makeTempRepo(
+    t,
+    {
+      'a.ts': `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 1; }\n`,
+      'b.ts': `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 2; }\n`,
+    },
+    {
+      'a.ts': `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 10; }\n`,
+      'b.ts': `export function fnB() { const pad = '${'b'.repeat(40)}'; return pad.length + 20; }\n`,
+    },
+  );
+  const taskFile = join(cwd, 'task.md');
+  writeFileSync(taskFile, 'Check fnA and fnB.\n');
+  const scope = ['--repo', cwd, '--task', taskFile, '--max-packet-chars', '440'];
+  let networkCalls = 0;
+  const noNetwork = async () => {
+    networkCalls++;
+    throw new Error('NO_NETWORK');
+  };
+  const run = async (args, extra = {}) => {
+    const io = createMemoryIO();
+    const code = await runCli(args, {
+      cwd,
+      env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000', ANTHROPIC_API_KEY: 'sk-ant-test-0000' }),
+      stdout: io.stdout,
+      stderr: io.stderr,
+      fetcher: noNetwork,
+      ...extra,
+    });
+    return { code, out: io.getOut(), err: io.getErr() };
+  };
+  const preview = async (provider, model, format = 'json') => {
+    const r = await run([
+      ...scope,
+      ...(provider ? ['--ai', provider, '--model', model] : []),
+      '--preview-ai',
+      '--format',
+      format,
+    ]);
+    assert.equal(r.code, 0, r.err);
+    return format === 'json' ? JSON.parse(r.out) : r.out;
+  };
+
+  // Previews are offline and bind the key to the effective target; no target -> null key.
+  const standalone = await preview(null, null);
+  assert.equal(standalone.executionKey, null);
+  const mini = await preview('openai', 'gpt-5.4-mini');
+  const full = await preview('openai', 'gpt-5.4');
+  const claude = await preview('claude', ' claude-sonnet-5-5 ');
+  const anthropic = await preview('anthropic', 'claude-sonnet-5-5');
+  assert.equal(mini.planId, full.planId);
+  assert.equal(mini.planId, standalone.planId);
+  assert.equal(mini.executionKey, makeExecutionKey(mini.planId, 'openai', 'gpt-5.4-mini'));
+  assert.notEqual(mini.executionKey, full.executionKey);
+  assert.notEqual(mini.executionKey, anthropic.executionKey);
+  assert.equal(claude.executionKey, anthropic.executionKey);
+  assert.deepEqual((await preview('openai', 'gpt-5.4-mini')).executionKey, mini.executionKey);
+  const text = await preview('openai', 'gpt-5.4', 'text');
+  assert.match(text, /Target: openai · gpt-5\.4\n/);
+  assert.ok(text.includes(`--confirm-plan ${full.planId} --confirm-execution ${full.executionKey}`));
+  const overBudget = await run([
+    ...scope,
+    '--max-requests',
+    '1',
+    '--ai',
+    'openai',
+    '--model',
+    'gpt-5.4-mini',
+    '--preview-ai',
+  ]);
+  assert.equal(overBudget.code, 3);
+  assert.equal(JSON.parse(overBudget.out).executionKey, null);
+  assert.equal(networkCalls, 0);
+
+  // --confirm-execution is a send-time flag: it needs --ai/--model like --confirm-plan.
+  const noAi = await run([...scope, '--confirm-execution', mini.executionKey]);
+  assert.equal(noAi.code, 2);
+  assert.equal(networkCalls, 0);
+
+  // Send flow: stale/missing keys are blocked with 0 calls and no report; matching keys send every packet.
+  const sendArgs = (model, confirm, out) => [
+    ...scope,
+    '--ai',
+    'openai',
+    '--model',
+    model,
+    ...confirm,
+    '--out',
+    out,
+  ];
+  const blockedCases = [
+    ['gpt-5.4', ['--confirm-plan', mini.planId, '--confirm-execution', mini.executionKey], /provider_or_model_changed/],
+    ['gpt-5.4-mini', ['--confirm-plan', mini.planId], /plan_confirmation_required/],
+    ['gpt-5.4-mini', [], /plan_confirmation_required/],
+    ['gpt-5.4-mini', ['--confirm-plan', mini.planId, '--confirm-execution', full.executionKey], /provider_or_model_changed/],
+  ];
+  for (const [i, [model, confirm, reason]] of blockedCases.entries()) {
+    const outPath = join(cwd, `blocked-${i}.json`);
+    const r = await run(sendArgs(model, confirm, outPath));
+    assert.equal(r.code, 3, `case ${i}`);
+    assert.match(r.err, reason);
+    assert.match(r.err, /--preview-ai --ai openai --model /);
+    assert.doesNotMatch(r.err, /exec:sha256:/);
+    assert.equal(existsSync(outPath), false);
+  }
+  assert.equal(networkCalls, 0);
+
+  const partialOut = join(cwd, 'partial.json');
+  const sentModels = [];
+  const failPart2 = async (url, init) => {
+    const body = JSON.parse(init.body);
+    sentModels.push(body.model);
+    const pkt = JSON.parse(body.input);
+    if (pkt.part === 2) return new Response(JSON.stringify({ error: { message: 'boom' } }), { status: 500 });
+    return makeMockOpenAiResponse(mini.planId, pkt.part, 'ok');
+  };
+  const partial = await run(
+    sendArgs(
+      'gpt-5.4',
+      ['--confirm-plan', full.planId, '--confirm-execution', full.executionKey],
+      partialOut,
+    ),
+    { fetcher: failPart2 },
+  );
+  assert.equal(partial.code, 5, partial.err);
+  assert.deepEqual(sentModels, ['gpt-5.4', 'gpt-5.4']); // confirmed target only, one request per packet
+  assert.deepEqual(
+    JSON.parse(readFileSync(partialOut, 'utf8')).ai.partOutcomes.map((p) => p.part),
+    [1, 2],
+  );
+
+  // Retry flow: wrong/missing key and a different target are blocked with 0 calls.
+  const retryArgs = (model, confirm, out) => [...sendArgs(model, confirm, out), '--retry-from', partialOut];
+  const retryBlocked = [
+    ['gpt-5.4', ['--confirm-plan', full.planId, '--confirm-execution', mini.executionKey]],
+    ['gpt-5.4', ['--confirm-plan', full.planId]],
+    ['gpt-5.4-mini', ['--confirm-plan', mini.planId, '--confirm-execution', mini.executionKey]], // valid new pair, but retry cannot mix targets
+  ];
+  const callsBeforeRetry = sentModels.length;
+  for (const [i, [model, confirm]] of retryBlocked.entries()) {
+    const outPath = join(cwd, `retry-blocked-${i}.json`);
+    const r = await run(retryArgs(model, confirm, outPath), { fetcher: failPart2 });
+    assert.equal(r.code, 3, `retry case ${i}: ${r.err}`);
+    assert.equal(existsSync(outPath), false);
+  }
+  assert.equal(sentModels.length, callsBeforeRetry, 'blocked retries sent nothing');
+
+  const retryOut = join(cwd, 'retried.json');
+  const retried = await run(
+    retryArgs('gpt-5.4', ['--confirm-plan', full.planId, '--confirm-execution', full.executionKey], retryOut),
+    {
+      fetcher: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        sentModels.push(body.model);
+        return makeMockOpenAiResponse(full.planId, JSON.parse(body.input).part, 'ok');
+      },
+    },
+  );
+  assert.equal(retried.code, 0, retried.err);
+  assert.deepEqual(sentModels.slice(callsBeforeRetry), ['gpt-5.4']); // only the missing part 2
+  assert.equal(networkCalls, 0);
+
+  // Corrupt retry file keeps exit 2 before any network call.
+  const badRetry = join(cwd, 'bad-retry.json');
+  writeFileSync(badRetry, '{}');
+  const bad = await run([
+    ...sendArgs('gpt-5.4', ['--confirm-plan', full.planId, '--confirm-execution', full.executionKey], join(cwd, 'bad.json')),
+    '--retry-from',
+    badRetry,
+  ]);
+  assert.equal(bad.code, 2);
+  assert.equal(networkCalls, 0);
 });

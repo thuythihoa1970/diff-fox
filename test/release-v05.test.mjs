@@ -16,9 +16,10 @@ import { proofKey, recordProof } from '../src/decisions.mjs';
 import { attachEvidence, validateEvidence } from '../src/evidence.mjs';
 import { formatPreviewText, runCli } from '../src/cli.mjs';
 import { computeTaskVersion, planReview } from '../src/plan.mjs';
+import { providers } from '../src/models.mjs';
 import { generate } from '../src/providers.mjs';
 import { checklist, markdown } from '../src/review.mjs';
-import { formatPromptForPacket, retryPlannedReview, runPlannedReview } from '../src/run-core.mjs';
+import { formatPromptForPacket, makeExecutionKey, retryPlannedReview, runPlannedReview } from '../src/run-core.mjs';
 import {
   SessionImportError,
   importSession,
@@ -507,24 +508,149 @@ test('DF-508 B09 · same-repo revocation/retry parity (B09.b/f), UI packet parit
   assert.equal(planBefore.packets.length, 4);
   assertNoCanaries(JSON.stringify(planBefore.packets), 'B09.planBefore.packets');
 
-  // B09.e characterization (BB-1): previewed gpt-5.4-mini, switched to gpt-5.4 on initial CLI send
+  // B09.e regression (BB-1, DF-510): confirmation is bound to the effective provider/model target.
+  assert.equal(
+    planBefore.executionKey,
+    makeExecutionKey(planBefore.planId, 'openai', 'gpt-5.4-mini'),
+    'preview exposes the executionKey of the previewed target',
+  );
+  const bb1Args = (provider, model, confirmArgs, outPath) => [
+    ...commonArgs,
+    '--approve-context',
+    'billing.ts::renewPlan#current:L2-L5',
+    '--ai',
+    provider,
+    '--model',
+    model,
+    ...confirmArgs,
+    '--out',
+    outPath,
+  ];
+  const planOnly = ['--confirm-plan', planBefore.planId];
+  const staleKeyArgs = [...planOnly, '--confirm-execution', planBefore.executionKey];
+  let bb1Calls = 0;
+  const bb1Fetcher = async () => {
+    bb1Calls++;
+    throw new Error('NO_FETCH');
+  };
+  const runBlocked = async (label, provider, model, confirmArgs, envExtra, expectedReason) => {
+    const outPath = join(dir, `bb1-${label}.json`);
+    const io = memoryIo();
+    const code = await runCli(bb1Args(provider, model, confirmArgs, outPath), {
+      cwd: dir,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      env: noKeyEnv(envExtra),
+      fetcher: bb1Fetcher,
+    });
+    assert.equal(code, 3, `${label}: blocked with exit 3`);
+    assert.equal(bb1Calls, 0, `${label}: 0 network calls`);
+    assert.equal(existsSync(outPath), false, `${label}: no report written`);
+    assert.match(io.getErr(), new RegExp(expectedReason), `${label}: reason`);
+    assert.match(io.getErr(), /--preview-ai --ai /, `${label}: re-preview guidance`);
+    assert.doesNotMatch(io.getErr(), /exec:sha256:/, `${label}: no new executionKey echoed`);
+    assertNoCanaries(io.getErr(), `B09.e.${label}.stderr`);
+  };
+  // 1) Same planId, old confirmation, model switched gpt-5.4-mini -> gpt-5.4 (the BB-1 repro).
+  await runBlocked(
+    'model-switch',
+    'openai',
+    'gpt-5.4',
+    staleKeyArgs,
+    { OPENAI_API_KEY: CANARIES.mockKey },
+    'provider_or_model_changed',
+  );
+  // 2) Provider switched with the old confirmation.
+  await runBlocked(
+    'provider-switch',
+    'anthropic',
+    'claude-sonnet-5-5',
+    staleKeyArgs,
+    { ANTHROPIC_API_KEY: CANARIES.mockKey },
+    'provider_or_model_changed',
+  );
+  await runBlocked(
+    'provider-switch-ollama',
+    'ollama',
+    'qwen2.5-coder:7b',
+    staleKeyArgs,
+    {},
+    'provider_or_model_changed',
+  );
+  // 3) Default model changed (presets[0] -> presets[1]) after previewing with the default.
+  await runBlocked(
+    'default-model-change',
+    'openai',
+    providers.openai.presets[1],
+    [
+      ...planOnly,
+      '--confirm-execution',
+      makeExecutionKey(planBefore.planId, 'openai', providers.openai.presets[0]),
+    ],
+    { OPENAI_API_KEY: CANARIES.mockKey },
+    'provider_or_model_changed',
+  );
+  // 4) Missing confirmation: no flags at all, and plan-only (legacy script without --confirm-execution).
+  await runBlocked('no-confirm', 'openai', 'gpt-5.4-mini', [], { OPENAI_API_KEY: CANARIES.mockKey }, 'plan_confirmation_required');
+  await runBlocked(
+    'plan-only',
+    'openai',
+    'gpt-5.4-mini',
+    planOnly,
+    { OPENAI_API_KEY: CANARIES.mockKey },
+    'plan_confirmation_required',
+  );
+  // 5) New planId (scope change) paired with the old executionKey -> plan_changed wins, still blocked.
+  await runBlocked(
+    'new-plan-old-key',
+    'openai',
+    'gpt-5.4-mini',
+    ['--confirm-plan', 'plan:sha256:0000000000000000', '--confirm-execution', planBefore.executionKey],
+    { OPENAI_API_KEY: CANARIES.mockKey },
+    'plan_changed_reconfirmation_required',
+  );
+
+  // Control: identical target + input -> stable planId/executionKey; alias claude == anthropic; model is trimmed.
+  const previewTarget = async (provider, model, format = 'json') => {
+    const io = memoryIo();
+    const code = await runCli(
+      [...commonArgs, '--approve-context', 'billing.ts::renewPlan#current:L2-L5', '--ai', provider, '--model', model, '--preview-ai', '--format', format],
+      { cwd: dir, stdout: io.stdout, stderr: io.stderr, env: noKeyEnv(), fetcher: bb1Fetcher },
+    );
+    assert.equal(code, 0);
+    return format === 'json' ? JSON.parse(io.getOut()) : io.getOut();
+  };
+  const previewBeforeAgain = await previewTarget('openai', 'gpt-5.4-mini');
+  assert.equal(previewBeforeAgain.planId, planBefore.planId);
+  assert.equal(previewBeforeAgain.executionKey, planBefore.executionKey);
+  const previewAlias = await previewTarget('claude', ' claude-sonnet-5-5 ');
+  const previewCanonical = await previewTarget('anthropic', 'claude-sonnet-5-5');
+  assert.equal(previewAlias.executionKey, previewCanonical.executionKey);
+  assert.notEqual(previewCanonical.executionKey, planBefore.executionKey);
+  const previewSwitched = await previewTarget('openai', 'gpt-5.4');
+  assert.equal(previewSwitched.planId, planBefore.planId); // planId stays scope/budget-only
+  assert.notEqual(previewSwitched.executionKey, planBefore.executionKey);
+  const previewText = await previewTarget('openai', 'gpt-5.4', 'text');
+  assert.match(previewText, /Target: openai · gpt-5\.4\n/);
+  assert.ok(previewText.includes(`Execution key: ${previewSwitched.executionKey}`));
+  assert.ok(
+    previewText.includes(
+      `--ai openai --model gpt-5.4 --confirm-plan ${planBefore.planId} --confirm-execution ${previewSwitched.executionKey}`,
+    ),
+  );
+  assert.equal(bb1Calls, 0, 'every preview is offline');
+
+  // Changing the target is only possible after a new preview + new confirmation pair.
   const partialBeforeOut = join(dir, 'partial-before.json');
   const bodiesBefore = [];
   const ioSendBefore = memoryIo();
   const sendBeforeCode = await runCli(
-    [
-      ...commonArgs,
-      '--approve-context',
-      'billing.ts::renewPlan#current:L2-L5',
-      '--ai',
+    bb1Args(
       'openai',
-      '--model',
       'gpt-5.4',
-      '--confirm-plan',
-      planBefore.planId,
-      '--out',
+      ['--confirm-plan', planBefore.planId, '--confirm-execution', previewSwitched.executionKey],
       partialBeforeOut,
-    ],
+    ),
     {
       cwd: dir,
       stdout: ioSendBefore.stdout,
@@ -560,6 +686,8 @@ test('DF-508 B09 · same-repo revocation/retry parity (B09.b/f), UI packet parit
       'gpt-5.4',
       '--confirm-plan',
       planBefore.planId,
+      '--confirm-execution',
+      previewSwitched.executionKey,
       '--retry-from',
       partialBeforeOut,
       '--out',
@@ -608,6 +736,8 @@ test('DF-508 B09 · same-repo revocation/retry parity (B09.b/f), UI packet parit
       'gpt-5.4-mini',
       '--confirm-plan',
       planAfter.planId,
+      '--confirm-execution',
+      makeExecutionKey(planAfter.planId, 'openai', 'gpt-5.4-mini'),
       '--out',
       partialAfterOut,
     ],
@@ -646,6 +776,8 @@ test('DF-508 B09 · same-repo revocation/retry parity (B09.b/f), UI packet parit
       'gpt-5.4-mini',
       '--confirm-plan',
       planAfter.planId,
+      '--confirm-execution',
+      makeExecutionKey(planAfter.planId, 'openai', 'gpt-5.4-mini'),
       '--retry-from',
       partialAfterOut,
       '--out',

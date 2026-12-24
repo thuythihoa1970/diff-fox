@@ -93,7 +93,17 @@ test('Git CLI uses merge base, skips non-JS changes and never runs the PR', (t) 
     };`);
   execFileSync(
     process.execPath,
-    ['--import', transport, ...preview.slice(0, -1), '--confirm-plan', plan.planId, '--out', 'ai.html'],
+    [
+      '--import',
+      transport,
+      ...preview.slice(0, -1),
+      '--confirm-plan',
+      plan.planId,
+      '--confirm-execution',
+      plan.executionKey,
+      '--out',
+      'ai.html',
+    ],
     {
       cwd,
       stdio: 'pipe',

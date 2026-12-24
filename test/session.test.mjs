@@ -18,7 +18,7 @@ import {
 } from '../src/ai.mjs';
 import { runCli } from '../src/cli.mjs';
 import { computeTaskVersion, planReview } from '../src/plan.mjs';
-import { formatPromptForPacket } from '../src/run-core.mjs';
+import { formatPromptForPacket, makeExecutionKey } from '../src/run-core.mjs';
 import { checklist, markdown } from '../src/review.mjs';
 import {
   SessionImportError,
@@ -997,6 +997,8 @@ test('TC5 (B14) · CLI --out JSON <-> UI importSession <-> --retry-from interope
         'gpt-5.4-mini',
         '--confirm-plan',
         plan.planId,
+        '--confirm-execution',
+        makeExecutionKey(plan.planId, 'openai', 'gpt-5.4-mini'),
         '--out',
         outPartial,
       ],
@@ -1048,6 +1050,8 @@ test('TC5 (B14) · CLI --out JSON <-> UI importSession <-> --retry-from interope
         'gpt-5.4-mini',
         '--confirm-plan',
         plan.planId,
+        '--confirm-execution',
+        makeExecutionKey(plan.planId, 'openai', 'gpt-5.4-mini'),
         '--retry-from',
         redactedPath,
         '--out',
@@ -1460,6 +1464,8 @@ test('TC8 · CLI redacts secrets in task/filenames/model across JSON and HTML (w
           'gpt-5.4-mini',
           '--confirm-plan',
           plan.planId,
+          '--confirm-execution',
+          makeExecutionKey(plan.planId, 'openai', 'gpt-5.4-mini'),
           '--out',
           outFile,
         ],

@@ -11,7 +11,13 @@ import { modelName, providerName } from './models.mjs';
 import { DELIVERY_STATUSES, computeTaskVersion, planReview } from './plan.mjs';
 import { generate, listModels } from './providers.mjs';
 import { checklist } from './review.mjs';
-import { packetHash, retryPlannedReview, runPlannedReview, sanitizeOutgoingPacket } from './run.mjs';
+import {
+  makeExecutionKey,
+  packetHash,
+  retryPlannedReview,
+  runPlannedReview,
+  sanitizeOutgoingPacket,
+} from './run.mjs';
 import {
   FORBIDDEN_AI_EXPORT_KEYS,
   formatSafeErrorByCode,
@@ -49,10 +55,17 @@ difffox --repo ./project --base main --head HEAD --task task.md --out review.htm
   --format json|text          preview output format (default json)
   --show-packets              include approved packet payloads on stdout in --format text preview
   --confirm-plan ID           full planId from preview required before sending to --ai
+  --confirm-execution KEY     executionKey from a --preview-ai run with the same --ai/--model, required with --confirm-plan
   --retry-from FILE           reuse valid packet results from a prior partial/cancelled JSON report
 Exit codes: 0 ok | 1 failed/IO | 2 CLI/Git/retry error | 3 blocked | 4 incomplete evidence | 5 partial | 6 cancelled
-AI sends task, changed files (both revisions) and approved context only after --confirm-plan.
+AI sends task, changed files (both revisions) and approved context only after --confirm-plan and --confirm-execution, and only to the confirmed provider/model.
 Only committed sources are read; partial clones must fetch commits and blobs locally first.`;
+
+const CONFIRMATION_BLOCK_REASONS = new Set([
+  'plan_confirmation_required',
+  'plan_changed_reconfirmation_required',
+  'provider_or_model_changed',
+]);
 
 class CliError extends Error {
   constructor(exitCode, message, code = 'cli_error') {
@@ -466,12 +479,23 @@ function buildSelection(targetModel, targetTask, cliFiles, cliExcludes, approveS
 
 export function formatPreviewText(preview, { showPackets = false } = {}) {
   const { git, planId, planStatus, blockReason, limits, budget, summary, manifest, packets } = preview;
+  const { provider, model, executionKey } = preview;
   const lines = [];
   const dirSuffix = git.dir ? ` | dir: ${git.dir}` : '';
   lines.push(
     `Git: base ${git.base} (${git.baseSha}) -> head ${git.head} (${git.headSha}) [${git.mode}]${dirSuffix}`,
   );
   lines.push(`Plan: ${planId} · status: ${planStatus}${blockReason ? ` · blockReason: ${blockReason}` : ''}`);
+
+  if (provider && model) {
+    lines.push(`Target: ${provider} · ${model}`);
+    if (executionKey) {
+      lines.push(`Execution key: ${executionKey}`);
+      lines.push(
+        `Confirm: --ai ${provider} --model ${model} --confirm-plan ${planId} --confirm-execution ${executionKey}`,
+      );
+    }
+  }
 
   const selectedFiles = (manifest?.files || []).filter((f) => f.planStatus === 'planned');
   const blockedFiles = (manifest?.files || []).filter((f) => f.planStatus === 'blocked');
@@ -647,6 +671,7 @@ export async function runCli(argv, opts = {}) {
         'selection',
         'format',
         'confirm-plan',
+        'confirm-execution',
         'retry-from',
       ].map((k) => [k, { type: 'string' }]),
     );
@@ -699,8 +724,11 @@ export async function runCli(argv, opts = {}) {
     if (!v.ai && 'model' in v) {
       throw new CliError(2, 'Choose --ai PROVIDER with --model ID.');
     }
-    if (!v.ai && !isPreview && ('confirm-plan' in v || 'retry-from' in v)) {
-      throw new CliError(2, 'Use --confirm-plan / --retry-from with --ai PROVIDER --model ID.');
+    if (!v.ai && !isPreview && ('confirm-plan' in v || 'confirm-execution' in v || 'retry-from' in v)) {
+      throw new CliError(
+        2,
+        'Use --confirm-plan / --confirm-execution / --retry-from with --ai PROVIDER --model ID.',
+      );
     }
     if (
       !v.ai &&
@@ -836,6 +864,11 @@ export async function runCli(argv, opts = {}) {
           skipped: snap.skipped,
         },
         ...plan,
+        // Target lock: bound to the effective provider/model; null when no target or the plan is blocked.
+        executionKey:
+          provider && chosen && plan.planStatus === 'ready' && !plan.blockedBeforeNetwork
+            ? makeExecutionKey(plan.planId, provider, chosen)
+            : null,
         instructions,
       };
       if (format === 'text') {
@@ -881,6 +914,8 @@ export async function runCli(argv, opts = {}) {
       selection,
       limits,
       expectedPlanId: v['confirm-plan'],
+      expectedExecutionKey: v['confirm-execution'],
+      requireExecutionKey: true,
       provider,
       model: chosen,
       transport: loggedTransport,
@@ -899,6 +934,8 @@ export async function runCli(argv, opts = {}) {
         !prePlan.blockedBeforeNetwork &&
         typeof v['confirm-plan'] === 'string' &&
         v['confirm-plan'] === prePlan.planId &&
+        typeof v['confirm-execution'] === 'string' &&
+        v['confirm-execution'] === makeExecutionKey(prePlan.planId, provider, chosen) &&
         prevAi.planId === prePlan.planId &&
         prevProv === provider &&
         prevMod === chosen
@@ -951,6 +988,10 @@ export async function runCli(argv, opts = {}) {
       ai.deliveryStatus;
     const safeDetail = hasRestrictedScope ? sanitizeSafeErrorCode(detail, 'provider_error') : detail;
     const nextHint = ai.nextPlan?.planId ? ` · confirm=${ai.nextPlan.planId}` : '';
+    // Never echo a new executionKey here: the user must re-run the offline preview for the target.
+    const targetHint = CONFIRMATION_BLOCK_REASONS.has(ai.blockReason)
+      ? ` · next: run --preview-ai --ai ${provider} --model ${chosen}, then confirm with --confirm-plan and --confirm-execution`
+      : '';
     const errCodes = (ai.partOutcomes || [])
       .map((p) =>
         p?.errorCode
@@ -978,7 +1019,7 @@ export async function runCli(argv, opts = {}) {
         : null;
     stderr(
       sanitizeCliText(
-        `DiffFox [${category}]: plan=${ai.planId} · runStatus=${ai.runStatus} · reason=${safeDetail}${errHint}${nextHint}${errMsg ? ' · ' + errMsg : ''}\n`,
+        `DiffFox [${category}]: plan=${ai.planId} · runStatus=${ai.runStatus} · reason=${safeDetail}${errHint}${nextHint}${targetHint}${errMsg ? ' · ' + errMsg : ''}\n`,
         env,
       ),
     );

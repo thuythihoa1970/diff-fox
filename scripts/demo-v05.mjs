@@ -194,6 +194,10 @@ async function findSharedMultiPartBudget(repoDir, taskPath, workDir, netSpyPrelo
     String(bytes),
     '--max-requests',
     '5',
+    '--ai',
+    'openai',
+    '--model',
+    'gpt-5.4-mini',
     '--preview-ai',
     '--format',
     'json',
@@ -377,6 +381,37 @@ async function main() {
       '5',
     ];
 
+    // Step 1b (DF-510 / BB-1 regression): a confirmation made for gpt-5.4-mini must not send to gpt-5.4.
+    const reqCountBeforeBb1 = recordedRequests.length;
+    const bb1OutPath = join(workDir, 'bb1-model-switch.json');
+    const bb1Blocked = await runCliSubprocess(
+      [
+        ...commonArgs,
+        '--approve-context',
+        'billing.ts::renewPlan#current:L2-L5',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4',
+        '--confirm-plan',
+        planBefore.planId,
+        '--confirm-execution',
+        planBefore.executionKey,
+        '--out',
+        bb1OutPath,
+      ],
+      { cwd: workDir, env: { OPENAI_API_KEY: CANARIES.mockKey }, preloadCode: wirePreload },
+    );
+    assert.equal(bb1Blocked.status, 3, bb1Blocked.stderr);
+    assert.equal(recordedRequests.length, reqCountBeforeBb1, 'BB-1: 0 requests after model switch');
+    assert.equal(existsSync(bb1OutPath), false);
+    assert.match(bb1Blocked.stderr, /provider_or_model_changed/);
+    assert.match(bb1Blocked.stderr, /--preview-ai --ai openai --model gpt-5\.4/);
+    assertNoCanaries(bb1Blocked.stderr, 'bb1BlockedStderr');
+    console.log(
+      '1b. BB-1 (DF-510): xác nhận cho openai/gpt-5.4-mini dùng lại với gpt-5.4 → exit 3, 0 gọi mạng, không ghi báo cáo, hướng dẫn preview và xác nhận lại.',
+    );
+
     // Step 2: Run BEFORE revocation with HTTP 500 on part 2/3 -> snippet present, citation check, partial exit 5
     const partialBeforeOut = join(workDir, 'partial-before.json');
     currentExpectedPlanId = planBefore.planId;
@@ -394,6 +429,8 @@ async function main() {
         'gpt-5.4-mini',
         '--confirm-plan',
         planBefore.planId,
+        '--confirm-execution',
+        planBefore.executionKey,
         '--out',
         partialBeforeOut,
       ],
@@ -440,6 +477,8 @@ async function main() {
         'gpt-5.4-mini',
         '--confirm-plan',
         planBefore.planId,
+        '--confirm-execution',
+        planBefore.executionKey,
         '--retry-from',
         partialBeforeOut,
         '--out',
@@ -465,6 +504,8 @@ async function main() {
         'gpt-5.4-mini',
         '--confirm-plan',
         planAfter.planId,
+        '--confirm-execution',
+        planAfter.executionKey,
         '--retry-from',
         partialBeforeOut,
         '--out',
@@ -501,6 +542,8 @@ async function main() {
         'gpt-5.4-mini',
         '--confirm-plan',
         planAfter.planId,
+        '--confirm-execution',
+        planAfter.executionKey,
         '--out',
         partialAfterOut,
       ],
@@ -527,6 +570,8 @@ async function main() {
         'gpt-5.4-mini',
         '--confirm-plan',
         planAfter.planId,
+        '--confirm-execution',
+        planAfter.executionKey,
         '--retry-from',
         partialAfterOut,
         '--out',
@@ -593,6 +638,10 @@ async function main() {
         'pricing.ts',
         '--exclude',
         'secrets/',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
         '--preview-ai',
         '--format',
         'json',
@@ -626,6 +675,8 @@ async function main() {
         'gpt-5.4-mini',
         '--confirm-plan',
         exclPlan.planId,
+        '--confirm-execution',
+        exclPlan.executionKey,
         '--out',
         exclOut,
       ],

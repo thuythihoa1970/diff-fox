@@ -73,19 +73,20 @@ Start DiffFox from a trusted checkout with `npm ci` and `npm start`. Open [the l
 2. Enter the task and choose changed files under **Phạm vi review**. **Xem trước** lets you inspect each part before sending. **Chạy AI review** sends one request per part. You can stop future requests or retry the failed part. Requests already sent may incur charges. Only a complete run replaces previous results.
 3. Verify the quotes and reasoning in **Xem đề xuất**. Medium and high severity findings require human review. Low severity suggestions are optional. A human-confirmed failure remains a blocker across reruns in the same review. Editing the task invalidates earlier model output. The model cannot check off tasks, claim test results or approve the PR.
 
-List models or inspect scope offline first with `--preview-ai` (no API key, no network calls, and no Git remote fetches). Preview defaults to `--format json` (or use `--format text` and `--show-packets` to inspect approved payloads on `stdout`). Limit changed files with `--file`, exclude paths with `--exclude` (always wins), approve specific caller/callee snippets with `--approve-context "<nodeId>#(old|current)[:L<start>-L<end>]"`, or pass `--selection file.json` and `--max-requests` / `--max-packet-chars` / `--max-payload-bytes`. To send, use the **exact same scope** and pass the full `planId` from preview to `--confirm-plan`:
+List models or inspect scope offline first with `--preview-ai` (no API key, no network calls, and no Git remote fetches). Preview defaults to `--format json` (or use `--format text` and `--show-packets` to inspect approved payloads on `stdout`). Limit changed files with `--file`, exclude paths with `--exclude` (always wins), approve specific caller/callee snippets with `--approve-context "<nodeId>#(old|current)[:L<start>-L<end>]"`, or pass `--selection file.json` and `--max-requests` / `--max-packet-chars` / `--max-payload-bytes`. To send, use the **exact same scope** and the **same `--ai`/`--model`** you previewed, then pass the full `planId` to `--confirm-plan` and the `executionKey` printed by the preview to `--confirm-execution`. The key binds your confirmation to the provider and model (after alias and trim normalisation), so a confirmation made for one target is rejected before any network call (exit `3`, `provider_or_model_changed`) if you change the model or provider. Preview again with the new target and confirm again. Scripts that only passed `--confirm-plan` must add `--confirm-execution` from a `--preview-ai --ai <provider> --model <id>` run:
 
 ```sh
 node bin/difffox.mjs --models ollama
 node bin/difffox.mjs --repo ../project --base main --head HEAD \
   --task task.md --exclude secrets/ \
   --approve-context "billing.ts::renewPlan#current:L2-L5" \
-  --preview-ai --format text
+  --ai ollama --model qwen2.5-coder:7b --preview-ai --format text
 node bin/difffox.mjs --repo ../project --base main --head HEAD \
   --task task.md --exclude secrets/ \
   --approve-context "billing.ts::renewPlan#current:L2-L5" \
   --ai ollama --model qwen2.5-coder:7b \
-  --confirm-plan plan:sha256:9f8e7d6c5b4a3210 --out review.html
+  --confirm-plan plan:sha256:9f8e7d6c5b4a3210 \
+  --confirm-execution exec:sha256:1a2b3c4d5e6f7081 --out review.html
 ```
 
 Partial/shallow clones must fetch commits and blobs locally first (DiffFox blocks Git lazy-fetch). Use `--retry-from review.json` to reuse verified packet results from a partial or interrupted run when the `planId`, `provider` and `model` still match. Exit codes: `0` ok, `1` failed/IO, `2` CLI/Git/retry error, `3` blocked before network, `4` completed with incomplete evidence, `5` partial failure (`--out` kept for completed parts), `6` cancelled/revoked mid-run. If you use a local env file, pass `--env-file=.env` immediately after `node`.
