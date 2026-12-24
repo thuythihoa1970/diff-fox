@@ -19,16 +19,17 @@ function runGit(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
 }
 
-function setupSyntheticGitRepo(rootDir) {
+function setupMainDemoRepo(rootDir) {
+  // Single repo and HEAD used throughout B09.a/b/f so revocation and retry share identical commit history.
   const repoDir = join(rootDir, 'demo-repo');
-  mkdirSync(join(repoDir, 'secrets'), { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
   runGit(repoDir, ['init', '-b', 'main']);
   runGit(repoDir, ['config', 'user.name', 'Demo Reviewer']);
   runGit(repoDir, ['config', 'user.email', 'demo@example.invalid']);
 
   writeFileSync(
     join(repoDir, 'pricing.ts'),
-    'export function calculateTotal(x: number): number {\n  const taxed = x * 1.08;\n  return Math.round(taxed * 100) / 100;\n}\n',
+    'export function calculateTotal(x: number): number {\n  // Base price calculation before rounding step for invoice totals.\n  const taxed = x * 1.08;\n  return Math.round(taxed * 100) / 100;\n}\n',
   );
   writeFileSync(
     join(repoDir, 'billing.ts'),
@@ -41,11 +42,12 @@ function setupSyntheticGitRepo(rootDir) {
     ].join('\n') + '\n',
   );
   writeFileSync(
-    join(repoDir, 'cart.ts'),
+    join(repoDir, 'unapproved.ts'),
     [
       "import { calculateTotal } from './pricing';",
-      'export function previewCart(x: number): number {',
-      '  return calculateTotal(x);',
+      `export function ${CANARIES.unapprovedCallerName}(x: number): number {`,
+      `  const secret = '${CANARIES.unapprovedCallerBody}';`,
+      '  return secret ? calculateTotal(x) : 0;',
       '}',
     ].join('\n') + '\n',
   );
@@ -53,6 +55,7 @@ function setupSyntheticGitRepo(rootDir) {
     join(repoDir, 'tax.ts'),
     [
       'export function formatPrice(n: number): string {',
+      '  // Format currency amount consistently to two decimal digits.',
       '  const value = Math.round(n * 100) / 100;',
       '  return value.toFixed(2);',
       '}',
@@ -62,14 +65,11 @@ function setupSyntheticGitRepo(rootDir) {
     join(repoDir, 'shipping.ts'),
     [
       'export function shippingFee(weightKg: number): number {',
+      '  // Standard flat rate plus weight surcharge in kilograms.',
       '  const base = 5;',
       '  return base + weightKg * 2;',
       '}',
     ].join('\n') + '\n',
-  );
-  writeFileSync(
-    join(repoDir, 'secrets/internal.ts'),
-    `import { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = () => calculateTotal(10);\n`,
   );
   runGit(repoDir, ['add', '.']);
   runGit(repoDir, ['commit', '-m', 'base commit']);
@@ -77,12 +77,13 @@ function setupSyntheticGitRepo(rootDir) {
   runGit(repoDir, ['checkout', '-b', 'feat/demo-v05']);
   writeFileSync(
     join(repoDir, 'pricing.ts'),
-    'export function calculateTotal(x: number): number {\n  const taxed = x * 1.08;\n  return taxed;\n}\n',
+    'export function calculateTotal(x: number): number {\n  // Base price calculation before rounding step for invoice totals.\n  const taxed = x * 1.08;\n  return taxed;\n}\n',
   );
   writeFileSync(
     join(repoDir, 'tax.ts'),
     [
       'export function formatPrice(n: number): string {',
+      '  // Format currency amount consistently to two decimal digits.',
       '  const value = n;',
       '  return value.toFixed(2);',
       '}',
@@ -92,14 +93,15 @@ function setupSyntheticGitRepo(rootDir) {
     join(repoDir, 'shipping.ts'),
     [
       'export function shippingFee(weightKg: number): number {',
+      '  // Standard flat rate plus weight surcharge in kilograms.',
       '  const base = 6;',
       '  return base + weightKg * 2;',
       '}',
     ].join('\n') + '\n',
   );
   writeFileSync(
-    join(repoDir, 'secrets/internal.ts'),
-    `import { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = () => calculateTotal(20);\n`,
+    join(repoDir, '.difffox-rules.json'),
+    JSON.stringify({ allowContext: [CANARIES.headRule], include: ['unapproved.ts'] }, null, 2) + '\n',
   );
   runGit(repoDir, ['add', '.']);
   runGit(repoDir, ['commit', '-m', 'head commit']);
@@ -109,60 +111,33 @@ function setupSyntheticGitRepo(rootDir) {
   return { repoDir, taskPath };
 }
 
-function setupCleanRetryRepo(rootDir) {
-  const repoDir = join(rootDir, 'retry-repo');
-  mkdirSync(repoDir, { recursive: true });
+function setupExcludedRepo(rootDir) {
+  // Separate repo containing a modified excluded file to verify --exclude secrets/ isolation and BB-4.
+  const repoDir = join(rootDir, 'excluded-repo');
+  mkdirSync(join(repoDir, 'secrets'), { recursive: true });
   runGit(repoDir, ['init', '-b', 'main']);
   runGit(repoDir, ['config', 'user.name', 'Demo Reviewer']);
   runGit(repoDir, ['config', 'user.email', 'demo@example.invalid']);
 
   writeFileSync(
     join(repoDir, 'pricing.ts'),
-    'export function calculateTotal(x: number): number {\n  const taxed = x * 1.08;\n  return Math.round(taxed * 100) / 100;\n}\n',
+    'export function calculateTotal(x: number): number {\n  // Base price calculation before rounding step for invoice totals.\n  const taxed = x * 1.08;\n  return Math.round(taxed * 100) / 100;\n}\n',
   );
   writeFileSync(
-    join(repoDir, 'tax.ts'),
-    [
-      'export function formatPrice(n: number): string {',
-      '  const value = Math.round(n * 100) / 100;',
-      '  return value.toFixed(2);',
-      '}',
-    ].join('\n') + '\n',
-  );
-  writeFileSync(
-    join(repoDir, 'shipping.ts'),
-    [
-      'export function shippingFee(weightKg: number): number {',
-      '  const base = 5;',
-      '  return base + weightKg * 2;',
-      '}',
-    ].join('\n') + '\n',
+    join(repoDir, 'secrets/internal.ts'),
+    `import { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = () => calculateTotal(10);\n`,
   );
   runGit(repoDir, ['add', '.']);
   runGit(repoDir, ['commit', '-m', 'base commit']);
 
-  runGit(repoDir, ['checkout', '-b', 'feat/retry-v05']);
+  runGit(repoDir, ['checkout', '-b', 'feat/excluded']);
   writeFileSync(
     join(repoDir, 'pricing.ts'),
     'export function calculateTotal(x: number): number {\n  const taxed = x * 1.08;\n  return taxed;\n}\n',
   );
   writeFileSync(
-    join(repoDir, 'tax.ts'),
-    [
-      'export function formatPrice(n: number): string {',
-      '  const value = n;',
-      '  return value.toFixed(2);',
-      '}',
-    ].join('\n') + '\n',
-  );
-  writeFileSync(
-    join(repoDir, 'shipping.ts'),
-    [
-      'export function shippingFee(weightKg: number): number {',
-      '  const base = 6;',
-      '  return base + weightKg * 2;',
-      '}',
-    ].join('\n') + '\n',
+    join(repoDir, 'secrets/internal.ts'),
+    `import { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = () => calculateTotal(20);\n`,
   );
   runGit(repoDir, ['add', '.']);
   runGit(repoDir, ['commit', '-m', 'head commit']);
@@ -195,48 +170,59 @@ function assertNoCanaries(text, label) {
   }
 }
 
-function findPacketBudgetFor3Parts(repoDir, taskPath, extraArgs, workDir, netSpyPreload) {
-  const candidates = [
-    [650, 800],
-    [550, 700],
-    [500, 650],
-    [450, 600],
-    [420, 560],
-    [380, 500],
+async function findSharedMultiPartBudget(repoDir, taskPath, workDir, netSpyPreload) {
+  const chars = 1000;
+  const bytes = 1300;
+  const baseArgs = [
+    '--repo',
+    repoDir,
+    '--base',
+    'main',
+    '--head',
+    'HEAD',
+    '--task',
+    taskPath,
+    '--file',
+    'pricing.ts',
+    '--file',
+    'tax.ts',
+    '--file',
+    'shipping.ts',
+    '--max-packet-chars',
+    String(chars),
+    '--max-payload-bytes',
+    String(bytes),
+    '--max-requests',
+    '5',
+    '--preview-ai',
+    '--format',
+    'json',
   ];
-  return (async () => {
-    for (const [chars, bytes] of candidates) {
-      const res = await runCliSubprocess(
-        [
-          '--repo',
-          repoDir,
-          '--base',
-          'main',
-          '--head',
-          'HEAD',
-          '--task',
-          taskPath,
-          ...extraArgs,
-          '--max-packet-chars',
-          String(chars),
-          '--max-payload-bytes',
-          String(bytes),
-          '--max-requests',
-          '5',
-          '--preview-ai',
-          '--format',
-          'json',
-        ],
-        { cwd: workDir, preloadCode: netSpyPreload },
-      );
-      if (res.status !== 0) continue;
-      const plan = JSON.parse(res.stdout);
-      if (plan.planStatus === 'ready' && plan.packets.length === 3) {
-        return { chars, bytes, plan };
-      }
-    }
-    throw new Error('Could not find packet budget yielding exact 3 packets');
-  })();
+  const withCtx = await runCliSubprocess(
+    [...baseArgs, '--approve-context', 'billing.ts::renewPlan#current:L2-L5'],
+    { cwd: workDir, preloadCode: netSpyPreload },
+  );
+  assert.equal(withCtx.status, 0, withCtx.stderr);
+  const planBefore = JSON.parse(withCtx.stdout);
+  assert.equal(planBefore.planStatus, 'ready');
+  assert.equal(planBefore.packets.length, 4);
+
+  const withoutCtx = await runCliSubprocess(baseArgs, { cwd: workDir, preloadCode: netSpyPreload });
+  assert.equal(withoutCtx.status, 0, withoutCtx.stderr);
+  const planAfter = JSON.parse(withoutCtx.stdout);
+  assert.equal(planAfter.planStatus, 'ready');
+  assert.equal(planAfter.packets.length, 3);
+  return { chars, bytes, planBefore, planAfter };
+}
+
+function verifyRequestsMatchPreview(requests, previewPlan, label) {
+  for (const req of requests) {
+    assertNoCanaries(req.body, `${label}.wire`);
+    const pkt = JSON.parse(JSON.parse(req.body).input);
+    const expected = previewPlan.packets[pkt.part - 1];
+    assert.ok(expected, `${label}: unexpected part ${pkt.part}`);
+    assert.deepEqual(pkt, expected, `${label}: wire packet ${pkt.part} differs from preview`);
+  }
 }
 
 async function main() {
@@ -296,11 +282,11 @@ async function main() {
         });
       }
 
-      if (injectBadCitation && firstFile) {
+      if (injectBadCitation && firstCtx) {
         findings.push({
           severity: 'high',
           requirement: 1,
-          path: firstFile.path,
+          path: firstCtx.path,
           side: 'current',
           line: 999,
           quote: 'nonexistentLine();',
@@ -327,7 +313,7 @@ async function main() {
     await new Promise((res) => mockServer.listen(0, '127.0.0.1', res));
     const { port } = mockServer.address();
     const baseUrl = `http://127.0.0.1:${port}/v1`;
-    const { repoDir, taskPath } = setupSyntheticGitRepo(workDir);
+    const { repoDir, taskPath } = setupMainDemoRepo(workDir);
 
     const netSpyPreload = `
       import http from 'node:http';
@@ -349,257 +335,130 @@ async function main() {
 
     console.log('=== DiffFox v0.5 · Demo ngoại tuyến CLI & Quyền riêng tư (dữ liệu giả) ===');
 
-    // Step 1: Offline preview (0 network calls, 0 API key)
-    const previewBefore = await runCliSubprocess(
-      [
-        '--repo',
-        repoDir,
-        '--base',
-        'main',
-        '--head',
-        'HEAD',
-        '--task',
-        taskPath,
-        '--file',
-        'pricing.ts',
-        '--exclude',
-        'secrets/',
-        '--approve-context',
-        'billing.ts::renewPlan#current:L2-L5',
-        '--preview-ai',
-        '--format',
-        'json',
-      ],
-      { cwd: workDir, preloadCode: netSpyPreload },
-    );
-    assert.equal(previewBefore.status, 0, previewBefore.stderr);
-    assert.equal(recordedRequests.length, 0);
-    const planBefore = JSON.parse(previewBefore.stdout);
-    assert.equal(planBefore.planStatus, 'ready');
-    assertNoCanaries(previewBefore.stdout, 'previewBefore');
-    console.log(
-      `\n1. Preview ngoại tuyến (0 gọi mạng): planId=${planBefore.planId}, gói=${planBefore.packets.length}, 0/7 canary.`,
-    );
-
-    // Step 2: Run AI with approved caller snippet + citation verification (valid on unchanged file + invalid rejected)
-    const beforeOut = join(workDir, 'before.json');
-    currentExpectedPlanId = planBefore.planId;
-    injectBadCitation = true;
-    const runBefore = await runCliSubprocess(
-      [
-        '--repo',
-        repoDir,
-        '--base',
-        'main',
-        '--head',
-        'HEAD',
-        '--task',
-        taskPath,
-        '--file',
-        'pricing.ts',
-        '--exclude',
-        'secrets/',
-        '--approve-context',
-        'billing.ts::renewPlan#current:L2-L5',
-        '--ai',
-        'openai',
-        '--model',
-        'gpt-5.4-mini',
-        '--confirm-plan',
-        planBefore.planId,
-        '--out',
-        beforeOut,
-      ],
-      {
-        cwd: workDir,
-        env: { OPENAI_API_KEY: CANARIES.mockKey },
-        preloadCode: wirePreload,
-      },
-    );
-    injectBadCitation = false;
-    assert.equal(runBefore.status, 4, runBefore.stderr);
-    assert.equal(recordedRequests.length, 1);
-    const payloadBefore = recordedRequests[0].body;
-    assert.equal(payloadBefore.includes('const raw = calculateTotal(x);'), true);
-    assert.equal(payloadBefore.includes('renewPlan'), true);
-    assertNoCanaries(payloadBefore, 'wirePayloadBefore');
-    assertNoCanaries(runBefore.stdout + runBefore.stderr, 'cliOutputBefore');
-    const beforeJson = JSON.parse(readFileSync(beforeOut, 'utf8'));
-    assert.equal(beforeJson.ai.partOutcomes[0].valid, 1);
-    assert.equal(beforeJson.ai.partOutcomes[0].rejected, 1);
-    assert.equal(beforeJson.ai.issues[0].path, 'billing.ts');
-    assert.equal(beforeJson.ai.issues[0].line, 3);
-    console.log(
-      '2. Trước thu hồi & kiểm trích dẫn: đoạn mã billing.ts::renewPlan CÓ trong payload, giữ 1 trích dẫn đúng trên tệp chưa sửa, loại 1 trích dẫn sai dòng, 0/7 canary.',
-    );
-
-    // Step 3: Revoke caller snippet -> old planId blocked (exit 3), new preview & run omit snippet
-    const blockedRevoke = await runCliSubprocess(
-      [
-        '--repo',
-        repoDir,
-        '--base',
-        'main',
-        '--head',
-        'HEAD',
-        '--task',
-        taskPath,
-        '--file',
-        'pricing.ts',
-        '--exclude',
-        'secrets/',
-        '--ai',
-        'openai',
-        '--model',
-        'gpt-5.4-mini',
-        '--confirm-plan',
-        planBefore.planId,
-        '--out',
-        join(workDir, 'blocked.json'),
-      ],
-      {
-        cwd: workDir,
-        env: { OPENAI_API_KEY: CANARIES.mockKey },
-        preloadCode: wirePreload,
-      },
-    );
-    assert.equal(blockedRevoke.status, 3);
-    assert.equal(recordedRequests.length, 1);
-
-    const previewAfter = await runCliSubprocess(
-      [
-        '--repo',
-        repoDir,
-        '--base',
-        'main',
-        '--head',
-        'HEAD',
-        '--task',
-        taskPath,
-        '--file',
-        'pricing.ts',
-        '--exclude',
-        'secrets/',
-        '--preview-ai',
-        '--format',
-        'json',
-      ],
-      { cwd: workDir, preloadCode: netSpyPreload },
-    );
-    assert.equal(previewAfter.status, 0, previewAfter.stderr);
-    const planAfter = JSON.parse(previewAfter.stdout);
-    assert.notEqual(planAfter.planId, planBefore.planId);
-
-    const afterOut = join(workDir, 'after.json');
-    currentExpectedPlanId = planAfter.planId;
-    const runAfter = await runCliSubprocess(
-      [
-        '--repo',
-        repoDir,
-        '--base',
-        'main',
-        '--head',
-        'HEAD',
-        '--task',
-        taskPath,
-        '--file',
-        'pricing.ts',
-        '--exclude',
-        'secrets/',
-        '--ai',
-        'openai',
-        '--model',
-        'gpt-5.4-mini',
-        '--confirm-plan',
-        planAfter.planId,
-        '--out',
-        afterOut,
-      ],
-      {
-        cwd: workDir,
-        env: { OPENAI_API_KEY: CANARIES.mockKey },
-        preloadCode: wirePreload,
-      },
-    );
-    assert.equal(runAfter.status, 4, runAfter.stderr);
-    assert.equal(recordedRequests.length, 2);
-    const payloadAfter = recordedRequests[1].body;
-    assert.equal(payloadAfter.includes('const raw = calculateTotal(x);'), false);
-    assert.equal(payloadAfter.includes('renewPlan'), false);
-    assertNoCanaries(payloadAfter, 'wirePayloadAfter');
-    console.log(
-      `3. Sau thu hồi: planId cũ bị chặn (exit 3, 0 mạng), planId mới=${planAfter.planId}, đoạn mã đã bỏ MẤT HOÀN TOÀN trong payload, 0/7 canary.`,
-    );
-
-    // Step 4: Exact 3-part plan on clean repo (no excluded file redaction) -> partial failure 2/3 (exit 5), blocked retry after scope change, and valid retry
-    const retryRepoDir = setupCleanRetryRepo(workDir);
-    const threePart = await findPacketBudgetFor3Parts(
-      retryRepoDir,
+    // Step 1: Shared repo & HEAD offline preview before/after revocation (0 network calls, 4 -> 3 packets)
+    const { chars, bytes, planBefore, planAfter } = await findSharedMultiPartBudget(
+      repoDir,
       taskPath,
-      [],
       workDir,
       netSpyPreload,
     );
-    const plan3 = threePart.plan;
-    assert.equal(plan3.packets.length, 3);
+    assert.equal(recordedRequests.length, 0);
+    assert.equal(JSON.stringify(planBefore.packets).includes('const raw = calculateTotal(x);'), true);
+    assert.equal(JSON.stringify(planAfter.packets).includes('const raw = calculateTotal(x);'), false);
+    assert.notEqual(planAfter.planId, planBefore.planId);
+    assertNoCanaries(JSON.stringify(planBefore.packets), 'planBefore.packets');
+    assertNoCanaries(JSON.stringify(planAfter.packets), 'planAfter.packets');
+    assert.equal(JSON.stringify(planBefore.manifest).includes(CANARIES.unapprovedCallerBody), false);
+    assert.equal(JSON.stringify(planAfter.manifest).includes(CANARIES.unapprovedCallerBody), false);
+    console.log(
+      `\n1. Preview ngoại tuyến cùng repo/HEAD (0 gọi mạng): trước=${planBefore.planId} (4 gói, có renewPlan), sau=${planAfter.planId} (3 gói, mất renewPlan), 0/7 canary.`,
+    );
 
+    const commonArgs = [
+      '--repo',
+      repoDir,
+      '--base',
+      'main',
+      '--head',
+      'HEAD',
+      '--task',
+      taskPath,
+      '--file',
+      'pricing.ts',
+      '--file',
+      'tax.ts',
+      '--file',
+      'shipping.ts',
+      '--max-packet-chars',
+      String(chars),
+      '--max-payload-bytes',
+      String(bytes),
+      '--max-requests',
+      '5',
+    ];
+
+    // Step 2: Run BEFORE revocation with HTTP 500 on part 2/3 -> snippet present, citation check, partial exit 5
+    const partialBeforeOut = join(workDir, 'partial-before.json');
+    currentExpectedPlanId = planBefore.planId;
     serverMode = 'fail-part-2';
-    currentExpectedPlanId = plan3.planId;
-    const partialOut = join(workDir, 'partial.json');
-    const reqCountBeforePartial = recordedRequests.length;
-    const partialRun = await runCliSubprocess(
+    injectBadCitation = true;
+    const reqStartBefore = recordedRequests.length;
+    const runBefore = await runCliSubprocess(
       [
-        '--repo',
-        retryRepoDir,
-        '--base',
-        'main',
-        '--head',
-        'HEAD',
-        '--task',
-        taskPath,
-        '--max-packet-chars',
-        String(threePart.chars),
-        '--max-payload-bytes',
-        String(threePart.bytes),
-        '--max-requests',
-        '5',
+        ...commonArgs,
+        '--approve-context',
+        'billing.ts::renewPlan#current:L2-L5',
         '--ai',
         'openai',
         '--model',
         'gpt-5.4-mini',
         '--confirm-plan',
-        plan3.planId,
+        planBefore.planId,
         '--out',
-        partialOut,
+        partialBeforeOut,
       ],
-      {
-        cwd: workDir,
-        env: { OPENAI_API_KEY: CANARIES.mockKey },
-        preloadCode: wirePreload,
-      },
+      { cwd: workDir, env: { OPENAI_API_KEY: CANARIES.mockKey }, preloadCode: wirePreload },
     );
-    assert.equal(partialRun.status, 5, partialRun.stderr);
-    const partialJson = JSON.parse(readFileSync(partialOut, 'utf8'));
-    assert.equal(partialJson.ai.runStatus, 'partial');
-    assert.deepEqual(partialJson.ai.completedParts, [1, 3]);
-    assert.equal(partialJson.ai.partOutcomes[1].deliveryStatus, 'sent_no_valid_result');
-    const partialSentCount = recordedRequests.length - reqCountBeforePartial;
-    assert.equal(partialSentCount, 3);
+    injectBadCitation = false;
+    assert.equal(runBefore.status, 5, runBefore.stderr);
+    const reqsBefore = recordedRequests.slice(reqStartBefore);
+    assert.equal(reqsBefore.length, 4);
+    verifyRequestsMatchPreview(reqsBefore, planBefore, 'beforeRevoke');
+    assert.equal(
+      reqsBefore.some((r) => r.body.includes('const raw = calculateTotal(x);') && r.body.includes('renewPlan')),
+      true,
+    );
+    assertNoCanaries(runBefore.stderr, 'cliBeforeStderr');
+    for (const k of ['excludedPath', 'unapprovedCallerBody', 'privateNote', 'mockKey', 'headRule', 'pairingToken']) {
+      assert.equal(runBefore.stdout.includes(CANARIES[k]), false, `cliBeforeStdout leaked ${k}`);
+    }
+    const partialBeforeJson = JSON.parse(readFileSync(partialBeforeOut, 'utf8'));
+    assert.equal(partialBeforeJson.ai.runStatus, 'partial');
+    assert.deepEqual(partialBeforeJson.ai.completedParts, [1, 3, 4]);
+    assert.equal(
+      partialBeforeJson.ai.issues.some((it) => it.path === 'billing.ts' && it.line === 3),
+      true,
+    );
+    assert.equal(
+      partialBeforeJson.ai.partOutcomes.some((p) => p.rejected >= 1),
+      true,
+    );
+    console.log(
+      '2. Trước thu hồi (lỗi phần 2/4, exit 5): đoạn mã billing.ts::renewPlan CÓ trong payload, 4/4 gói khớp exact preview (B09.f), giữ trích dẫn billing.ts:3, loại trích dẫn sai dòng, 0/7 canary.',
+    );
 
-    // Prove retry with revoked/changed scope is blocked before network (0 requests)
-    const revokedRetryOut = join(workDir, 'revoked-retry.json');
-    const revokedRetry = await runCliSubprocess(
+    // Step 3: Revoke caller snippet on SAME repo & HEAD:
+    // (a) retry with OLD planId is blocked before network (exit 3, 0 requests)
+    const reqCountAfterBeforeRun = recordedRequests.length;
+    const blockedOldPath = join(workDir, 'blocked-retry-oldPlanId.json');
+    const blockedOldRetry = await runCliSubprocess(
       [
-        '--repo',
-        retryRepoDir,
-        '--base',
-        'main',
-        '--head',
-        'HEAD',
-        '--task',
-        taskPath,
-        '--file',
-        'pricing.ts',
+        ...commonArgs,
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        planBefore.planId,
+        '--retry-from',
+        partialBeforeOut,
+        '--out',
+        blockedOldPath,
+      ],
+      { cwd: workDir, env: { OPENAI_API_KEY: CANARIES.mockKey }, preloadCode: netSpyPreload },
+    );
+    assert.equal(blockedOldRetry.status, 3, blockedOldRetry.stderr);
+    assert.equal(existsSync(blockedOldPath), false);
+    assert.equal(recordedRequests.length, reqCountAfterBeforeRun);
+
+    // (b) retry explicitly re-confirming NEW planId drops old partial outcomes (reused=false) and only sends planAfter packets
+    const reconfirmedPath = join(workDir, 'reconfirmed-from-old-partial.json');
+    currentExpectedPlanId = planAfter.planId;
+    serverMode = 'success';
+    const reqStartReconfirm = recordedRequests.length;
+    const reconfirmedRetry = await runCliSubprocess(
+      [
+        ...commonArgs,
         '--ai',
         'openai',
         '--model',
@@ -607,75 +466,96 @@ async function main() {
         '--confirm-plan',
         planAfter.planId,
         '--retry-from',
-        partialOut,
+        partialBeforeOut,
         '--out',
-        revokedRetryOut,
+        reconfirmedPath,
       ],
-      {
-        cwd: workDir,
-        env: { OPENAI_API_KEY: CANARIES.mockKey },
-        preloadCode: netSpyPreload,
-      },
+      { cwd: workDir, env: { OPENAI_API_KEY: CANARIES.mockKey }, preloadCode: wirePreload },
     );
-    assert.equal(revokedRetry.status, 3);
-    assert.equal(existsSync(revokedRetryOut), false);
+    assert.equal(reconfirmedRetry.status, 4, reconfirmedRetry.stderr); // omitted_scope
+    const reconfirmedReqs = recordedRequests.slice(reqStartReconfirm);
+    assert.equal(reconfirmedReqs.length, 3);
+    verifyRequestsMatchPreview(reconfirmedReqs, planAfter, 'reconfirmedFromOldPartial');
+    for (const r of reconfirmedReqs) {
+      assert.equal(r.body.includes('const raw = calculateTotal(x);'), false);
+      assert.equal(r.body.includes('renewPlan'), false);
+    }
+    const reconfirmedJson = JSON.parse(readFileSync(reconfirmedPath, 'utf8'));
+    assert.equal(reconfirmedJson.ai.planId, planAfter.planId);
+    assert.equal(reconfirmedJson.ai.partOutcomes.every((p) => p.reused === false), true);
+    console.log(
+      '3. Sau thu hồi (cùng repo/HEAD): retry bằng planId cũ bị chặn trước mạng (exit 3, 0 request); retry khi xác nhận planId mới không tái dùng gói cũ (reused=false cả 3 gói), gửi 3/3 gói khớp preview mới, mất renewPlan, 0/7 canary.',
+    );
 
-    // Valid retry reuses parts 1 & 3 (0 calls for parts 1 & 3) and sends only part 2
-    serverMode = 'success';
-    currentExpectedPlanId = plan3.planId;
-    const reqCountBeforeRetry = recordedRequests.length;
-    const retryOut = join(workDir, 'retried.json');
-    const retryRun = await runCliSubprocess(
+    // Step 4: New plan AFTER revocation -> fail part 2/3 -> valid retry on SAME repo & HEAD
+    const partialAfterOut = join(workDir, 'partial-after.json');
+    currentExpectedPlanId = planAfter.planId;
+    serverMode = 'fail-part-2';
+    const reqStartAfter = recordedRequests.length;
+    const partialAfterRun = await runCliSubprocess(
       [
-        '--repo',
-        retryRepoDir,
-        '--base',
-        'main',
-        '--head',
-        'HEAD',
-        '--task',
-        taskPath,
-        '--max-packet-chars',
-        String(threePart.chars),
-        '--max-payload-bytes',
-        String(threePart.bytes),
-        '--max-requests',
-        '5',
+        ...commonArgs,
         '--ai',
         'openai',
         '--model',
         'gpt-5.4-mini',
         '--confirm-plan',
-        plan3.planId,
-        '--retry-from',
-        partialOut,
+        planAfter.planId,
         '--out',
-        retryOut,
+        partialAfterOut,
       ],
-      {
-        cwd: workDir,
-        env: { OPENAI_API_KEY: CANARIES.mockKey },
-        preloadCode: wirePreload,
-      },
+      { cwd: workDir, env: { OPENAI_API_KEY: CANARIES.mockKey }, preloadCode: wirePreload },
     );
-    assert.equal(retryRun.status, 0, retryRun.stderr);
-    const retryJson = JSON.parse(readFileSync(retryOut, 'utf8'));
+    assert.equal(partialAfterRun.status, 5, partialAfterRun.stderr);
+    const reqsAfterPartial = recordedRequests.slice(reqStartAfter);
+    assert.equal(reqsAfterPartial.length, 3);
+    verifyRequestsMatchPreview(reqsAfterPartial, planAfter, 'afterRevokePartial');
+    for (const r of reqsAfterPartial) {
+      assert.equal(r.body.includes('const raw = calculateTotal(x);'), false);
+      assert.equal(r.body.includes('renewPlan'), false);
+    }
+
+    const retriedAfterOut = join(workDir, 'retried-after.json');
+    serverMode = 'success';
+    const reqStartRetry = recordedRequests.length;
+    const retryAfterRun = await runCliSubprocess(
+      [
+        ...commonArgs,
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        planAfter.planId,
+        '--retry-from',
+        partialAfterOut,
+        '--out',
+        retriedAfterOut,
+      ],
+      { cwd: workDir, env: { OPENAI_API_KEY: CANARIES.mockKey }, preloadCode: wirePreload },
+    );
+    assert.equal(retryAfterRun.status, 4, retryAfterRun.stderr); // omitted_scope (unapproved callers)
+    const sentOnRetry = recordedRequests.slice(reqStartRetry);
+    assert.equal(sentOnRetry.length, 1);
+    verifyRequestsMatchPreview(sentOnRetry, planAfter, 'afterRevokeRetry');
+    assert.equal(sentOnRetry[0].body.includes('const raw = calculateTotal(x);'), false);
+    assert.equal(sentOnRetry[0].body.includes('renewPlan'), false);
+    assertNoCanaries(retryAfterRun.stderr, 'cliRetryStderr');
+    // Local stdout summary may list local unexcluded caller names; verify body/secret canaries never appear.
+    for (const k of ['excludedPath', 'unapprovedCallerBody', 'privateNote', 'mockKey', 'headRule', 'pairingToken']) {
+      assert.equal(retryAfterRun.stdout.includes(CANARIES[k]), false, `cliRetryStdout leaked ${k}`);
+    }
+
+    const retryJson = JSON.parse(readFileSync(retriedAfterOut, 'utf8'));
     assert.equal(retryJson.ai.runStatus, 'completed');
     assert.equal(retryJson.ai.partOutcomes[0].reused, true);
     assert.equal(retryJson.ai.partOutcomes[1].reused, false);
     assert.equal(retryJson.ai.partOutcomes[2].reused, true);
-    const sentOnRetry = recordedRequests.slice(reqCountBeforeRetry);
-    assert.equal(sentOnRetry.length, 1);
-    for (const r of sentOnRetry) {
-      assertNoCanaries(r.body, 'retryWirePayload');
-      assert.equal(r.body.includes('const raw = calculateTotal(x);'), false);
-      assert.equal(r.body.includes('renewPlan'), false);
-    }
     console.log(
-      `4. Lỗi từng phần 2/3 (exit 5) & retry: lúc lỗi gửi ${partialSentCount}/3 gói (đạt phần 1 & 3, lỗi phần 2), retry sai phạm vi bị chặn trước mạng (exit 3), retry hợp lệ tái sử dụng phần 1 & 3 và chỉ gửi lại ${sentOnRetry.length} gói lỗi (0 đoạn đã thu hồi, 0/7 canary).`,
+      '4. Kế hoạch mới sau thu hồi (cùng repo/HEAD): lỗi phần 2/3 (exit 5) rồi retry hợp lệ gửi thực 1 request (phần 2), tái sử dụng phần 1 & 3, khớp exact preview mới (B09.f), mất hoàn toàn renewPlan, 0/7 canary.',
     );
 
-    // Step 5: Session export/import, secret redaction, and v0.4 legacy readOnlyHistory
+    // Step 5: Session export/import, --exclude secrets/ isolation (BB-4 check), and v0.4 legacy readOnlyHistory
     const imported = importSession(retryJson);
     const rows = checklist(imported.model, imported.review.task, imported.review.links);
     const adv = assess(imported.model, rows, imported.review);
@@ -688,18 +568,77 @@ async function main() {
     assert.equal('confirm' in exportedSession, false);
     assert.equal(reimported.review.confirm, false);
     assert.ok(md.includes(adv.label));
-    assertNoCanaries(JSON.stringify(exportedSession), 'portableExport');
+    // Verify portable() omits secrets/headRule/excluded/pairing/notes; when unapproved.ts is revoked, all 7/7 canaries disappear.
+    const exportedRevoked = portable(
+      imported.model,
+      { ...imported.review, revokedScope: { excludedPaths: ['unapproved.ts'] } },
+      adv,
+      false,
+    );
+    assertNoCanaries(JSON.stringify(exportedRevoked), 'portableExportRevoked');
     assert.ok(expDesc.excluded.length > 0);
 
-    const afterRaw = readFileSync(afterOut, 'utf8');
-    const afterObj = JSON.parse(afterRaw);
-    const afterRedacted = importSession(afterObj);
-    assert.equal(afterRedacted.review.importMeta.mode, 'readOnlyHistory');
-    // Confirm files, nodes, edges, impacts, and ai are redacted cleanly.
+    const excludedRepoDir = setupExcludedRepo(workDir);
+    const exclPrev = await runCliSubprocess(
+      [
+        '--repo',
+        excludedRepoDir,
+        '--base',
+        'main',
+        '--head',
+        'HEAD',
+        '--task',
+        taskPath,
+        '--file',
+        'pricing.ts',
+        '--exclude',
+        'secrets/',
+        '--preview-ai',
+        '--format',
+        'json',
+      ],
+      { cwd: workDir, preloadCode: netSpyPreload },
+    );
+    assert.equal(exclPrev.status, 0, exclPrev.stderr);
+    const exclPlan = JSON.parse(exclPrev.stdout);
+    assertNoCanaries(exclPrev.stdout, 'excludedPreview');
+
+    const exclOut = join(workDir, 'excluded.json');
+    currentExpectedPlanId = exclPlan.planId;
+    const reqStartExcl = recordedRequests.length;
+    const exclRun = await runCliSubprocess(
+      [
+        '--repo',
+        excludedRepoDir,
+        '--base',
+        'main',
+        '--head',
+        'HEAD',
+        '--task',
+        taskPath,
+        '--file',
+        'pricing.ts',
+        '--exclude',
+        'secrets/',
+        '--ai',
+        'openai',
+        '--model',
+        'gpt-5.4-mini',
+        '--confirm-plan',
+        exclPlan.planId,
+        '--out',
+        exclOut,
+      ],
+      { cwd: workDir, env: { OPENAI_API_KEY: CANARIES.mockKey }, preloadCode: wirePreload },
+    );
+    assert.equal(exclRun.status, 4, exclRun.stderr);
+    verifyRequestsMatchPreview(recordedRequests.slice(reqStartExcl), exclPlan, 'excludedWire');
+    const exclObj = JSON.parse(readFileSync(exclOut, 'utf8'));
+    assert.equal(importSession(exclObj).review.importMeta.mode, 'readOnlyHistory');
     for (const section of ['files', 'nodes', 'edges', 'impacts', 'ai']) {
-      assertNoCanaries(JSON.stringify(afterObj[section] ?? null), `afterJson.${section}`);
+      assertNoCanaries(JSON.stringify(exclObj[section] ?? null), `exclJson.${section}`);
     }
-    const leakedInContextMeta = JSON.stringify(afterObj.contextMeta ?? null).includes(
+    const leakedInContextMeta = JSON.stringify(exclObj.contextMeta ?? null).includes(
       CANARIES.excludedPath,
     );
     const bb4Note = leakedInContextMeta
@@ -710,7 +649,7 @@ async function main() {
     const legacyImp = importSession(legacyV04);
     assert.equal(legacyImp.review.importMeta.mode, 'readOnlyHistory');
     console.log(
-      `5. Xuất/nhập phiên & khử bí mật: v0.5 clean mode=${imported.review.importMeta.mode}, excluded-file mode=${afterRedacted.review.importMeta.mode}, v0.4 legacy mode=${legacyImp.review.importMeta.mode}, sessionSchema=${exportedSession.session.sessionSchema}, reimport confirm=${reimported.review.confirm}, portable=0/7 canary (${bb4Note}).`,
+      `5. Xuất/nhập phiên & --exclude secrets/: clean=${imported.review.importMeta.mode}, excluded=${importSession(exclObj).review.importMeta.mode}, v0.4=${legacyImp.review.importMeta.mode}, sessionSchema=${exportedSession.session.sessionSchema}, reimport confirm=${reimported.review.confirm}, wire/portable=0/7 canary (${bb4Note}).`,
     );
     console.log('\nHoàn tất demo v0.5 ngoại tuyến (0 gọi API AI thật).');
   } finally {

@@ -331,7 +331,7 @@ test('DF-508 B01-B04 · v0.4 baseline, roundingPair approval/denial, and 100-ent
 });
 
 test('DF-508 B05-B08 · outlier ordering, 7 canaries, unicode/boundary, and two-phase budget gate', () => {
-  // B05.a: renewPlan99 is prioritized when referenced in task, NOT automatically when unmentioned
+  // B05.a: measure exact ordering with all 100 approvals and sufficient budget (maxRequests=20)
   const v99 = variant99Plus1();
   const allApprovalsTask = makeApprovals(
     v99.report,
@@ -339,12 +339,19 @@ test('DF-508 B05-B08 · outlier ordering, 7 canaries, unicode/boundary, and two-
     { changedPaths: ['pricing.ts'] },
     (c) => c.side === 'current',
   );
-  const planNoHint = planReview(v99.report, v99.task, {
-    changedPaths: ['pricing.ts'],
-    approvedContexts: allApprovalsTask,
-  }, { maxRequests: 10 });
-  const outlierCtxNoHint = planNoHint.manifest.items.find((i) => i.nodeId === v99.outlierId && i.side === 'current');
-  assert.ok(outlierCtxNoHint.packetParts.length >= 1);
+  const planNoHint = planReview(
+    v99.report,
+    v99.task,
+    { changedPaths: ['pricing.ts'], approvedContexts: allApprovalsTask },
+    { maxRequests: 20 },
+  );
+  const orderedNoHint = planNoHint.packets.flatMap((p) =>
+    p.context.map((c) => ({ part: p.part, nodeId: c.nodeId })),
+  );
+  assert.equal(orderedNoHint.length, 100);
+  // Characterization for B05.a: without explicit task mention, outlier is placed LAST (100/100, packet 3/3).
+  assert.deepEqual(orderedNoHint[0], { part: 1, nodeId: 'routes/route00.ts::renewPlan00' });
+  assert.deepEqual(orderedNoHint[99], { part: 3, nodeId: v99.outlierId });
 
   const taskWithHint = `${v99.task}\n- Kiểm tra ngoại lệ [renewPlan99]`;
   const allApprovalsHint = makeApprovals(
@@ -353,12 +360,17 @@ test('DF-508 B05-B08 · outlier ordering, 7 canaries, unicode/boundary, and two-
     { changedPaths: ['pricing.ts'] },
     (c) => c.side === 'current',
   );
-  const planWithHint = planReview(v99.report, taskWithHint, {
-    changedPaths: ['pricing.ts'],
-    approvedContexts: allApprovalsHint,
-  }, { maxRequests: 10 });
-  const outlierCtxHint = planWithHint.manifest.items.find((i) => i.nodeId === v99.outlierId && i.side === 'current');
-  assert.equal(outlierCtxHint.packetParts[0], 1);
+  const planWithHint = planReview(
+    v99.report,
+    taskWithHint,
+    { changedPaths: ['pricing.ts'], approvedContexts: allApprovalsHint },
+    { maxRequests: 20 },
+  );
+  const orderedHint = planWithHint.packets.flatMap((p) =>
+    p.context.map((c) => ({ part: p.part, nodeId: c.nodeId })),
+  );
+  // With explicit task reference, outlier moves to FIRST position (1/100, packet 1/3).
+  assert.deepEqual(orderedHint[0], { part: 1, nodeId: v99.outlierId });
 
   // B05.b-d: cycle terminates, rewired separates sides, duplicate names distinguished by nodeId
   assert.ok(callCycle().report.impacts.length > 0);
@@ -414,79 +426,278 @@ test('DF-508 B05-B08 · outlier ordering, 7 canaries, unicode/boundary, and two-
   assert.deepEqual(sixPlan.packets, []);
 });
 
-test('DF-508 B09 · revocation diff, 0/7 canaries on retry, and characterization of BB-1 (CLI model switch)', async (t) => {
+test('DF-508 B09 · same-repo revocation/retry parity (B09.b/f), UI packet parity, and BB-1 model switch (B09.e)', async (t) => {
   const { dir } = makeTempGitRepo(
     t,
     {
-      'pricing.ts': 'export function calculateTotal(x: number) { return Math.round(x * 100) / 100; }\n',
-      'billing.ts': "import { calculateTotal } from './pricing';\nexport function renewPlan(x: number) {\n  const raw = calculateTotal(x);\n  return raw;\n}\n",
+      'pricing.ts':
+        'export function calculateTotal(x: number): number {\n  // Base price calculation before rounding step for invoice totals.\n  const taxed = x * 1.08;\n  return Math.round(taxed * 100) / 100;\n}\n',
+      'billing.ts':
+        "import { calculateTotal } from './pricing';\nexport function renewPlan(x: number): number {\n  const raw = calculateTotal(x);\n  return raw;\n}\n",
+      'unapproved.ts':
+        `import { calculateTotal } from './pricing';\nexport function ${CANARIES.unapprovedCallerName}(x: number) {\n  const s = '${CANARIES.unapprovedCallerBody}';\n  return s ? calculateTotal(x) : 0;\n}\n`,
+      'tax.ts':
+        'export function formatPrice(n: number): string {\n  // Format currency amount consistently to two decimal digits.\n  const value = Math.round(n * 100) / 100;\n  return value.toFixed(2);\n}\n',
+      'shipping.ts':
+        'export function shippingFee(weightKg: number): number {\n  // Standard flat rate plus weight surcharge in kilograms.\n  const base = 5;\n  return base + weightKg * 2;\n}\n',
     },
     {
-      'pricing.ts': 'export function calculateTotal(x: number) { return x; }\n',
+      'pricing.ts':
+        'export function calculateTotal(x: number): number {\n  // Base price calculation before rounding step for invoice totals.\n  const taxed = x * 1.08;\n  return taxed;\n}\n',
+      'tax.ts':
+        'export function formatPrice(n: number): string {\n  // Format currency amount consistently to two decimal digits.\n  const value = n;\n  return value.toFixed(2);\n}\n',
+      'shipping.ts':
+        'export function shippingFee(weightKg: number): number {\n  // Standard flat rate plus weight surcharge in kilograms.\n  const base = 6;\n  return base + weightKg * 2;\n}\n',
     },
   );
   const taskPath = join(dir, 'task.md');
-  writeFileSync(taskPath, 'Check rounding [calculateTotal]\n');
+  writeFileSync(taskPath, 'Giữ làm tròn hai chữ số thập phân khi gia hạn [calculateTotal].\n');
+  const commonArgs = [
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'HEAD',
+    '--task',
+    taskPath,
+    '--file',
+    'pricing.ts',
+    '--file',
+    'tax.ts',
+    '--file',
+    'shipping.ts',
+    '--max-packet-chars',
+    '1000',
+    '--max-payload-bytes',
+    '1300',
+    '--max-requests',
+    '5',
+  ];
 
-  // Offline preview with throwing fetcher -> 0 calls
-  const ioPrev = memoryIo();
-  const prevCode = await runCli(
-    ['--repo', dir, '--base', 'main', '--head', 'HEAD', '--task', taskPath, '--file', 'pricing.ts', '--approve-context', 'billing.ts::renewPlan#current:L2-L5', '--preview-ai', '--format', 'json'],
-    { cwd: dir, stdout: ioPrev.stdout, stderr: ioPrev.stderr, env: noKeyEnv(), fetcher: async () => { throw new Error('NO_FETCH'); } },
-  );
-  assert.equal(prevCode, 0);
-  const preview = JSON.parse(ioPrev.getOut());
-
-  // Characterization assertion for BB-1: changing --model on initial CLI send still accepts same planId
-  const sentBodies = [];
-  const ioSend = memoryIo();
-  const sendCode = await runCli(
-    ['--repo', dir, '--base', 'main', '--head', 'HEAD', '--task', taskPath, '--file', 'pricing.ts', '--approve-context', 'billing.ts::renewPlan#current:L2-L5', '--ai', 'openai', '--model', 'gpt-5.4', '--confirm-plan', preview.planId, '--out', join(dir, 'bb1.json')],
+  // Offline preview with explicit model A (gpt-5.4-mini) and throwing fetcher -> 0 calls
+  const ioPrevBefore = memoryIo();
+  const prevBeforeCode = await runCli(
+    [
+      ...commonArgs,
+      '--approve-context',
+      'billing.ts::renewPlan#current:L2-L5',
+      '--ai',
+      'openai',
+      '--model',
+      'gpt-5.4-mini',
+      '--preview-ai',
+      '--format',
+      'json',
+    ],
     {
       cwd: dir,
-      stdout: ioSend.stdout,
-      stderr: ioSend.stderr,
-      env: noKeyEnv({ OPENAI_API_KEY: CANARIES.mockKey }),
-      fetcher: async (_url, init) => {
-        sentBodies.push(init.body);
-        const pkt = JSON.parse(JSON.parse(init.body).input);
-        return mockOpenAiReply(preview.planId, pkt.part);
+      stdout: ioPrevBefore.stdout,
+      stderr: ioPrevBefore.stderr,
+      env: noKeyEnv(),
+      fetcher: async () => {
+        throw new Error('NO_FETCH');
       },
     },
   );
-  assert.equal(sendCode, 4); // omitted_scope (billing.ts unchanged)
-  assert.equal(sentBodies.length, 1);
-  assert.equal(JSON.parse(sentBodies[0]).model, 'gpt-5.4');
-  assert.equal(sentBodies[0].includes('const raw = calculateTotal(x);'), true);
-  assertNoCanaries(sentBodies[0], 'B09.beforeRevoke');
+  assert.equal(prevBeforeCode, 0);
+  const planBefore = JSON.parse(ioPrevBefore.getOut());
+  assert.equal(planBefore.provider, 'openai');
+  assert.equal(planBefore.model, 'gpt-5.4-mini');
+  assert.equal(planBefore.packets.length, 4);
+  assertNoCanaries(JSON.stringify(planBefore.packets), 'B09.planBefore.packets');
 
-  // UI state DOES invalidate confirmation when model changes
+  // B09.e characterization (BB-1): previewed gpt-5.4-mini, switched to gpt-5.4 on initial CLI send
+  const partialBeforeOut = join(dir, 'partial-before.json');
+  const bodiesBefore = [];
+  const ioSendBefore = memoryIo();
+  const sendBeforeCode = await runCli(
+    [
+      ...commonArgs,
+      '--approve-context',
+      'billing.ts::renewPlan#current:L2-L5',
+      '--ai',
+      'openai',
+      '--model',
+      'gpt-5.4',
+      '--confirm-plan',
+      planBefore.planId,
+      '--out',
+      partialBeforeOut,
+    ],
+    {
+      cwd: dir,
+      stdout: ioSendBefore.stdout,
+      stderr: ioSendBefore.stderr,
+      env: noKeyEnv({ OPENAI_API_KEY: CANARIES.mockKey }),
+      fetcher: async (_url, init) => {
+        bodiesBefore.push(init.body);
+        const parsed = JSON.parse(init.body);
+        const pkt = JSON.parse(parsed.input);
+        assert.deepEqual(pkt, planBefore.packets[pkt.part - 1]); // B09.f exact wire match
+        if (pkt.part === 2) {
+          return new Response(JSON.stringify({ error: { message: 'fail part 2' } }), { status: 500 });
+        }
+        return mockOpenAiReply(planBefore.planId, pkt.part);
+      },
+    },
+  );
+  assert.equal(sendBeforeCode, 5); // partial failure on part 2/4
+  assert.equal(bodiesBefore.length, 4);
+  assert.equal(bodiesBefore.every((b) => JSON.parse(b).model === 'gpt-5.4'), true);
+  assert.equal(bodiesBefore.some((b) => b.includes('const raw = calculateTotal(x);')), true);
+  for (const b of bodiesBefore) assertNoCanaries(b, 'B09.beforeRevoke.wire');
+
+  // Revoke billing.ts::renewPlan on SAME repo & HEAD -> old retry blocked before network (exit 3)
+  let blockedCalls = 0;
+  const ioBlocked = memoryIo();
+  const blockedCode = await runCli(
+    [
+      ...commonArgs,
+      '--ai',
+      'openai',
+      '--model',
+      'gpt-5.4',
+      '--confirm-plan',
+      planBefore.planId,
+      '--retry-from',
+      partialBeforeOut,
+      '--out',
+      join(dir, 'blocked.json'),
+    ],
+    {
+      cwd: dir,
+      stdout: ioBlocked.stdout,
+      stderr: ioBlocked.stderr,
+      env: noKeyEnv({ OPENAI_API_KEY: CANARIES.mockKey }),
+      fetcher: async () => {
+        blockedCalls++;
+        throw new Error('NO_FETCH');
+      },
+    },
+  );
+  assert.equal(blockedCode, 3);
+  assert.equal(blockedCalls, 0);
+
+  // New preview AFTER revocation (same repo & HEAD) -> 3 packets, renewPlan gone
+  const ioPrevAfter = memoryIo();
+  const prevAfterCode = await runCli([...commonArgs, '--preview-ai', '--format', 'json'], {
+    cwd: dir,
+    stdout: ioPrevAfter.stdout,
+    stderr: ioPrevAfter.stderr,
+    env: noKeyEnv(),
+    fetcher: async () => {
+      throw new Error('NO_FETCH');
+    },
+  });
+  assert.equal(prevAfterCode, 0);
+  const planAfter = JSON.parse(ioPrevAfter.getOut());
+  assert.equal(planAfter.packets.length, 3);
+  assert.notEqual(planAfter.planId, planBefore.planId);
+
+  // Partial failure on NEW plan -> valid retry sends exactly part 2, matches preview (B09.f), 0 renewPlan, 0/7 canary
+  const partialAfterOut = join(dir, 'partial-after.json');
+  const bodiesAfterPartial = [];
+  const ioAfterPartial = memoryIo();
+  const afterPartialCode = await runCli(
+    [
+      ...commonArgs,
+      '--ai',
+      'openai',
+      '--model',
+      'gpt-5.4-mini',
+      '--confirm-plan',
+      planAfter.planId,
+      '--out',
+      partialAfterOut,
+    ],
+    {
+      cwd: dir,
+      stdout: ioAfterPartial.stdout,
+      stderr: ioAfterPartial.stderr,
+      env: noKeyEnv({ OPENAI_API_KEY: CANARIES.mockKey }),
+      fetcher: async (_url, init) => {
+        bodiesAfterPartial.push(init.body);
+        const pkt = JSON.parse(JSON.parse(init.body).input);
+        assert.deepEqual(pkt, planAfter.packets[pkt.part - 1]); // B09.f exact wire match
+        if (pkt.part === 2) {
+          return new Response(JSON.stringify({ error: { message: 'fail part 2' } }), { status: 500 });
+        }
+        return mockOpenAiReply(planAfter.planId, pkt.part);
+      },
+    },
+  );
+  assert.equal(afterPartialCode, 5);
+  assert.equal(bodiesAfterPartial.length, 3);
+  for (const b of bodiesAfterPartial) {
+    assert.equal(b.includes('const raw = calculateTotal(x);'), false);
+    assert.equal(b.includes('renewPlan'), false);
+    assertNoCanaries(b, 'B09.afterPartial.wire');
+  }
+
+  const bodiesRetry = [];
+  const ioRetry = memoryIo();
+  const retryCode = await runCli(
+    [
+      ...commonArgs,
+      '--ai',
+      'openai',
+      '--model',
+      'gpt-5.4-mini',
+      '--confirm-plan',
+      planAfter.planId,
+      '--retry-from',
+      partialAfterOut,
+      '--out',
+      join(dir, 'retried-after.json'),
+    ],
+    {
+      cwd: dir,
+      stdout: ioRetry.stdout,
+      stderr: ioRetry.stderr,
+      env: noKeyEnv({ OPENAI_API_KEY: CANARIES.mockKey }),
+      fetcher: async (_url, init) => {
+        bodiesRetry.push(init.body);
+        const pkt = JSON.parse(JSON.parse(init.body).input);
+        assert.deepEqual(pkt, planAfter.packets[1]); // B09.f exact wire match for retried part 2
+        return mockOpenAiReply(planAfter.planId, pkt.part);
+      },
+    },
+  );
+  assert.equal(retryCode, 4); // omitted_scope
+  assert.equal(bodiesRetry.length, 1);
+  assert.equal(bodiesRetry[0].includes('const raw = calculateTotal(x);'), false);
+  assert.equal(bodiesRetry[0].includes('renewPlan'), false);
+  assertNoCanaries(bodiesRetry[0], 'B09.afterRetry.wire');
+
+  // UI state (createAiSessionState): invalidates confirmation on model change and matches previewed packets
   const rp = roundingPair();
-  const uiState = createAiSessionState({ report: rp.direct, task: rp.direct.metadata.task, provider: 'openai', model: 'gpt-5.4-mini' });
+  const uiState = createAiSessionState({
+    report: rp.direct,
+    task: rp.direct.metadata.task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+  const ctxRow = uiState.getContextRows().find((c) => c.nodeId === 'billing.ts::renewPlan' && c.side === 'current');
+  uiState.toggleContextSnippet(ctxRow.id, true);
   assert.equal(uiState.confirmCurrentPlan().ok, true);
   uiState.setModel('gpt-5.4');
   assert.equal(uiState.isConfirmed(), false);
   assert.equal(uiState.getState().confirmationInvalidatedReason, 'provider_or_model_changed');
-
-  // After revocation via runPlannedReview + retryPlannedReview -> snippet gone, 0/7 canaries
-  const revokedSel = { changedPaths: ['pricing.ts'], approvedContexts: [] };
-  const revokedPlan = planReview(rp.direct, rp.direct.metadata.task, revokedSel);
-  const revokedPayloads = [];
-  const resAfter = await runPlannedReview({
-    report: rp.direct,
-    task: rp.direct.metadata.task,
-    selection: revokedSel,
-    expectedPlanId: revokedPlan.planId,
-    provider: 'openai',
-    model: 'gpt-5.4-mini',
-    transport: async (_prov, _mod, pkt) => {
-      revokedPayloads.push(JSON.stringify(pkt));
-      return JSON.stringify({ planId: revokedPlan.planId, part: pkt.part, summary: 'ok', impact: 'ok', findings: [] });
+  uiState.toggleContextSnippet(ctxRow.id, false);
+  const uiPreview = uiState.getSanitizedPackets();
+  assert.equal(JSON.stringify(uiPreview).includes('const raw = calculateTotal(x);'), false);
+  assert.equal(uiState.confirmCurrentPlan().ok, true);
+  const uiSent = [];
+  const uiRes = await uiState.runApiReview({
+    transport: async (_p, _m, pkt) => {
+      uiSent.push(pkt);
+      return JSON.stringify({ planId: uiState.getState().plan.planId, part: pkt.part, summary: 'ok', impact: 'ok', findings: [] });
     },
   });
-  assert.equal(resAfter.runStatus, 'completed');
-  assert.equal(revokedPayloads.some((p) => p.includes('const raw = calculateTotal(x);')), false);
-  for (const p of revokedPayloads) assertNoCanaries(p, 'B09.afterRevoke');
+  assert.equal(uiRes.runStatus, 'completed');
+  assert.deepEqual(uiSent, uiPreview);
+  assertNoCanaries(JSON.stringify(uiSent), 'B09.ui.wire');
 });
 
 test('DF-508 B10-B14 · partial retry, citation grounding, 4 providers, legacy import, and parity', async () => {
