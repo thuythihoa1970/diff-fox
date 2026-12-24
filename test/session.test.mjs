@@ -18,16 +18,18 @@ import {
 } from '../src/ai.mjs';
 import { runCli } from '../src/cli.mjs';
 import { computeTaskVersion, planReview } from '../src/plan.mjs';
+import { formatPromptForPacket } from '../src/run-core.mjs';
 import { checklist, markdown } from '../src/review.mjs';
 import {
+  SessionImportError,
   FORBIDDEN_AI_EXPORT_KEYS,
   FORBIDDEN_SESSION_KEYS,
-  SessionImportError,
   describeExportPayload,
   importSession,
   localReview,
   mergeRevokedScope,
   restoreIssues,
+  sanitizeReportForOutput,
   sessionKeys,
   portable,
 } from '../src/session.mjs';
@@ -1536,4 +1538,209 @@ test('TC9 · UI session export with secret in task reimports cleanly as readOnly
   forgedRedaction.metadata.task = 'Task changed without redaction marker';
   forgedRedaction.ai.task = forgedRedaction.metadata.task;
   assert.throws(() => importSession(forgedRedaction), SessionImportError);
+});
+
+test('DF-509 · redacts excluded dir/file/symbol/barrel/skipped across contextMeta, manifest, metadata, session, partial runs, round-trip, and manual prompt', async () => {
+  const exclDir = 'vaultdir_sess_509';
+  const exclFile = 'hiddenfile_sess_509.ts';
+  const exclBarrel = 'secretbarrel_sess_509.ts';
+  const exclSymbol = 'hiddenSymbolSess509';
+  const exclSkipped = 'skipped_sess_509.sql';
+  const exclPath = `${exclDir}/${exclFile}`;
+  const excludedTokens = [exclDir, exclFile, exclBarrel, exclSymbol, exclSkipped];
+  const assertNoExcluded = (value, label) => {
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    for (const tok of excludedTokens) {
+      assert.equal(text.includes(tok), false, `${label} leaked ${tok}`);
+    }
+  };
+
+  const task = 'Kiểm tra calculateTotal và renewPlan.';
+  const base = new Map([
+    ['pricing.ts', 'export function calculateTotal(x: number) {\n  return Math.round(x * 100) / 100;\n}\n'],
+    ['billing.ts', "import { calculateTotal } from './pricing';\nexport function renewPlan(x: number) {\n  return calculateTotal(x);\n}\n"],
+    [`${exclDir}/${exclBarrel}`, "export { calculateTotal } from '../pricing';\n"],
+    ['caller.ts', `import { calculateTotal } from './${exclDir}/${exclBarrel.replace('.ts', '')}';\nexport function callViaBarrel(x: number) {\n  return calculateTotal(x);\n}\n`],
+    [exclPath, `import { calculateTotal } from '../pricing';\nexport const ${exclSymbol} = () => {\n  return calculateTotal(10);\n};\n`],
+  ]);
+  const head = new Map([
+    ['pricing.ts', 'export function calculateTotal(x: number) {\n  return x * 1.08;\n}\n'],
+    ['billing.ts', "import { calculateTotal } from './pricing';\nexport function renewPlan(x: number) {\n  return calculateTotal(x);\n}\n"],
+    [`${exclDir}/${exclBarrel}`, "export { calculateTotal } from '../pricing';\n"],
+    ['caller.ts', `import { calculateTotal } from './${exclDir}/${exclBarrel.replace('.ts', '')}';\nexport function callViaBarrel(x: number) {\n  return calculateTotal(x);\n}\n`],
+    [exclPath, `import { calculateTotal } from '../pricing';\nexport const ${exclSymbol} = () => {\n  return calculateTotal(20);\n};\n`],
+  ]);
+
+  const report = analyze(base, head, {
+    ...meta,
+    task,
+    skipped: [`${exclDir}/${exclSkipped}`, 'docs/allowed.md'],
+    checks: [
+      { name: `test:${exclSymbol}`, status: 'failed', path: exclPath, line: 2, symbol: `${exclPath}::${exclSymbol}`, detail: `fail ${exclSymbol}`, suggestion: `fix ${exclFile}` },
+      { name: 'test:pricing', status: 'passed', path: 'pricing.ts', line: 1, symbol: 'pricing.ts::calculateTotal', detail: 'ok' },
+    ],
+    examples: {
+      [exclPath]: { path: exclPath, line: 2, value: exclSymbol },
+      'pricing.ts': { path: 'pricing.ts', line: 1, value: 'ok' },
+    },
+  });
+  report.stats.diagnostics.push({ path: exclPath, line: 1, side: 'current', text: `syntax ${exclSymbol}` });
+  report.stats.contracts.push({ path: exclPath, line: 1, owner: `${exclPath}::${exclSymbol}`, code: 2305, text: `contract ${exclSymbol}` });
+  report.contextMeta.omittedRefs.current.push({
+    from: 'pricing.ts::calculateTotal',
+    to: `${exclPath}::${exclSymbol}`,
+    kind: 'call',
+    targetPath: exclPath,
+    targetKind: 'function',
+    line: 1,
+  });
+
+  // 1. Manual prompt (formatPromptForPacket) with --exclude contains zero excluded tokens
+  const plan = planReview(report, task, {
+    changedPaths: ['pricing.ts', exclPath],
+    excludedPaths: [`${exclDir}/`],
+  });
+  for (const pkt of plan.packets) {
+    assertNoExcluded(formatPromptForPacket(pkt, plan.limits, { planId: plan.planId }), 'manualPrompt');
+  }
+
+  // 2. Partial AI run with excluded file preserves partial state & manifest.files count across sanitize + importSession
+  const sPartial = createAiSessionState({
+    report,
+    task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: { maxPacketChars: 900, maxPayloadBytes: 2000, maxRequests: 5 },
+  });
+  sPartial.toggleExcludedPath(`${exclDir}/`, true);
+  // Add a second changed file via custom two-file report with partial run
+  const twoBase = new Map([
+    ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 1; }\n`],
+    [exclPath, `export function ${exclSymbol}() { const pad = '${'b'.repeat(40)}'; return pad.length + 2; }\n`],
+  ]);
+  const twoHead = new Map([
+    ['a.ts', `export function fnA() { const pad = '${'a'.repeat(40)}'; return pad.length + 10; }\n`],
+    [exclPath, `export function ${exclSymbol}() { const pad = '${'b'.repeat(40)}'; return pad.length + 20; }\n`],
+  ]);
+  const twoReport = analyze(twoBase, twoHead, { ...meta, task: 'Check fnA.' });
+  const twoLimits = { maxPacketChars: 440, maxPayloadBytes: 1500, maxRequests: 5 };
+  const sTwoPartial = createAiSessionState({
+    report: twoReport,
+    task: 'Check fnA.',
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: twoLimits,
+  });
+  sTwoPartial.confirmCurrentPlan();
+  const partialRes = await sTwoPartial.runApiReview({
+    transport: async (_p, _m, pkt) => {
+      if (pkt.part === 2) throw new Error(`provider failed on ${exclPath}`);
+      return makeReplyForPkt(pkt, { planId: sTwoPartial.getState().plan.planId, part: pkt.part });
+    },
+  });
+  assert.equal(partialRes.runStatus, 'partial');
+  const partialWithExcluded = structuredClone(twoReport);
+  partialWithExcluded.ai = partialRes;
+  const origManifestFileCount = partialRes.manifest.files.length;
+  partialWithExcluded.ai.rejectedDetails.push({ path: exclPath, reason: 'invalid_field', line: 1 });
+  partialWithExcluded.ai.partOutcomes[1].rejectedDetails.push({ path: exclPath, reason: 'invalid_field', line: 1 });
+  const sanitizedPartial = sanitizeReportForOutput(partialWithExcluded, {
+    revokedScope: { excludedPaths: [`${exclDir}/`] },
+  });
+  assertNoExcluded(sanitizedPartial, 'sanitizedPartial');
+  assert.equal(sanitizedPartial.ai.manifest.files.length, origManifestFileCount);
+  assert.equal(sanitizedPartial.ai.runStatus, 'partial');
+  assert.deepEqual(sanitizedPartial.ai.completedParts, [1]);
+  assert.deepEqual(sanitizedPartial.ai.failedParts, [2]);
+  assert.equal(sanitizedPartial.ai.incompleteReasons.length > 0, true);
+  assert.equal(sanitizedPartial.ai.hasPartialScope, false);
+  const impPartial = importSession(sanitizedPartial);
+  assert.equal(impPartial.mode, 'readOnlyHistory');
+  assert.equal(impPartial.retryReusable, false);
+  assert.equal(impPartial.review.ai.runStatus, 'partial');
+
+  // 3. Full sanitizeReportForOutput on rich BB-4 report + round-trip import -> portable -> import (withNotes false & true)
+  const sanitized = sanitizeReportForOutput(report, {
+    revokedScope: { excludedPaths: [`${exclDir}/`] },
+  });
+  assertNoExcluded(sanitized, 'sanitizeReportForOutput');
+  assert.deepEqual(sanitized.metadata.skipped, ['docs/allowed.md']);
+  const barrelEntry = sanitized.contextMeta.edgeSiteViaPaths.current.find(
+    (e) => e.from === 'caller.ts::callViaBarrel' && e.to === 'pricing.ts::calculateTotal',
+  );
+  assert.ok(barrelEntry);
+  assert.equal(barrelEntry.sites[0].resolved, false);
+  assert.deepEqual(barrelEntry.sites[0].viaPaths, []);
+  assert.equal(sanitized.contextMeta.omittedRefs.current.length, 0);
+  assert.ok(sanitized.session.redactions.some((r) => r.kind === 'scope' && r.reason === 'revoked_scope'));
+
+  // Pre-export revocation with plaintext excludedPaths also strips private notes on excluded paths
+  const preRevReview = reviewed(report).review;
+  preRevReview.revokedScope = { excludedPaths: [`${exclDir}/`] };
+  preRevReview.notes.push({ location: `${exclPath}:2`, text: `private ${exclSymbol}` });
+  for (const withNotes of [false, true]) {
+    const expPre = JSON.parse(
+      JSON.stringify(
+        portable(report, preRevReview, assess(report, checklist(report, task), preRevReview), withNotes),
+      ),
+    );
+    assert.equal('contextMeta' in expPre, false);
+    assertNoExcluded(expPre, `portablePre(withNotes=${withNotes})`);
+  }
+
+  const imp1 = importSession(sanitized);
+  assert.equal(imp1.mode, 'readOnlyHistory');
+  assert.equal(imp1.retryReusable, false);
+  for (const withNotes of [false, true]) {
+    const exp1 = JSON.parse(
+      JSON.stringify(
+        portable(imp1.model, imp1.review, assess(imp1.model, checklist(imp1.model, imp1.review.task), imp1.review), withNotes),
+      ),
+    );
+    assert.equal('contextMeta' in exp1, false);
+    assertNoExcluded(exp1, `portable(withNotes=${withNotes})`);
+    const imp2 = importSession(exp1);
+    assert.equal(imp2.mode, 'readOnlyHistory');
+    assert.equal(imp2.retryReusable, false);
+    const exp2 = JSON.parse(
+      JSON.stringify(
+        portable(imp2.model, imp2.review, assess(imp2.model, checklist(imp2.model, imp2.review.task), imp2.review), withNotes),
+      ),
+    );
+    // Idempotency: scope/path/node tokens must NOT be double-hashed on re-export
+    assert.deepEqual(exp2.session.scope.excludedPaths, exp1.session.scope.excludedPaths);
+    assert.deepEqual(
+      exp2.files.map((f) => f.path),
+      exp1.files.map((f) => f.path),
+    );
+    assert.deepEqual(
+      exp2.nodes.map((n) => n.id),
+      exp1.nodes.map((n) => n.id),
+    );
+    assertNoExcluded(exp2, `reExport(withNotes=${withNotes})`);
+  }
+
+  // 4. Control without --exclude: contextMeta untouched, importSession returns verified & retryReusable: true
+  const controlReport = makeTwoFileReport('Kiểm tra hàm A và hàm B.');
+  const controlOrigMeta = structuredClone(controlReport.contextMeta);
+  const controlSanitized = sanitizeReportForOutput(controlReport);
+  assert.deepEqual(controlSanitized.contextMeta, controlOrigMeta);
+  const sControl = createAiSessionState({
+    report: controlReport,
+    task: 'Kiểm tra hàm A và hàm B.',
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+  });
+  sControl.confirmCurrentPlan();
+  const controlAi = await sControl.runApiReview({
+    transport: async (_p, _m, pkt) => makeReplyForPkt(pkt, { planId: sControl.getState().plan.planId, part: pkt.part }),
+  });
+  const revCtrl = reviewed(controlReport);
+  replaceAI(revCtrl.review, controlAi, controlReport);
+  const expCtrl = JSON.parse(
+    JSON.stringify(portable(controlReport, revCtrl.review, assess(controlReport, revCtrl.rows, revCtrl.review))),
+  );
+  const impCtrl = importSession(expCtrl);
+  assert.equal(impCtrl.mode, 'verified');
+  assert.equal(impCtrl.retryReusable, true);
 });

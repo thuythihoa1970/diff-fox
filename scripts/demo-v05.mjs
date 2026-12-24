@@ -635,15 +635,15 @@ async function main() {
     verifyRequestsMatchPreview(recordedRequests.slice(reqStartExcl), exclPlan, 'excludedWire');
     const exclObj = JSON.parse(readFileSync(exclOut, 'utf8'));
     assert.equal(importSession(exclObj).review.importMeta.mode, 'readOnlyHistory');
-    for (const section of ['files', 'nodes', 'edges', 'impacts', 'ai']) {
-      assertNoCanaries(JSON.stringify(exclObj[section] ?? null), `exclJson.${section}`);
-    }
+    const exclRaw = JSON.stringify(exclObj);
+    assertNoCanaries(exclRaw, 'exclJson.full');
+    assert.equal(exclRaw.includes('secrets/'), false, 'exclJson leaked excluded dir secrets/');
+    assert.equal(exclRaw.includes('internal.ts'), false, 'exclJson leaked excluded filename internal.ts');
     const leakedInContextMeta = JSON.stringify(exclObj.contextMeta ?? null).includes(
       CANARIES.excludedPath,
     );
-    const bb4Note = leakedInContextMeta
-      ? 'PHÁT HIỆN BB-4: contextMeta.edgeSiteViaPaths còn sót canary excludedPath'
-      : 'contextMeta sạch canary';
+    assert.equal(leakedInContextMeta, false, 'contextMeta leaked excludedPath canary (BB-4)');
+    const bb4Note = 'BB-4 đã khắc phục: contextMeta và toàn bộ JSON sạch canary/path bị loại';
 
     const legacyV04 = structuredClone(roundingPair().direct);
     const legacyImp = importSession(legacyV04);

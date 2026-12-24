@@ -15,7 +15,11 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { classifyCliOutcome, parseApproveContextSpec, runCli, sanitizeCliText } from '../src/cli.mjs';
+import { assess } from '../src/advice.mjs';
 import { snapshots } from '../src/git.mjs';
+import { checklist } from '../src/review.mjs';
+import { importSession } from '../src/session.mjs';
+import { resolveCitationTarget } from '../web/ai-state.js';
 
 const CLI_BIN = resolve('bin/difffox.mjs');
 
@@ -1696,4 +1700,238 @@ test('Helpers: parseApproveContextSpec & sanitizeCliText', () => {
   assert.ok(!redacted.includes('AIzaSyD12345'));
   assert.ok(!redacted.includes('tok_xyz'));
   assert.ok(!redacted.includes('val_secret'));
+});
+
+test('DF-509 CLI · no leaks of excluded dir/file/symbol/barrel/skipped in JSON, HTML (raw & decoded), stderr across non-AI and AI runs, plus control retry', async (t) => {
+  const exclDir = 'vaultdir_cli_509';
+  const exclFile = 'hiddenfile_cli_509.ts';
+  const exclBarrel = 'secretbarrel_cli_509.ts';
+  const exclSymbol = 'hiddenSymbolCli509';
+  const exclSkipped = 'skipped_cli_509.sql';
+  const tokens = [exclDir, exclFile, exclBarrel, exclSymbol, exclSkipped];
+  const assertClean = (text, label) => {
+    for (const tok of tokens) {
+      assert.equal(String(text).includes(tok), false, `${label} leaked ${tok}`);
+    }
+  };
+  const decodeModel = (html) => {
+    const m = html.match(/<script id="model" type="application\/json">([\s\S]*?)<\/script>/);
+    assert.ok(m, 'missing embedded model script');
+    return m[1].replace(/\\u003c/g, '<');
+  };
+
+  const cwd = makeTempRepo(
+    t,
+    {
+      'pricing.ts': 'export function calculateTotal(x: number) { return Math.round(x * 100) / 100; }\n',
+      'billing.ts': "import { calculateTotal } from './pricing';\nexport function renewPlan(x: number) { return calculateTotal(x); }\n",
+      [`${exclDir}/${exclBarrel}`]: "export { calculateTotal } from '../pricing';\n",
+      'caller.ts': `import { calculateTotal } from './${exclDir}/${exclBarrel.replace('.ts', '')}';\nexport function callViaBarrel(x: number) { return calculateTotal(x); }\n`,
+      [`${exclDir}/${exclFile}`]: `import { calculateTotal } from '../pricing';\nexport const ${exclSymbol} = () => calculateTotal(10);\n`,
+      [`${exclDir}/${exclSkipped}`]: 'SELECT 1;\n',
+    },
+    {
+      'pricing.ts': 'export function calculateTotal(x: number) { return x * 1.08; }\n',
+      'billing.ts': "import { calculateTotal } from './pricing';\nexport function renewPlan(x: number) { return calculateTotal(x); }\n",
+      [`${exclDir}/${exclBarrel}`]: "export { calculateTotal } from '../pricing';\n",
+      'caller.ts': `import { calculateTotal } from './${exclDir}/${exclBarrel.replace('.ts', '')}';\nexport function callViaBarrel(x: number) { return calculateTotal(x); }\n`,
+      [`${exclDir}/${exclFile}`]: `import { calculateTotal } from '../pricing';\nexport const ${exclSymbol} = () => calculateTotal(20);\n`,
+      [`${exclDir}/${exclSkipped}`]: 'SELECT 2;\n',
+    },
+  );
+  const taskFile = join(cwd, 'task.md');
+  writeFileSync(taskFile, 'Check calculateTotal rounding.\n');
+  const selFile = join(cwd, 'selection.json');
+  writeFileSync(selFile, JSON.stringify({ excludedPaths: [`${exclDir}/`] }));
+
+  // 1) Non-AI with --exclude and with --selection
+  for (const [label, extraArgs] of [
+    ['excludeFlag', ['--exclude', `${exclDir}/`]],
+    ['selectionFile', ['--selection', selFile]],
+  ]) {
+    const outJson = join(cwd, `no-ai-${label}.json`);
+    const outHtml = join(cwd, `no-ai-${label}.html`);
+    const io = createMemoryIO();
+    assert.equal(
+      await runCli(['--repo', cwd, '--task', taskFile, ...extraArgs, '--out', outJson], {
+        cwd,
+        env: cleanNoKeyEnv(),
+        stdout: io.stdout,
+        stderr: io.stderr,
+      }),
+      0,
+    );
+    assert.equal(
+      await runCli(['--repo', cwd, '--task', taskFile, ...extraArgs, '--out', outHtml], {
+        cwd,
+        env: cleanNoKeyEnv(),
+        stdout: io.stdout,
+        stderr: io.stderr,
+      }),
+      0,
+    );
+    const rawJson = readFileSync(outJson, 'utf8');
+    const rawHtml = readFileSync(outHtml, 'utf8');
+    const decoded = decodeModel(rawHtml);
+    assertClean(rawJson, `noAi.${label}.json`);
+    assertClean(rawHtml, `noAi.${label}.htmlRaw`);
+    assertClean(decoded, `noAi.${label}.htmlDecoded`);
+    assertClean(io.getOut(), `noAi.${label}.stdout`);
+    assertClean(io.getErr(), `noAi.${label}.stderr`);
+
+    const imp = importSession(rawJson);
+    assert.equal(imp.mode, 'readOnlyHistory');
+    assert.equal(imp.retryReusable, false);
+    const nav = resolveCitationTarget(imp.model, {
+      path: 'pricing.ts',
+      side: 'current',
+      line: 1,
+      quote: 'export function calculateTotal(x: number) { return x * 1.08; }',
+    });
+    assert.equal(nav.ok, true);
+    const rows = checklist(imp.model, imp.review.task);
+    assert.equal(assess(imp.model, rows, imp.review).status, 'review');
+  }
+
+  // 2) With --ai (mock fetcher, 0 real calls) + --exclude: zero leaks, readOnlyHistory, --retry-from rejected (exit 2)
+  const ioPrev = createMemoryIO();
+  assert.equal(
+    await runCli(
+      ['--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`, '--preview-ai', '--format', 'json'],
+      { cwd, env: cleanNoKeyEnv(), stdout: ioPrev.stdout, stderr: ioPrev.stderr },
+    ),
+    0,
+  );
+  const exclPlan = JSON.parse(ioPrev.getOut());
+  const aiJson = join(cwd, 'with-ai-excl.json');
+  const aiHtml = join(cwd, 'with-ai-excl.html');
+  const ioAi = createMemoryIO();
+  const mockOk = async (_url, opts) => {
+    const pkt = JSON.parse(JSON.parse(opts.body).input);
+    return makeMockOpenAiResponse(exclPlan.planId, pkt.part, 'checked');
+  };
+  assert.equal(
+    await runCli(
+      [
+        '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', exclPlan.planId, '--out', aiJson,
+      ],
+      { cwd, env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }), stdout: ioAi.stdout, stderr: ioAi.stderr, fetcher: mockOk },
+    ),
+    4,
+  );
+  assert.equal(
+    await runCli(
+      [
+        '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', exclPlan.planId, '--out', aiHtml,
+      ],
+      { cwd, env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }), stdout: ioAi.stdout, stderr: ioAi.stderr, fetcher: mockOk },
+    ),
+    4,
+  );
+  const aiJsonRaw = readFileSync(aiJson, 'utf8');
+  const aiHtmlRaw = readFileSync(aiHtml, 'utf8');
+  assertClean(aiJsonRaw, 'ai.json');
+  assertClean(aiHtmlRaw, 'ai.htmlRaw');
+  assertClean(decodeModel(aiHtmlRaw), 'ai.htmlDecoded');
+  assertClean(ioAi.getErr(), 'ai.stderr');
+  const impAi = importSession(aiJsonRaw);
+  assert.equal(impAi.mode, 'readOnlyHistory');
+  assert.equal(impAi.retryReusable, false);
+  let blockedRetryCalls = 0;
+  assert.equal(
+    await runCli(
+      [
+        '--repo', cwd, '--task', taskFile, '--exclude', `${exclDir}/`,
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', exclPlan.planId,
+        '--retry-from', aiJson, '--out', join(cwd, 'no-retry-excl.json'),
+      ],
+      {
+        cwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async () => {
+          blockedRetryCalls++;
+          throw new Error('Must not call');
+        },
+      },
+    ),
+    2,
+  );
+  assert.equal(blockedRetryCalls, 0);
+
+  // 3) Control without --exclude: verified & retryReusable: true, --retry-from reuses packet 1
+  const ctrlCwd = makeTempRepo(
+    t,
+    {
+      'a.ts': `export function fnA() { const p = '${'a'.repeat(30)}'; return p.length + 1; }\n`,
+      'b.ts': `export function fnB() { const p = '${'b'.repeat(30)}'; return p.length + 2; }\n`,
+    },
+    {
+      'a.ts': `export function fnA() { const p = '${'a'.repeat(30)}'; return p.length + 10; }\n`,
+      'b.ts': `export function fnB() { const p = '${'b'.repeat(30)}'; return p.length + 20; }\n`,
+    },
+  );
+  const ctrlTask = join(ctrlCwd, 'task.md');
+  writeFileSync(ctrlTask, 'Check fnA and fnB.\n');
+  const ioCtrlPrev = createMemoryIO();
+  assert.equal(
+    await runCli(
+      ['--repo', ctrlCwd, '--task', ctrlTask, '--max-packet-chars', '420', '--preview-ai', '--format', 'json'],
+      { cwd: ctrlCwd, env: cleanNoKeyEnv(), stdout: ioCtrlPrev.stdout, stderr: ioCtrlPrev.stderr },
+    ),
+    0,
+  );
+  const ctrlPlan = JSON.parse(ioCtrlPrev.getOut());
+  assert.equal(ctrlPlan.packets.length, 2);
+  const ctrlPartial = join(ctrlCwd, 'ctrl-partial.json');
+  assert.equal(
+    await runCli(
+      [
+        '--repo', ctrlCwd, '--task', ctrlTask, '--max-packet-chars', '420',
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', ctrlPlan.planId, '--out', ctrlPartial,
+      ],
+      {
+        cwd: ctrlCwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async (_url, opts) => {
+          const pkt = JSON.parse(JSON.parse(opts.body).input);
+          if (pkt.part === 2) return new Response('err', { status: 500 });
+          return makeMockOpenAiResponse(ctrlPlan.planId, 1, 'part1 ok');
+        },
+      },
+    ),
+    5,
+  );
+  const impCtrl = importSession(readFileSync(ctrlPartial, 'utf8'));
+  assert.equal(impCtrl.mode, 'verified');
+  assert.equal(impCtrl.retryReusable, true);
+  let retrySentParts = [];
+  const ctrlDone = join(ctrlCwd, 'ctrl-done.json');
+  assert.equal(
+    await runCli(
+      [
+        '--repo', ctrlCwd, '--task', ctrlTask, '--max-packet-chars', '420',
+        '--ai', 'openai', '--model', 'gpt-5.4-mini', '--confirm-plan', ctrlPlan.planId,
+        '--retry-from', ctrlPartial, '--out', ctrlDone,
+      ],
+      {
+        cwd: ctrlCwd,
+        env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-0000' }),
+        stdout: createMemoryIO().stdout,
+        stderr: createMemoryIO().stderr,
+        fetcher: async (_url, opts) => {
+          const pkt = JSON.parse(JSON.parse(opts.body).input);
+          retrySentParts.push(pkt.part);
+          return makeMockOpenAiResponse(ctrlPlan.planId, pkt.part, 'part2 ok');
+        },
+      },
+    ),
+    0,
+  );
+  assert.deepEqual(retrySentParts, [2]);
 });

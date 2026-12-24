@@ -569,8 +569,9 @@ export function formatPreviewText(preview, { showPackets = false } = {}) {
   return lines.join('\n') + '\n';
 }
 
-function writeReportOutput(outPath, model, force, env = {}) {
-  const cleanModel = sanitizeReportForOutput(model, { env });
+function writeReportOutput(outPath, model, force, env = {}, excludedPaths = []) {
+  const revokedScope = Array.isArray(excludedPaths) && excludedPaths.length > 0 ? { excludedPaths } : undefined;
+  const cleanModel = sanitizeReportForOutput(model, { env, revokedScope });
   const json = JSON.stringify(cleanModel);
   const result = /\.html$/i.test(outPath)
     ? readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8').replace(
@@ -796,9 +797,22 @@ export async function runCli(argv, opts = {}) {
 
     const model = buildModel(snap);
 
+    const effectiveExcludedPaths = [
+      ...(Array.isArray(selectionData?.excludedPaths) ? selectionData.excludedPaths : []),
+      ...cliExcludes,
+    ];
+
     if (!provider && !isPreview) {
-      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env);
-      writeAssessSummary(stdout, stderr, outLabel, cleanModel, cleanModel.metadata.task, snap.skipped, env);
+      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env, effectiveExcludedPaths);
+      writeAssessSummary(
+        stdout,
+        stderr,
+        outLabel,
+        cleanModel,
+        cleanModel.metadata.task,
+        cleanModel.metadata.skipped || [],
+        env,
+      );
       return 0;
     }
 
@@ -898,8 +912,16 @@ export async function runCli(argv, opts = {}) {
 
     if (shouldWriteAiOutput(ai)) {
       model.ai = ai;
-      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env);
-      writeAssessSummary(stdout, stderr, outLabel, cleanModel, cleanModel.metadata.task, snap.skipped, env);
+      const cleanModel = writeReportOutput(outPath, model, Boolean(v.force), env, effectiveExcludedPaths);
+      writeAssessSummary(
+        stdout,
+        stderr,
+        outLabel,
+        cleanModel,
+        cleanModel.metadata.task,
+        cleanModel.metadata.skipped || [],
+        env,
+      );
       if (exitCode !== 0) {
         const reasons =
           Array.isArray(ai.incompleteReasons) && ai.incompleteReasons.length
