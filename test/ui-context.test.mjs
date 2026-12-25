@@ -29,7 +29,23 @@ import {
   renderRevokeControlsHtml,
   renderSentDisclosureHtml,
 } from '../web/ai.js';
-import { CANARIES, leakAndExclusion, roundingPair, sameLineAccessors } from '../fixtures/context.mjs';
+import {
+  MASKED_CODE_SPECIFIER,
+  MASKED_NAME,
+  MASKED_NOTE,
+  MASKED_PATH,
+  buildFlowContextIndex,
+  captureReturnAnchor,
+  clampScrollPosition,
+  formatRowNoteState,
+  isRectInsideContainer,
+  maskExcludedCode,
+  maskExcludedImportsInLine,
+  renderFlowStatusHtml,
+  resolveReturnTarget,
+} from '../web/flow-state.js';
+import { mergeRevokedScope } from '../src/session.mjs';
+import { CANARIES, leakAndExclusion, roundingPair, sameLineAccessors, wideCallers100 } from '../fixtures/context.mjs';
 import { meta } from '../fixtures/review.mjs';
 
 const ROOT = resolve(new URL('..', import.meta.url).pathname);
@@ -1228,4 +1244,409 @@ test('DF-506.9 · preserves prior session disclosure across revoke->manual and s
   assert.match(retryHtml, /Dữ liệu đã chuyển cho provider \(1 gói\)/);
   assert.match(retryHtml, /Gói tái sử dụng từ lượt trước \(1 gói · không gửi lại\)/);
   assert.match(retryHtml, /Lịch sử phát dữ liệu các lượt trước trong phiên \(2 gói\)/);
+});
+
+test('DF-511 BB-2 · return anchor resolution, fallback ordering, and scroll clamping', () => {
+  const rows = [
+    { key: 'task:0:A', kind: 'task' },
+    { key: 'impact:routes/r0.ts::fn0', kind: 'impact' },
+    { key: 'impact:routes/r1.ts::fn1', kind: 'impact' },
+    { key: 'impact:routes/r2.ts::fn2', kind: 'impact' },
+  ];
+
+  // Exact match wins even when row index shifts after rebuild
+  const anchor = captureReturnAnchor({
+    tab: 'checks',
+    row: rows[2],
+    rowIndex: 2,
+    sideScrollTop: 2168,
+    windowScrollX: 0,
+    windowScrollY: 420,
+  });
+  const shifted = [{ key: 'task:0:NEW', kind: 'task' }, ...rows];
+  assert.deepEqual(resolveReturnTarget(shifted, anchor), {
+    type: 'row',
+    rowIndex: 3,
+    rowKey: 'impact:routes/r1.ts::fn1',
+    exact: true,
+  });
+
+  // Missing row falls back to nearest row of same kind, then first row, then tab
+  const withoutR1 = rows.filter((r) => r.key !== 'impact:routes/r1.ts::fn1');
+  assert.deepEqual(resolveReturnTarget(withoutR1, anchor), {
+    type: 'row',
+    rowIndex: 2,
+    rowKey: 'impact:routes/r2.ts::fn2',
+    exact: false,
+  });
+  const tasksOnly = [{ key: 'task:0:A', kind: 'task' }];
+  assert.deepEqual(resolveReturnTarget(tasksOnly, anchor), {
+    type: 'row',
+    rowIndex: 0,
+    rowKey: 'task:0:A',
+    exact: false,
+  });
+  assert.deepEqual(resolveReturnTarget([], anchor), {
+    type: 'tab',
+    tab: 'checks',
+    rowIndex: -1,
+    rowKey: null,
+  });
+  assert.deepEqual(resolveReturnTarget(rows, captureReturnAnchor({ tab: 'files' })), {
+    type: 'tab',
+    tab: 'files',
+    rowIndex: -1,
+    rowKey: null,
+  });
+
+  // Scroll clamping handles desktop side pane, mobile windowY, and shrinking viewport
+  assert.equal(clampScrollPosition(2168, 5000, 700), 2168);
+  assert.equal(clampScrollPosition(4800, 5000, 700), 4300);
+  assert.equal(clampScrollPosition(-20, 5000, 700), 0);
+  assert.equal(clampScrollPosition(500, 300, 700), 0);
+
+  // Viewport visibility check
+  assert.equal(isRectInsideContainer({ top: 100, bottom: 160 }, { top: 80, bottom: 500 }), true);
+  assert.equal(isRectInsideContainer({ top: 60, bottom: 160 }, { top: 80, bottom: 500 }), false);
+  assert.equal(isRectInsideContainer({ top: 450, bottom: 520 }, { top: 80, bottom: 500 }), false);
+});
+
+test('DF-511 BB-3 · 4-tier flow status reasons, in-place revocation cache invalidation, barrel masking, and per-snippet permissions', () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error('NO_NETWORK_ALLOWED_IN_FLOW_STATE');
+  };
+  try {
+    // 1. Local preview (no AI) on wideCallers100 shows not_approved with 0 network calls
+    const wide = wideCallers100();
+    const wideBefore = JSON.stringify(wide);
+    const wideIdx = buildFlowContextIndex(wide, { task: wide.metadata.task });
+    assert.equal(wideIdx.source, 'local_preview');
+    const row29Status = wideIdx.getNodeStatus('route29.ts::renewPlan29');
+    assert.equal(row29Status.overallReason, 'not_approved');
+    const row29Html = renderFlowStatusHtml(row29Status);
+    assert.match(row29Html, /not_approved/);
+    assert.equal(JSON.stringify(wide), wideBefore); // never mutates model
+
+    // 2. All 6 reasons render clearly in status HTML (planned, not_approved, excluded_path, outside_selection, missing_source, budget_exceeded)
+    const multiBase = new Map([
+      ['pricing.ts', 'export function calculateTotal(x: number) { return Math.round(x * 100) / 100; }\n'],
+      [
+        'billing.ts',
+        [
+          "import { calculateTotal } from './pricing';",
+          'export function renewPlanA(x: number) {',
+          '  return calculateTotal(x);',
+          '}',
+          'export function renewPlanB(x: number) {',
+          '  return calculateTotal(x + 1);',
+          '}',
+        ].join('\n'),
+      ],
+      ['extra.ts', 'export function untouched() { return 42; }\n'],
+      ['secrets/vault.ts', `import { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = () => calculateTotal(1);\n`],
+    ]);
+    const multiHead = new Map([
+      ['pricing.ts', 'export function calculateTotal(x: number) { return x; }\n'],
+      ['billing.ts', multiBase.get('billing.ts')],
+      ['extra.ts', 'export function untouched() { return 42; }\n'],
+      ['secrets/vault.ts', `import { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = () => calculateTotal(2);\n`],
+    ]);
+    const multiReport = analyze(multiBase, multiHead, { ...meta, task: 'check calculateTotal' });
+    if (!multiReport.nodes.some((n) => n.id === 'extra.ts::untouched')) {
+      multiReport.nodes.push({
+        id: 'extra.ts::untouched',
+        name: 'untouched',
+        path: 'extra.ts',
+        kind: 'function',
+        state: 'same',
+        test: false,
+        old: { line: 1, code: 'export function untouched() { return 42; }', steps: [] },
+        current: { line: 1, code: 'export function untouched() { return 42; }', steps: [] },
+      });
+    }
+    const nodeA = multiReport.nodes.find((n) => n.id === 'billing.ts::renewPlanA');
+    const nodeB = multiReport.nodes.find((n) => n.id === 'billing.ts::renewPlanB');
+    const idACur = `${nodeA.id}#current:L${nodeA.current.line}-L${nodeA.current.line + 2}`;
+    const idAOld = `${nodeA.id}#old:L${nodeA.old.line}-L${nodeA.old.line + 2}`;
+    const idBCur = `${nodeB.id}#current:L${nodeB.current.line}-L${nodeB.current.line + 2}`;
+
+    const reviewWithAi = {
+      task: multiReport.metadata.task,
+      revokedScope: { excludedPaths: ['secrets/'], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
+      ai: {
+        planId: 'plan:sha256:df511test',
+        runStatus: 'completed',
+        manual: false,
+        manifest: {
+          files: [
+            { path: 'pricing.ts', planStatus: 'planned', packetParts: [1] },
+            { path: 'secrets/vault.ts', planStatus: 'omitted', reason: 'excluded_path', packetParts: [] },
+          ],
+          items: [
+            { id: idACur, nodeId: nodeA.id, path: 'billing.ts', side: 'current', span: { startLine: nodeA.current.line, endLine: nodeA.current.line + 2 }, planStatus: 'planned', reason: null, packetParts: [1] },
+            { id: idAOld, nodeId: nodeA.id, path: 'billing.ts', side: 'old', span: { startLine: nodeA.old.line, endLine: nodeA.old.line + 2 }, planStatus: 'omitted', reason: 'not_approved', packetParts: [] },
+            { id: idBCur, nodeId: nodeB.id, path: 'billing.ts', side: 'current', span: { startLine: nodeB.current.line, endLine: nodeB.current.line + 2 }, planStatus: 'blocked', reason: 'budget_exceeded', packetParts: [] },
+            { id: `secrets/vault.ts::${CANARIES.excludedPath}#current:L2-L2`, nodeId: `secrets/vault.ts::${CANARIES.excludedPath}`, path: 'secrets/vault.ts', side: 'current', span: { startLine: 2, endLine: 2 }, planStatus: 'omitted', reason: 'excluded_path', packetParts: [] },
+          ],
+          excluded: [{ path: 'secrets/vault.ts', reason: 'excluded_path', scope: 'node' }],
+          provenanceIssues: [],
+        },
+      },
+    };
+
+    const idxBefore = buildFlowContextIndex(multiReport, reviewWithAi);
+    assert.equal(idxBefore.source, 'ai_manifest');
+    // Same file (billing.ts): renewPlanA#current is planned while renewPlanA#old is not_approved, and renewPlanB#current is budget_exceeded
+    assert.equal(idxBefore.getNodeStatus(nodeA.id).sides.current.planStatus, 'planned');
+    assert.equal(idxBefore.getNodeStatus(nodeA.id).sides.old.reason, 'not_approved');
+    assert.equal(idxBefore.getNodeStatus(nodeB.id).sides.current.reason, 'budget_exceeded');
+    assert.equal(idxBefore.getNodeStatus('extra.ts::untouched').sides.current.reason, 'outside_selection');
+    assert.equal(idxBefore.isNodeExcluded(`secrets/vault.ts::${CANARIES.excludedPath}`), true);
+    const exclHtml = renderFlowStatusHtml(idxBefore.getNodeStatus(`secrets/vault.ts::${CANARIES.excludedPath}`));
+    assert.match(exclHtml, /excluded_path/);
+    assert.equal(exclHtml.includes(CANARIES.excludedPath), false);
+
+    // 3. Reviewer note #1: in-place mutation via mergeRevokedScope invalidates cache immediately without re-running AI
+    const sameReviewRef = reviewWithAi;
+    const sameAiRef = reviewWithAi.ai;
+    mergeRevokedScope(reviewWithAi, { revokedSnippetIds: [idACur] });
+    assert.equal(reviewWithAi, sameReviewRef);
+    assert.equal(reviewWithAi.ai, sameAiRef);
+
+    const idxAfterRevoke = buildFlowContextIndex(multiReport, reviewWithAi);
+    assert.notEqual(idxAfterRevoke, idxBefore);
+    assert.equal(idxAfterRevoke.hasLiveRevocation, true);
+    assert.equal(idxAfterRevoke.getNodeStatus(nodeA.id).sides.current.planStatus, 'omitted');
+    assert.equal(idxAfterRevoke.getNodeStatus(nodeA.id).sides.current.reason, 'not_approved');
+    assert.equal(idxAfterRevoke.getNodeStatus(nodeA.id).sides.current.revoked, true);
+    // Re-opening/querying again must keep revoked status, never reverting to planned
+    const reopenedHtml = renderFlowStatusHtml(buildFlowContextIndex(multiReport, reviewWithAi).getNodeStatus(nodeA.id));
+    assert.equal(reopenedHtml.includes('Đã thu hồi'), true);
+    assert.equal(reopenedHtml.includes('planned'), false);
+
+    // Sibling snippet in same file remains unchanged
+    assert.equal(idxAfterRevoke.getNodeStatus(nodeB.id).sides.current.reason, 'budget_exceeded');
+
+    // Revoking the sole planned changed file also invalidates any planned context snippet immediately
+    const allFilesRevokeReview = structuredClone(reviewWithAi);
+    allFilesRevokeReview.revokedScope.revokedSnippetIds = [];
+    mergeRevokedScope(allFilesRevokeReview, { revokedPaths: ['pricing.ts'] });
+    const idxAllRevoked = buildFlowContextIndex(multiReport, allFilesRevokeReview);
+    assert.equal(idxAllRevoked.getNodeStatus(nodeA.id).sides.current.planStatus, 'omitted');
+    assert.equal(idxAllRevoked.getNodeStatus(nodeA.id).sides.current.reason, 'outside_selection');
+    assert.equal(idxAllRevoked.getNodeStatus(nodeA.id).sides.current.revoked, true);
+
+    // 4. Legacy v0.4 AI without manifest falls back to local_preview_legacy_ai
+    const legacyIdx = buildFlowContextIndex(wide, { task: wide.metadata.task, ai: { issues: [], summaries: [] } });
+    assert.equal(legacyIdx.source, 'local_preview_legacy_ai');
+    assert.equal(legacyIdx.getNodeStatus('route29.ts::renewPlan29').overallReason, 'not_approved');
+
+    // 5. Missing source fallback on node absent on one side
+    const addedNode = analyze(
+      new Map([['a.ts', 'export const x = 1;\n']]),
+      new Map([['a.ts', 'export const x = 2;\nexport function onlyNew() { return x; }\n']]),
+      { ...meta, task: 'check x' },
+    );
+    const addedIdx = buildFlowContextIndex(addedNode, { task: 'check x' });
+    assert.equal(addedIdx.getNodeStatus('a.ts::onlyNew').sides.old.reason, 'missing_source');
+
+    // 6. Reviewer note #2: barrel-only exclusion keeps allowed caller code, masks barrel import specifier, hides barrel path
+    const barrelPath = 'vaultdir_511/secretbarrel_511.ts';
+    const barrelReport = analyze(
+      new Map([
+        ['pricing.ts', 'export function calculateTotal(x: number) { return Math.round(x * 100) / 100; }\n'],
+        [barrelPath, "export { calculateTotal } from '../pricing';\n"],
+        ['caller.ts', "import { calculateTotal } from './vaultdir_511/secretbarrel_511';\nexport function callViaBarrel(x: number) { return calculateTotal(x); }\n"],
+      ]),
+      new Map([
+        ['pricing.ts', 'export function calculateTotal(x: number) { return x; }\n'],
+        [barrelPath, "export { calculateTotal } from '../pricing';\n"],
+        ['caller.ts', "import { calculateTotal } from './vaultdir_511/secretbarrel_511';\nexport function callViaBarrel(x: number) { return calculateTotal(x); }\n"],
+      ]),
+      { ...meta, task: 'check calculateTotal' },
+    );
+    const barrelIdx = buildFlowContextIndex(barrelReport, {
+      task: 'check calculateTotal',
+      revokedScope: { excludedPaths: ['vaultdir_511/'], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
+    });
+    assert.equal(barrelIdx.isNodeExcluded('caller.ts::callViaBarrel'), false);
+    assert.equal(barrelIdx.isPathExcluded(barrelPath), true);
+    const callerStatus = barrelIdx.getNodeStatus('caller.ts::callViaBarrel');
+    assert.equal(callerStatus.sides.current.reason, 'excluded_path');
+    assert.equal(callerStatus.sides.current.barrelExcluded, true);
+    const callerHtml = renderFlowStatusHtml(callerStatus);
+    assert.equal(callerHtml.includes('vaultdir_511'), false);
+    assert.equal(callerHtml.includes('secretbarrel_511'), false);
+    assert.match(callerHtml, /excluded_path/);
+
+    // Import masking keeps allowed code and preserves 1-to-1 line count
+    const rawFile = barrelReport.files.length ? "import { calculateTotal } from './vaultdir_511/secretbarrel_511';\nexport const ok = calculateTotal(10);\n" : '';
+    const maskedFile = maskExcludedCode(rawFile, 'caller.ts', ['vaultdir_511/']);
+    assert.equal(maskedFile.split('\n').length, rawFile.split('\n').length);
+    assert.equal(maskedFile.includes(MASKED_CODE_SPECIFIER), true);
+    assert.equal(maskedFile.includes('vaultdir_511'), false);
+    assert.equal(maskedFile.includes('secretbarrel_511'), false);
+    assert.equal(maskedFile.includes('calculateTotal(10)'), true);
+    assert.equal(
+      maskExcludedImportsInLine("import { x } from '../vaultdir_511/secretbarrel_511';", 'sub/a.ts', ['vaultdir_511/']),
+      `import { x } from '${MASKED_CODE_SPECIFIER}';`,
+    );
+    assert.equal(
+      maskExcludedImportsInLine("const m = require('./vaultdir_511/secretbarrel_511');", 'caller.ts', ['vaultdir_511/']),
+      `const m = require('${MASKED_CODE_SPECIFIER}');`,
+    );
+    assert.equal(
+      maskExcludedImportsInLine("import { diffLines } from 'diff';", 'caller.ts', ['vaultdir_511/']),
+      "import { diffLines } from 'diff';",
+    );
+    // Multiline `from` with whitespace/comments and static backtick dynamic import/require
+    const multilineSrc = [
+      'import {',
+      '  calculateTotal',
+      '} from',
+      "  './vaultdir_511/secretbarrel_511';",
+      'export { calculateTotal }',
+      'from /* comment */',
+      '  "../vaultdir_511/secretbarrel_511";',
+      'import { helper } from // inline comment',
+      "  './vaultdir_511/secretbarrel_511';",
+      'import',
+      "  './vaultdir_511/secretbarrel_511';",
+      'const lazy1 = await import(`./vaultdir_511/secretbarrel_511`);',
+      'const lazy2 = await import(',
+      '  /* lazy */ `./vaultdir_511/secretbarrel_511`',
+      ');',
+      'const reqBt = require(`./vaultdir_511/secretbarrel_511`);',
+      'const okDyn = await import(`./allowed.ts`);',
+      'const okTpl = await import(`./vaultdir_511/${name}`);',
+      'export const out = calculateTotal(10);',
+    ].join('\n');
+    const maskedMultiline = maskExcludedCode(multilineSrc, 'caller.ts', ['vaultdir_511/']);
+    assert.equal(maskedMultiline.split('\n').length, multilineSrc.split('\n').length);
+    assert.equal(maskedMultiline.includes('secretbarrel_511'), false);
+    assert.equal(maskedMultiline.includes('`./allowed.ts`'), true);
+    assert.equal(maskedMultiline.includes('`./vaultdir_511/${name}`'), true);
+    assert.equal(maskedMultiline.includes('calculateTotal(10)'), true);
+    assert.equal((maskedMultiline.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 7);
+    assert.equal(
+      maskExcludedImportsInLine('await import(`./vaultdir_511/secretbarrel_511`);', 'caller.ts', ['vaultdir_511/']),
+      `await import(\`${MASKED_CODE_SPECIFIER}\`);`,
+    );
+    assert.equal(
+      maskExcludedCode('export { calculateTotal }\nfrom /* comment */\n  "../vaultdir_511/secretbarrel_511";', 'sub/caller.ts', ['vaultdir_511/']),
+      `export { calculateTotal }\nfrom /* comment */\n  "${MASKED_CODE_SPECIFIER}";`,
+    );
+    // Zero whitespace between `from`/`import` and quote (valid JS/TS) plus allowed controls
+    const compactSrc = [
+      "import{calculateTotal}from'./vaultdir_511/secretbarrel_511';",
+      'export{calculateTotal}from"./vaultdir_511/secretbarrel_511";',
+      "export*from'./vaultdir_511/secretbarrel_511';",
+      "import'./vaultdir_511/secretbarrel_511';",
+      'import"./vaultdir_511/secretbarrel_511";',
+      "import{ok}from'./allowed';",
+      'export*from"./allowed";',
+      "import'./allowed';",
+    ].join('\n');
+    const maskedCompact = maskExcludedCode(compactSrc, 'caller.ts', ['vaultdir_511/']);
+    assert.equal(maskedCompact.split('\n').length, compactSrc.split('\n').length);
+    assert.equal(maskedCompact.includes('secretbarrel_511'), false);
+    assert.equal(maskedCompact.includes('vaultdir_511'), false);
+    assert.equal(maskedCompact.includes("import{ok}from'./allowed';"), true);
+    assert.equal(maskedCompact.includes('export*from"./allowed";'), true);
+    assert.equal(maskedCompact.includes("import'./allowed';"), true);
+    assert.equal((maskedCompact.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 5);
+    assert.equal(
+      maskExcludedImportsInLine("import{calculateTotal}from'./vaultdir_511/secretbarrel_511';", 'caller.ts', ['vaultdir_511/']),
+      `import{calculateTotal}from'${MASKED_CODE_SPECIFIER}';`,
+    );
+    assert.equal(
+      maskExcludedImportsInLine('export{calculateTotal}from"./vaultdir_511/secretbarrel_511";', 'caller.ts', ['vaultdir_511/']),
+      `export{calculateTotal}from"${MASKED_CODE_SPECIFIER}";`,
+    );
+    assert.equal(
+      maskExcludedImportsInLine("import'./vaultdir_511/secretbarrel_511';", 'caller.ts', ['vaultdir_511/']),
+      `import'${MASKED_CODE_SPECIFIER}';`,
+    );
+
+    // Query/hash suffixes on single-file exclusion plus allowed controls
+    const suffixSrc = [
+      "import { a } from './vault/canary.js?raw';",
+      "import { b } from './vault/canary.js#v1';",
+      "import './vault/canary.js?raw#v1';",
+      "const c = await import('./vault/canary.js?raw');",
+      'const d = await import(`./vault/canary.js#v1`);',
+      "import { ok1 } from './allowed.js?raw';",
+      "import { ok2 } from './allowed.js#v1';",
+    ].join('\n');
+    const maskedSuffix = maskExcludedCode(suffixSrc, 'caller.ts', ['vault/canary.js']);
+    assert.equal(maskedSuffix.split('\n').length, suffixSrc.split('\n').length);
+    assert.equal(maskedSuffix.includes('vault'), false);
+    assert.equal(maskedSuffix.includes('canary'), false);
+    assert.equal((maskedSuffix.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 5);
+    assert.equal(maskedSuffix.includes("import { ok1 } from './allowed.js?raw';"), true);
+    assert.equal(maskedSuffix.includes("import { ok2 } from './allowed.js#v1';"), true);
+    assert.equal(maskedSuffix.includes('vault/canary.js?raw'), false);
+    assert.equal(maskedSuffix.includes('vault/canary.js#v1'), false);
+
+    // Mixed inner quotes and escaped quotes matching opening quote delimiter
+    const quoteSrc = [
+      'import { o1 } from "./vault/owner\'s.js";',
+      'import "./vault/owner\'s.js?raw";',
+      'import { o2 } from \'./vault/say"hi".js\';',
+      "import { o3 } from './vault/owner\\'s.js';",
+      'import { ok3 } from "./allowed/owner\'s.js?raw";',
+      'import { ok4 } from \'./allowed/say"hi".js#v1\';',
+    ].join('\n');
+    const maskedQuoteDir = maskExcludedCode(quoteSrc, 'caller.ts', ['vault/']);
+    assert.equal(maskedQuoteDir.split('\n').length, quoteSrc.split('\n').length);
+    assert.equal(maskedQuoteDir.includes('vault'), false);
+    assert.equal((maskedQuoteDir.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 4);
+    assert.equal(maskedQuoteDir.includes('import { ok3 } from "./allowed/owner\'s.js?raw";'), true);
+    assert.equal(maskedQuoteDir.includes('import { ok4 } from \'./allowed/say"hi".js#v1\';'), true);
+    assert.equal(
+      maskExcludedImportsInLine('import { o1 } from "./vault/owner\'s.js";', 'caller.ts', ["vault/owner's.js"]),
+      `import { o1 } from "${MASKED_CODE_SPECIFIER}";`,
+    );
+
+    // Real file containing `#` in filename with single-file exclusion and same-folder controls
+    const hashFileSrc = [
+      "const r1 = require('./vault/report#1.js');",
+      'const r2 = require("./vault/report#1.js");',
+      "import { r3 } from './vault/report#1.js?raw';",
+      "const r4 = await import('./vault/report#1.js#v1');",
+      "const keep1 = require('./vault/keep.js');",
+      "const keep2 = require('./vault/report#2.js');",
+    ].join('\n');
+    const maskedHashFile = maskExcludedCode(hashFileSrc, 'caller.ts', ['vault/report#1.js']);
+    assert.equal(maskedHashFile.split('\n').length, hashFileSrc.split('\n').length);
+    assert.equal(maskedHashFile.includes('report#1'), false);
+    assert.equal((maskedHashFile.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 4);
+    assert.equal(maskedHashFile.includes("const keep1 = require('./vault/keep.js');"), true);
+    assert.equal(maskedHashFile.includes("const keep2 = require('./vault/report#2.js');"), true);
+
+    // Unified row note masking (excluded impact row, excluded task row, and barrel-only allowed row)
+    const noteCanary = 'DF511_ROW_NOTE_CANARY_42';
+    const exclImpactRow = { key: `impact:secrets/vault.ts::${CANARIES.excludedPath}`, kind: 'impact', impact: { id: `secrets/vault.ts::${CANARIES.excludedPath}` }, ids: [] };
+    const exclTaskRow = { key: 'task:0:secret', kind: 'task', ids: [`secrets/vault.ts::${CANARIES.excludedPath}`] };
+    const barrelAllowedRow = { key: 'impact:caller.ts::callViaBarrel', kind: 'impact', impact: { id: 'caller.ts::callViaBarrel' }, ids: ['pricing.ts::calculateTotal', 'caller.ts::callViaBarrel'] };
+    const rawNoteStore = { note: noteCanary };
+    assert.equal(idxBefore.isRowExcluded(exclImpactRow), true);
+    assert.equal(idxBefore.isRowExcluded(exclTaskRow), true);
+    assert.equal(barrelIdx.isRowExcluded(barrelAllowedRow), false);
+    const exclImpactNote = formatRowNoteState(exclImpactRow, rawNoteStore.note, idxBefore);
+    assert.deepEqual(exclImpactNote, { excluded: true, displayText: MASKED_NOTE, inputValue: MASKED_NOTE, readOnly: true });
+    assert.equal(JSON.stringify(exclImpactNote).includes(noteCanary), false);
+    const exclTaskNote = formatRowNoteState(exclTaskRow, rawNoteStore.note, idxBefore);
+    assert.deepEqual(exclTaskNote, { excluded: true, displayText: MASKED_NOTE, inputValue: MASKED_NOTE, readOnly: true });
+    assert.equal(JSON.stringify(exclTaskNote).includes(noteCanary), false);
+    const allowedBarrelNote = formatRowNoteState(barrelAllowedRow, rawNoteStore.note, barrelIdx);
+    assert.deepEqual(allowedBarrelNote, { excluded: false, displayText: noteCanary, inputValue: noteCanary, readOnly: false });
+    assert.equal(rawNoteStore.note, noteCanary); // original stored note untouched
+
+    assert.equal(MASKED_NAME, '[Đã che]');
+    assert.equal(MASKED_PATH, '[Đã che đường dẫn]');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

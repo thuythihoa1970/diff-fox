@@ -22,13 +22,35 @@ import { esc as h, $, ico, btn, ib, basename, states, logo } from './ui.js';
 import { draw, bindStage, fit, zoom } from './graph.js';
 import { checklist, locationOf, markdown } from '../src/review.mjs';
 import { fileDiff } from '../src/shared.mjs';
+import {
+  MASKED_NAME,
+  MASKED_NOTE,
+  MASKED_PATH,
+  buildFlowContextIndex,
+  captureReturnAnchor,
+  clampScrollPosition,
+  formatRowNoteState,
+  isRectInsideContainer,
+  renderFlowStatusHtml,
+  resolveReturnTarget,
+} from './flow-state.js';
 
 let showAllCases = false,
   foldCases = false;
 const initial = JSON.parse($('#model').textContent);
 let model, meta, nodes, review, rows, key, mode, tab, panel, worker, toastTimer, temporary, observer;
 let noteDraft = null,
-  lastDialog = null;
+  lastDialog = null,
+  returnAnchor = null;
+const flowIndex = () => buildFlowContextIndex(model, review);
+const safeNodeName = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? MASKED_NAME : n.name);
+const safeNodePath = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? MASKED_PATH : n.path);
+const safeLocation = (n, idx = flowIndex()) =>
+  !n ? '' : idx.isNodeExcluded(n) ? MASKED_PATH : locationOf(n);
+const safeRowText = (r, idx = flowIndex()) =>
+  r?.kind === 'impact' && idx.isNodeExcluded(r.impact?.id) ? MASKED_NAME : r?.text || '';
+const redactedBox = (msg = 'Mục này thuộc phạm vi đã loại trừ (excluded_path). Nội dung và đường dẫn đã được che.') =>
+  `<div class="flow-redacted" role="status"><strong>${h(MASKED_NAME)} · excluded_path</strong>${h(msg)}</div>`;
 const at = (i) => 'data-i="' + i + '"';
 const total = (field) => model.files.reduce((n, f) => n + f[field], 0);
 const byId = (id) => nodes.get(id);
@@ -119,6 +141,7 @@ function load(input, fixture = input === initial && !!initial.metadata.demo) {
   mode = 'both';
   tab = 'checks';
   panel = null;
+  returnAnchor = null;
   document.title = meta.title + ' · DiffFox';
   render();
 }
@@ -174,9 +197,13 @@ function refresh() {
   );
   const k = complete(),
     n = rows.length;
+  const idx = flowIndex();
   $('#progress').innerHTML =
     `<span class="ring" style="--p:${n ? (360 * k) / n : 0}deg"></span><span><b>${k}/${n}</b> đã kiểm tra</span>`;
-  draw(model, mode, panel?.node || '', panel?.row != null ? rows[panel.row].ids : []);
+  draw(model, mode, panel?.node || '', panel?.row != null && rows[panel.row] ? rows[panel.row].ids : [], {
+    isNodeExcluded: (node) => idx.isNodeExcluded(node),
+    maskText: (text, path) => idx.maskLine(text, path),
+  });
   side();
 }
 function side() {
@@ -203,7 +230,8 @@ function side() {
   }
   if ($('#result-note'))
     $('#result-note').oninput = (e) => {
-      const r = rows[panel.row];
+      const r = rows[panel?.row];
+      if (!r || flowIndex().isRowExcluded(r)) return;
       (review.results[r.key] ??= {}).note = e.target.value;
       save();
     };
@@ -211,20 +239,29 @@ function side() {
     $('#file-search').oninput = (e) => ($('#file-list').innerHTML = fileList(e.target.value));
 }
 function rowButton(r) {
+  const idx = flowIndex();
   const state = review.results[r.key]?.status;
   const lead = r.kind === 'impact' ? ico('Network', 17) : '<i class="empty-circle"></i>';
   const first = byId(r.ids[0]);
-  return `<button data-action="row" ${at(rows.indexOf(r))} class="taskrow ${r.kind} ${state || ''}">
+  const last = r.ids.length ? byId(r.ids.at(-1)) : null;
+  const titleText = safeRowText(r, idx);
+  const flowStatus = r.kind === 'impact' ? idx.getRowStatus(r) : null;
+  const aria =
+    r.kind === 'impact'
+      ? `${titleText} · ${safeNodePath(first, idx)} · ${flowStatus?.summaryText || ''}`
+      : titleText;
+  return `<button data-action="row" ${at(rows.indexOf(r))} class="taskrow ${r.kind} ${state || ''}" aria-label="${h(aria)}">
     <span class="lead">${state === 'pass' ? ico('CircleCheck', 19) : state === 'fail' ? ico('CircleAlert', 19) : lead}</span>
-    <span class="rbody">${r.kind === 'task' ? h(r.text) : `<strong>${h(r.text)}</strong>`}
+    <span class="rbody">${r.kind === 'task' ? h(titleText) : `<strong>${h(titleText)}</strong>`}
     ${
       r.kind === 'impact'
-        ? `<small>${h(first.path)} · ${h(byId(r.ids.at(-1)).name)}()</small>`
-        : `<small>${first ? `<code>${h(first.name)}${first.kind === 'function' ? '()' : ''}</code>${r.ids.length > 1 ? ' +' + (r.ids.length - 1) : ''}` : 'Chưa liên kết mã'}</small>`
+        ? `<small>${h(safeNodePath(first, idx))} · ${h(safeNodeName(last, idx))}${idx.isNodeExcluded(last) ? '' : '()'}</small>${flowStatus ? `<span class="flow-status-tag">${h(flowStatus.summaryText)}</span>` : ''}`
+        : `<small>${first ? `<code>${h(safeNodeName(first, idx))}${first.kind === 'function' && !idx.isNodeExcluded(first) ? '()' : ''}</code>${r.ids.length > 1 ? ' +' + (r.ids.length - 1) : ''}` : 'Chưa liên kết mã'}</small>`
     }
     </span>${ico('ChevronRight', 16)}</button>`;
 }
 function checks() {
+  const idx = flowIndex();
   const tasks = taskRows(),
     risks = rows.filter((r) => r.kind === 'impact');
   const tests = model.impacts.filter((i) => i.test);
@@ -234,26 +271,48 @@ function checks() {
     <section class="group"><div class="group-head"><span class="orange">${ico('Network', 19)}</span>
     <h3>Luồng có thể bị ảnh hưởng</h3><span class="num">${risks.length}</span></div>
     ${risks.length ? risks.map(rowButton).join('') : '<p>Chưa tìm được luồng gọi từ điểm vào không đổi. Vẫn cần kiểm tra thủ công.</p>'}</section>
-    ${tests.length ? `<section class="group"><h3>Kiểm thử có đường gọi</h3>${tests.map((t) => btn('node', h(byId(t.id).path), 'FlaskConical', 'link', at(indexOf(t.id)))).join('')}</section>` : ''}
+    ${tests.length ? `<section class="group"><h3>Kiểm thử có đường gọi</h3>${tests.map((t) => btn('node', h(safeNodePath(byId(t.id), idx)), 'FlaskConical', 'link', at(indexOf(t.id)))).join('')}</section>` : ''}
     <button class="limits" data-action="help">${ico('Info', 16)}<span>Phân tích tĩnh · ${h(model.stats.headFiles)} tệp JS/TS sau PR</span>${ico('ChevronRight', 14)}</button>`;
 }
 function fileList(q = '') {
-  const paths = model.files.filter((f) => f.path.toLowerCase().includes(q.toLowerCase()));
+  const idx = flowIndex();
+  const query = q.toLowerCase();
+  const paths = model.files.filter((f) => {
+    const excluded = idx.isPathExcluded(f.path);
+    if (!query) return true;
+    if (excluded) return false;
+    return f.path.toLowerCase().includes(query);
+  });
   return (
     paths
-      .map(
-        (f) => `<button data-action="file" ${at(model.files.indexOf(f))} class="file-row">
-    ${ico(review.viewed.includes(f.path) ? 'CircleCheck' : 'FileDiff')}<span>${h(f.path)}</span>${colorCount(f)}</button>`,
-      )
+      .map((f) => {
+        const excluded = idx.isPathExcluded(f.path);
+        const label = excluded ? MASKED_PATH : f.path;
+        return `<button data-action="file" ${at(model.files.indexOf(f))} class="file-row" aria-label="${h(label)}">
+    ${ico(review.viewed.includes(f.path) ? 'CircleCheck' : 'FileDiff')}<span>${h(label)}</span>${excluded ? '<span class="flow-status-tag">excluded_path</span>' : colorCount(f)}</button>`;
+      })
       .join('') || '<p>Không có tệp phù hợp.</p>'
   );
 }
 function extraChecks() {
+  const idx = flowIndex();
   const { changed, unlinked, conditions, removed } = coverage(model, rows);
   const item = (n) =>
-    btn('node', h(n.name) + ' · ' + h(locationOf(n)), 'SquareFunction', 'link tiny', at(indexOf(n.id)));
+    btn(
+      'node',
+      h(safeNodeName(n, idx)) + ' · ' + h(safeLocation(n, idx)),
+      'SquareFunction',
+      'link tiny',
+      at(indexOf(n.id)),
+    );
   const edge = (e) =>
-    btn('edge', h(byId(e.from).name) + ' → ' + h(byId(e.to).name), 'Route', 'link tiny', at(indexOf(e.from)));
+    btn(
+      'edge',
+      h(safeNodeName(byId(e.from), idx)) + ' → ' + h(safeNodeName(byId(e.to), idx)),
+      'Route',
+      'link tiny',
+      at(indexOf(e.from)),
+    );
   const group = (title, data, render) =>
     data.length
       ? `<details><summary>${title} (${data.length})</summary>
@@ -273,16 +332,19 @@ function files() {
     ${btn('help', 'Phạm vi phân tích', 'Info', 'link')}</section>${extraChecks()}`;
 }
 function notes() {
-  const inline = review.notes.map(
-    (n, i) => `<article><div class="row"><b>${h(n.location)}</b><div class="grow"></div>
-    ${ib('edit-note', 'Sửa ghi chú', 'Pencil', at(i))}${ib('remove-note', 'Xoá ghi chú', 'Trash2', at(i))}</div><p>${h(n.text)}</p></article>`,
-  );
+  const idx = flowIndex();
+  const inline = review.notes.map((n, i) => {
+    const excluded = idx.isLocationExcluded(n.location);
+    return `<article><div class="row"><b>${h(excluded ? MASKED_PATH : n.location)}</b><div class="grow"></div>
+    ${excluded ? '' : ib('edit-note', 'Sửa ghi chú', 'Pencil', at(i))}${ib('remove-note', 'Xoá ghi chú', 'Trash2', at(i))}</div><p>${h(excluded ? MASKED_NOTE : n.text)}</p></article>`;
+  });
   const feedback = rows
     .filter((r) => review.results[r.key]?.note)
-    .map(
-      (r) => `<article>
-    ${btn('row', h(r.text), 'MessageSquare', 'link', at(rows.indexOf(r)))}<p>${h(review.results[r.key].note)}</p></article>`,
-    );
+    .map((r) => {
+      const noteState = formatRowNoteState(r, review.results[r.key].note, idx);
+      return `<article>
+    ${btn('row', h(safeRowText(r, idx)), 'MessageSquare', 'link', at(rows.indexOf(r)))}<p>${h(noteState.displayText)}</p></article>`;
+    });
   return `<section class="group"><h3>Nhận xét của bạn</h3>${
     [...inline, ...feedback].join('') ||
     '<p>Mở một hàm hoặc tệp rồi chọn dòng code để ghi chú. Bạn có thể chọn kèm ghi chú khi xuất báo cáo.</p>'
@@ -335,56 +397,74 @@ function sourceLines(
 }
 function citationHeader(f) {
   if (!f) return '';
+  const idx = flowIndex();
+  const masked =
+    idx.isPathExcluded(f.file || f.path) || idx.isLocationExcluded(f.location);
+  const loc = masked ? MASKED_PATH : f.location;
+  const quote = masked ? '[Đã che trích dẫn]' : f.quote;
   if (f.evidence)
-    return `<div class="ai-citation"><b>${h(f.title)}</b><code>${h(f.location)} · ${h(f.quote)}</code></div>`;
+    return `<div class="ai-citation"><b>${h(f.title)}</b><code>${h(loc)} · ${h(quote)}</code></div>`;
   return `<div class="ai-citation"><b>${ico('Sparkles', 15)} ${h(f.title)}</b>
-    <code>${h(f.location)} · ${h(f.quote)}</code>
+    <code>${h(loc)} · ${h(quote)}</code>
     ${btn('filter-advice', 'Trở lại nhận xét AI', 'ChevronRight', 'link tiny', 'data-val="ai"')}</div>`;
 }
 function diff(n) {
+  const idx = flowIndex();
+  if (idx.isNodeExcluded(n)) return redactedBox();
   const a = n.old,
     b = n.current;
   if (n.kind === 'module') return '<p>Xem toàn tệp để xác định dòng thực thi ở cấp mô-đun.</p>';
-  return `<div class="codebox">${sourceLines(a?.code, b?.code, a?.line, b?.line, n.path, false, panel.citation, { hasOld: Boolean(a), hasCurrent: Boolean(b) })}</div>`;
+  return `<div class="codebox">${sourceLines(idx.maskCode(a?.code, n.path), idx.maskCode(b?.code, n.path), a?.line, b?.line, n.path, false, panel.citation, { hasOld: Boolean(a), hasCurrent: Boolean(b) })}</div>`;
 }
 function logic(n) {
+  const idx = flowIndex();
+  if (idx.isNodeExcluded(n)) return redactedBox();
   return (
     ['old', 'current']
       .filter((side) => n[side])
       .map((side) => {
         const v = n[side];
-        return `<h4>${side === 'old' ? 'Trước PR' : 'Sau PR'}</h4><div class="steps">${v.steps.map((s) => `<div><i>${ico(s.kind === 'branch' ? 'Split' : s.kind === 'return' ? 'Undo2' : 'CodeXml', 14)}</i><div><small>Dòng ${h(s.line)}${s.guard ? ' · ' + h(s.guard) : ''}</small><code>${h(s.text)}</code></div></div>`).join('') || '<p>Xem khai báo trong diff.</p>'}</div>`;
+        return `<h4>${side === 'old' ? 'Trước PR' : 'Sau PR'}</h4><div class="steps">${v.steps.map((s) => `<div><i>${ico(s.kind === 'branch' ? 'Split' : s.kind === 'return' ? 'Undo2' : 'CodeXml', 14)}</i><div><small>Dòng ${h(s.line)}${s.guard ? ' · ' + h(idx.maskLine(s.guard, n.path)) : ''}</small><code>${h(idx.maskLine(s.text, n.path))}</code></div></div>`).join('') || '<p>Xem khai báo trong diff.</p>'}</div>`;
       })
       .join('') + '<p>Các câu lệnh theo vị trí trong mã. Nhánh điều kiện có thể bỏ qua các bước.</p>'
   );
 }
 function pathView(p) {
+  const idx = flowIndex();
   return ['old', 'current']
     .map(
       (side) =>
-        `<div class="path"><small>${side === 'old' ? 'Trước PR' : 'Sau PR'}</small>${p[side]?.map((id) => btn('related', h(byId(id).name), '', 'chip', at(indexOf(id)))).join(ico('ChevronRight', 13)) || 'Không tìm thấy đường gọi'}</div>`,
+        `<div class="path"><small>${side === 'old' ? 'Trước PR' : 'Sau PR'}</small>${p[side]?.map((id) => btn('related', h(safeNodeName(byId(id), idx)), '', 'chip', at(indexOf(id)))).join(ico('ChevronRight', 13)) || 'Không tìm thấy đường gọi'}</div>`,
     )
     .join('');
 }
 function connections(n) {
+  const idx = flowIndex();
+  if (idx.isNodeExcluded(n)) return redactedBox();
   const edges = model.edges.filter((e) => e.from === n.id || e.to === n.id);
   return (
     edges
       .map((e) => {
         const outgoing = e.from === n.id,
-          target = outgoing ? e.to : e.from;
+          target = outgoing ? e.to : e.from,
+          targetNode = byId(target),
+          fromNode = byId(e.from),
+          targetExcluded = idx.isNodeExcluded(targetNode || target);
         const label =
           e.kind === 'ref' ? (outgoing ? 'Tham chiếu' : 'Được dùng bởi') : outgoing ? 'Gọi' : 'Được gọi bởi';
         return `<div class="connection"><small>${label} · ${states[e.state]}</small>
-      ${btn('related', h(byId(target).name), 'Route', 'link', at(indexOf(target)))}
+      ${btn('related', h(safeNodeName(targetNode, idx)), 'Route', 'link', at(indexOf(target)))}
       ${['old', 'current']
         .filter((side) => e[side] && (side === 'current' || e.state !== 'same'))
         .map((side) =>
           e[side]
-            .map(
-              (s) =>
-                `<code>${side === 'old' ? 'Trước' : 'Sau'} L${h(s.line)} · ${s.guard ? 'Nếu ' + h(s.guard) + ' · ' : ''}${h(s.invocation)}</code>`,
-            )
+            .map((s) => {
+              if (targetExcluded) {
+                return `<code>${side === 'old' ? 'Trước' : 'Sau'} · [Đã che liên kết]</code>`;
+              }
+              const guard = s.guard ? 'Nếu ' + idx.maskLine(s.guard, fromNode?.path) + ' · ' : '';
+              return `<code>${side === 'old' ? 'Trước' : 'Sau'} L${h(s.line)} · ${h(guard)}${h(idx.maskLine(s.invocation, fromNode?.path))}</code>`;
+            })
             .join(''),
         )
         .join('')}</div>`;
@@ -393,23 +473,28 @@ function connections(n) {
   );
 }
 function inspector() {
+  const idx = flowIndex();
   const r = rows[panel.row],
     n = byId(panel.node),
     result = review.results[r?.key] || {};
-  const file = n ? model.files.findIndex((f) => f.path === n.path) : -1;
+  const nodeExcluded = Boolean(n && idx.isNodeExcluded(n));
+  const file = n && !nodeExcluded ? model.files.findIndex((f) => f.path === n.path) : -1;
   const current = n?.current || n?.old;
   const proof = model === initial && meta.demo && r?.impact && meta.examples?.[r.text];
+  const flowStatus = r ? idx.getRowStatus(r, panel.node) : n ? idx.getNodeStatus(n.id) : null;
+  const noteState = r ? formatRowNoteState(r, result.note, idx) : null;
   return `<div class="ins-title">${ico(r ? (r.impact ? 'Network' : 'Target') : 'SquareFunction', 18)}
     <b>${r ? (r.impact ? 'Ảnh hưởng tiềm ẩn' : 'Kiểm tra yêu cầu') : 'Chi tiết mã'}</b><div class="grow"></div>${ib('close-ins', 'Đóng chi tiết', 'X')}</div>
     <div class="scroll detail">${citationHeader(panel.citation)}
+    ${renderFlowStatusHtml(flowStatus, h)}
     ${
       r
-        ? `<h3>${h(r.text)}</h3>
+        ? `<h3>${h(safeRowText(r, idx))}</h3>
       ${
         r.impact
           ? pathView(r.impact)
           : `<div class="row wrap">
-        ${r.ids.map((id) => btn('related', h(byId(id).name), '', 'chip ' + (panel.node === id ? 'chosen' : ''), at(indexOf(id)))).join('')}
+        ${r.ids.map((id) => btn('related', h(safeNodeName(byId(id), idx)), '', 'chip ' + (panel.node === id ? 'chosen' : ''), at(indexOf(id)))).join('')}
         ${btn('link', 'Liên kết mã', 'Plus', 'link tiny')}</div>
         <p>${r.manual ? 'Liên kết do bạn chọn.' : r.ids.length ? 'Khớp tên trong task. Cần xác minh hành vi.' : 'Chưa khớp tên hàm. Chọn mã liên quan để đối chiếu.'}</p>`
       }
@@ -418,9 +503,9 @@ function inspector() {
     }
     ${
       n
-        ? `<div class="detail-head"><h3>${h(n.name)}</h3>${stateLabel(n)}</div>
-    <div class="row wrap"><small>${h(locationOf(n))}</small><div class="grow"></div>
-    ${file >= 0 ? ib('file', 'Xem diff toàn tệp', 'FileDiff', at(file)) : ''}${ib('node-note', 'Ghi chú hàm', 'MessageSquarePlus')}</div>
+        ? `<div class="detail-head"><h3>${h(safeNodeName(n, idx))}</h3>${stateLabel(n)}</div>
+    <div class="row wrap"><small>${h(safeLocation(n, idx))}</small><div class="grow"></div>
+    ${file >= 0 ? ib('file', 'Xem diff toàn tệp', 'FileDiff', at(file)) : ''}${nodeExcluded ? '' : ib('node-note', 'Ghi chú hàm', 'MessageSquarePlus')}</div>
     ${buttons(
       [
         ['diff', 'Diff'],
@@ -431,7 +516,7 @@ function inspector() {
       'view',
     )}
     ${panel.view === 'diff' ? diff(n) : panel.view === 'logic' ? logic(n) : connections(n)}
-    ${current.unresolved ? `<p>${h(current.unresolved)} lời gọi chưa truy ra đích · ${current.examples.map((e) => h(e.name) + ' L' + h(e.line)).join(', ')}</p>` : ''}
+    ${!nodeExcluded && current?.unresolved ? `<p>${h(current.unresolved)} lời gọi chưa truy ra đích · ${current.examples.map((e) => h(idx.maskLine(e.name, n.path)) + ' L' + h(e.line)).join(', ')}</p>` : ''}
     ${
       !r
         ? `<h4>Liên quan</h4>${
@@ -444,7 +529,13 @@ function inspector() {
     }`
         : ''
     }
-    ${r ? `<label>Nhận xét<textarea id="result-note" rows="3" placeholder="Bằng chứng, ca kiểm thử hoặc vấn đề cần sửa…">${h(result.note)}</textarea></label>` : ''}
+    ${
+      r
+        ? noteState.readOnly
+          ? `<label>Nhận xét<textarea id="result-note" rows="3" readonly disabled aria-label="Nhận xét đã che thuộc phạm vi bị loại" placeholder="${h(MASKED_NOTE)}">${h(noteState.inputValue)}</textarea></label>`
+          : `<label>Nhận xét<textarea id="result-note" rows="3" placeholder="Bằng chứng, ca kiểm thử hoặc vấn đề cần sửa…">${h(noteState.inputValue)}</textarea></label>`
+        : ''
+    }
     </div>${r ? `<div class="verify">${result.status ? ib('reset-row', 'Bỏ kết quả', 'RotateCcw') : ''}${btn('fail', 'Có vấn đề', 'CircleAlert', 'danger ' + (result.status === 'fail' ? 'on' : ''))}${btn('pass', 'Đã xác nhận', 'Check', 'primary')}</div>` : ''}`;
 }
 
@@ -613,8 +704,9 @@ async function run(kind, button) {
   }
 }
 function help() {
+  const idx = flowIndex();
   const s = model.stats,
-    skipped = meta.skipped || [];
+    skipped = (meta.skipped || []).map((p) => (idx.isPathExcluded(p) ? MASKED_PATH : p));
   modal(
     'Cách đọc báo cáo',
     `<h3>1. Bắt đầu từ yêu cầu</h3>
@@ -630,7 +722,7 @@ function help() {
     <p>${h(meta.dir || meta.repo)} · ${h(s.baseFiles)} tệp trước, ${h(s.headFiles)} tệp sau · ${h(s.total)} khai báo sau PR. ${model.nodes.reduce((a, n) => a + Number(n.current?.unresolved || 0), 0)} lời gọi chưa phân giải trong các nút sau PR, gồm cả hàm thư viện.</p>
     ${meta.baseSha ? `<p>Base · ${h(meta.baseSha)}<br>Head · ${h(meta.headSha)}</p>` : ''}
     ${meta.scope ? '<p>Chỉ phân tích đầu vào JS/TS đã chọn. Không có thông tin đầy đủ về thay đổi ngoài phạm vi.</p>' : ''}
-    ${s.diagnostics.map((d) => `<p class="error">${d.side === 'old' ? 'Trước' : 'Sau'} · ${h(d.path)}:${h(d.line)} · ${h(d.text)}</p>`).join('')}
+    ${s.diagnostics.map((d) => `<p class="error">${d.side === 'old' ? 'Trước' : 'Sau'} · ${h(idx.isPathExcluded(d.path) ? MASKED_PATH : d.path)}:${h(d.line)} · ${h(idx.isPathExcluded(d.path) ? 'Đã che chi tiết thuộc phạm vi bị loại.' : d.text)}</p>`).join('')}
     ${skipped.length ? `<h4>Tệp thay đổi ngoài phân tích</h4><pre>${h(skipped.join('\n'))}</pre>` : ''}
     <p>Nhận xét và tiến độ nằm trong bộ nhớ cục bộ của trình duyệt. Tệp HTML và JSON chứa mã nguồn. Chỉ chia sẻ với người có quyền xem mã.</p>`,
     btn('reset', 'Xoá tiến độ báo cáo này', 'Trash2', 'danger') +
@@ -638,6 +730,7 @@ function help() {
   );
 }
 function search(link = false) {
+  const idx = flowIndex();
   modal(
     link ? 'Gắn mã với yêu cầu' : 'Tìm hàm hoặc đường dẫn',
     `<input type="search" id="query" placeholder="Tên hàm, lớp hoặc tệp…" aria-label="Tìm hàm"><div id="results"></div>`,
@@ -646,7 +739,10 @@ function search(link = false) {
     const query = $('#query').value.trim().toLowerCase();
     const list = model.nodes
       .map((n, i) => ({ n, i }))
-      .filter(({ n }) => (n.path + ' ' + n.name).toLowerCase().includes(query));
+      .filter(({ n }) => {
+        if (idx.isNodeExcluded(n)) return !query;
+        return (n.path + ' ' + n.name).toLowerCase().includes(query);
+      });
     const ids = link ? rows[panel.row].ids : [];
     $('#results').innerHTML =
       `<p>${list.length} kết quả${list.length > 80 ? ' · Hiển thị 80 mục đầu' : ''}</p>` +
@@ -654,7 +750,7 @@ function search(link = false) {
         .slice(0, 80)
         .map(
           ({ n, i }) => `<button class="file-row" data-action="${link ? 'toggle-link' : 'node'}" ${at(i)}>
-        ${ico(link ? (ids.includes(n.id) ? 'Check' : 'Plus') : 'SquareFunction')}<span>${h(n.name)}<small>${h(locationOf(n))}</small></span>${stateLabel(n)}</button>`,
+        ${ico(link ? (ids.includes(n.id) ? 'Check' : 'Plus') : 'SquareFunction')}<span>${h(safeNodeName(n, idx))}<small>${h(safeLocation(n, idx))}</small></span>${stateLabel(n)}</button>`,
         )
         .join('');
   };
@@ -663,31 +759,46 @@ function search(link = false) {
   update();
 }
 function showFile(i, citation) {
+  const idx = flowIndex();
   const f = model.files[i],
     viewed = review.viewed.includes(f.path);
-  const code = sourceLines(f.old, f.current, 1, 1, f.path, true, citation, {
-    hasOld: Boolean(f.old),
-    hasCurrent: Boolean(f.current),
-  });
+  const excluded = idx.isPathExcluded(f.path);
+  const code = excluded
+    ? ''
+    : sourceLines(idx.maskCode(f.old, f.path), idx.maskCode(f.current, f.path), 1, 1, f.path, true, citation, {
+        hasOld: Boolean(f.old),
+        hasCurrent: Boolean(f.current),
+      });
   modal(
-    h(f.path),
-    `<div class="row">${colorCount(f)}<small>Chọn dòng để ghi nhận xét</small></div>
+    h(excluded ? MASKED_PATH : f.path),
+    excluded
+      ? redactedBox()
+      : `<div class="row">${colorCount(f)}<small>Chọn dòng để ghi nhận xét</small></div>
     ${citationHeader(citation)}<div class="codebox full">${code}</div>`,
     (i > 0 ? btn('file', 'Tệp trước', '', 'outline', at(i - 1)) : '') +
       (i < model.files.length - 1 ? btn('file', 'Tệp tiếp', '', 'outline', at(i + 1)) : '') +
-      btn('viewed', viewed ? 'Bỏ đánh dấu' : 'Đã xem tệp', viewed ? 'Undo2' : 'Check', 'primary', at(i)),
+      (excluded
+        ? ''
+        : btn('viewed', viewed ? 'Bỏ đánh dấu' : 'Đã xem tệp', viewed ? 'Undo2' : 'Check', 'primary', at(i))),
     true,
   );
-  if (citation) document.querySelector('#dialog .line.cited')?.scrollIntoView({ block: 'nearest' });
+  if (!excluded && citation) document.querySelector('#dialog .line.cited')?.scrollIntoView({ block: 'nearest' });
 }
 function note(location = 'Chung', i = -1) {
+  const idx = flowIndex();
+  const excluded = idx.isLocationExcluded(location);
+  const existing = typeof review.notes[i]?.text === 'string' ? review.notes[i].text : '';
   noteDraft = { location, i };
   modal(
     'Ghi chú review',
-    `<p>${h(location)}</p><textarea rows="5" id="note" aria-label="Ghi chú">${h(review.notes[i]?.text)}</textarea>`,
-    btn('save-note', 'Lưu ghi chú', 'Check', 'primary'),
+    `<p>${h(excluded ? MASKED_PATH : location)}</p>${
+      excluded
+        ? `<textarea rows="5" id="note" readonly disabled aria-label="Ghi chú đã che thuộc phạm vi bị loại" placeholder="${h(MASKED_NOTE)}">${h(existing ? MASKED_NOTE : '')}</textarea>`
+        : `<textarea rows="5" id="note" aria-label="Ghi chú">${h(existing)}</textarea>`
+    }`,
+    excluded ? '' : btn('save-note', 'Lưu ghi chú', 'Check', 'primary'),
   );
-  $('#note').focus();
+  if (!excluded) $('#note').focus();
 }
 function saveAs(content, name, type) {
   const url = URL.createObjectURL(new Blob([content], { type }));
@@ -798,12 +909,79 @@ function exportReview() {
   update();
 }
 function inspect(data) {
+  const wasClosed = panel === null;
+  if (wasClosed) {
+    const scrollBox = $('#side > .scroll');
+    const rowIndex = Number.isSafeInteger(data.row) ? data.row : -1;
+    returnAnchor = captureReturnAnchor({
+      tab,
+      row: rowIndex >= 0 ? rows[rowIndex] : null,
+      rowIndex,
+      sideScrollTop: scrollBox?.scrollTop || 0,
+      windowScrollX: window.scrollX || 0,
+      windowScrollY: window.scrollY || 0,
+    });
+  }
   panel = { view: 'diff', ...data };
   if (panel.node && !byId(panel.node)?.[mode] && mode !== 'both') mode = 'both';
   if ($('.workspace').classList.contains('expanded')) expand();
   refresh();
   if (matchMedia('(max-width: 930px)').matches) $('#side').scrollIntoView({ block: 'start' });
   if (panel.citation) document.querySelector('#side .line.cited')?.scrollIntoView({ block: 'nearest' });
+  if (wasClosed && !dialog.open) {
+    $('#side [data-action="close-ins"]')?.focus({ preventScroll: true });
+  }
+}
+function closeInspector() {
+  const anchor = returnAnchor;
+  returnAnchor = null;
+  panel = null;
+  if (anchor?.tab && ['checks', 'files', 'notes'].includes(anchor.tab)) {
+    tab = anchor.tab;
+  }
+  refresh();
+  const isMobile = matchMedia('(max-width: 930px)').matches;
+  const scrollBox = $('#side > .scroll');
+  if (anchor && scrollBox && !isMobile) {
+    scrollBox.scrollTop = clampScrollPosition(
+      anchor.sideScrollTop,
+      scrollBox.scrollHeight,
+      scrollBox.clientHeight,
+    );
+  }
+  if (anchor) {
+    const wx = clampScrollPosition(
+      anchor.windowScrollX,
+      document.documentElement.scrollWidth,
+      window.innerWidth,
+    );
+    const wy = clampScrollPosition(
+      anchor.windowScrollY,
+      document.documentElement.scrollHeight,
+      window.innerHeight,
+    );
+    window.scrollTo({ left: wx, top: wy, behavior: 'instant' });
+  }
+  const target = resolveReturnTarget(rows, anchor);
+  let el = null;
+  if (target.type === 'row' && target.rowIndex >= 0) {
+    el = $(`#side [data-action="row"][data-i="${target.rowIndex}"]`);
+  }
+  if (!el) {
+    el = $('#side nav .selected') || $('#side nav button');
+  }
+  if (el && !dialog.open) {
+    el.focus({ preventScroll: true });
+    if (isMobile) {
+      if (!isRectInsideContainer(el.getBoundingClientRect(), { top: 0, bottom: window.innerHeight })) {
+        el.scrollIntoView({ block: 'nearest' });
+      }
+    } else if (scrollBox) {
+      if (!isRectInsideContainer(el.getBoundingClientRect(), scrollBox.getBoundingClientRect())) {
+        el.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  }
 }
 function expand() {
   const full = $('.workspace').classList.toggle('expanded');
@@ -881,6 +1059,7 @@ document.addEventListener('click', async (e) => {
         onRevoke: (scope) => {
           mergeRevokedScope(review, scope);
           save();
+          refresh();
         },
         apply: (ai) => {
           requirements(ai.task);
@@ -888,6 +1067,7 @@ document.addEventListener('click', async (e) => {
           replaceAI(review, ai, model);
           refreshRows();
           panel = null;
+          returnAnchor = null;
           tab = 'checks';
           save();
           refresh();
@@ -1074,6 +1254,7 @@ document.addEventListener('click', async (e) => {
     case 'files':
       tab = val || 'files';
       panel = null;
+      returnAnchor = null;
       refresh();
       break;
     case 'search':
@@ -1109,8 +1290,7 @@ document.addEventListener('click', async (e) => {
       side();
       break;
     case 'close-ins':
-      panel = null;
-      refresh();
+      closeInspector();
       break;
     case 'link':
       search(true);
@@ -1140,8 +1320,7 @@ document.addEventListener('click', async (e) => {
       (review.results[r.key] ??= {}).status = action === 'reset-row' ? '' : action;
       review.confirm = false;
       save();
-      panel = null;
-      refresh();
+      closeInspector();
       message(action === 'pass' ? 'Đã xác nhận' : action === 'fail' ? 'Đã ghi nhận vấn đề' : 'Đã bỏ kết quả');
       break;
     case 'file':
@@ -1175,6 +1354,7 @@ document.addEventListener('click', async (e) => {
       note(review.notes[i].location, i);
       break;
     case 'save-note': {
+      if (flowIndex().isLocationExcluded(noteDraft?.location)) return;
       const text = $('#note').value.trim();
       if (!text) {
         $('#note').focus();
@@ -1227,8 +1407,8 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if ($('.expanded')) expand();
     else if (panel) {
-      panel = null;
-      refresh();
+      e.preventDefault();
+      closeInspector();
     }
   }
 });
