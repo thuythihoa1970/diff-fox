@@ -38,6 +38,11 @@ const fonts = [
       `@font-face{font-family:'${name}';font-weight:${weight};src:url(data:font/woff2;base64,${read(folder + file + '.woff2').toString('base64')}) format('woff2');unicode-range:${range};font-display:swap}`,
   )
   .join('\n');
+const sanitizeHtmlComment = (value) =>
+  value
+    .replace(/-{2,}/g, (run) => [...run].join(' '))
+    .replace(/^[>-]/, ' $&')
+    .replace(/-$/, '- ');
 const licenses = [
   '@fontsource-variable/inter',
   '@fontsource/ibm-plex-mono',
@@ -47,7 +52,15 @@ const licenses = [
   '@dagrejs/graphlib',
   'typescript',
 ]
-  .map((p) => p + '\n' + text(folder + p + (p === 'typescript' ? '/LICENSE.txt' : '/LICENSE')))
+  .map((p) =>
+    p === 'typescript'
+      ? p +
+        '\n' +
+        text(folder + p + '/LICENSE.txt') +
+        '\n\ntypescript (ThirdPartyNoticeText.txt)\n' +
+        text(folder + p + '/ThirdPartyNoticeText.txt')
+      : p + '\n' + text(folder + p + '/LICENSE'),
+  )
   .join('\n\n');
 writeFileSync('THIRD_PARTY_NOTICES.txt', licenses);
 const html = `<!doctype html>
@@ -58,7 +71,7 @@ const html = `<!doctype html>
 <body><div id="app"></div><div id="toast" hidden role="status"></div><dialog id="dialog" aria-labelledby="modal-title"></dialog>
 <script id="model" type="application/json">${text('web/sample.json').replace(/</g, '\\u003c')}</script>
 <script>${app.outputFiles[0].text.replace(/<\/script/gi, '<\\/script')}</script>
-<!-- ${licenses.replaceAll('--', '- -')} --></body></html>`;
+<!-- ${sanitizeHtmlComment(licenses)} --></body></html>`;
 writeFileSync('dist/index.html', html);
 
 const worker = read('dist/analyzer.js').toString('base64');
