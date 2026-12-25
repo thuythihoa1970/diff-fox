@@ -361,9 +361,9 @@ test('DF-508 B05-B08 · outlier ordering, 7 canaries, unicode/boundary, and two-
     p.context.map((c) => ({ part: p.part, nodeId: c.nodeId })),
   );
   assert.equal(orderedNoHint.length, 100);
-  // Characterization for B05.a: without explicit task mention, outlier is placed LAST (100/100, packet 3/3).
-  assert.deepEqual(orderedNoHint[0], { part: 1, nodeId: 'routes/route00.ts::renewPlan00' });
-  assert.deepEqual(orderedNoHint[99], { part: 3, nodeId: v99.outlierId });
+  // B05.a: without explicit task mention, outlier is prioritized FIRST (1/100, packet 1/3).
+  assert.deepEqual(orderedNoHint[0], { part: 1, nodeId: v99.outlierId });
+  assert.deepEqual(orderedNoHint[1], { part: 1, nodeId: 'routes/route00.ts::renewPlan00' });
 
   const taskWithHint = `${v99.task}\n- Kiểm tra ngoại lệ [renewPlan99]`;
   const allApprovalsHint = makeApprovals(
@@ -381,8 +381,28 @@ test('DF-508 B05-B08 · outlier ordering, 7 canaries, unicode/boundary, and two-
   const orderedHint = planWithHint.packets.flatMap((p) =>
     p.context.map((c) => ({ part: p.part, nodeId: c.nodeId })),
   );
-  // With explicit task reference, outlier moves to FIRST position (1/100, packet 1/3).
+  // With explicit task reference, outlier remains at FIRST position (1/100, packet 1/3).
   assert.deepEqual(orderedHint[0], { part: 1, nodeId: v99.outlierId });
+
+  // With explicit standard flow reference [renewPlan42], that flow ranks first and outlier leads the remaining peers.
+  const taskWithStandardHint = `${v99.task}\n- Kiểm tra luồng chuẩn [renewPlan42]`;
+  const allApprovalsStdHint = makeApprovals(
+    v99.report,
+    taskWithStandardHint,
+    { changedPaths: ['pricing.ts'] },
+    (c) => c.side === 'current',
+  );
+  const planWithStdHint = planReview(
+    v99.report,
+    taskWithStandardHint,
+    { changedPaths: ['pricing.ts'], approvedContexts: allApprovalsStdHint },
+    { maxRequests: 20 },
+  );
+  const orderedStdHint = planWithStdHint.packets.flatMap((p) =>
+    p.context.map((c) => ({ part: p.part, nodeId: c.nodeId })),
+  );
+  assert.deepEqual(orderedStdHint[0], { part: 1, nodeId: 'routes/route42.ts::renewPlan42' });
+  assert.deepEqual(orderedStdHint[1], { part: 1, nodeId: v99.outlierId });
 
   // B05.b-d: cycle terminates, rewired separates sides, duplicate names distinguished by nodeId
   assert.ok(callCycle().report.impacts.length > 0);
