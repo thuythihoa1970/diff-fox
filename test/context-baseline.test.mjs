@@ -201,6 +201,41 @@ function validateB08Summary(docObj) {
   assert.equal(requests.planned, 0);
 }
 
+function validateB08bSummary(docObj) {
+  assert.equal(docObj.planStatus, 'ready');
+  assert.equal(docObj.blockedBeforeNetwork, false);
+  assert.equal(docObj.blockReason, null);
+  assert.ok(docObj.limits.primaryRequests <= docObj.limits.maxRequests);
+  assert.ok(docObj.limits.requiredRequests > docObj.limits.maxRequests);
+  assert.equal(docObj.limits.plannedRequests, docObj.summary.requests.planned);
+  assert.ok(docObj.summary.requests.planned <= docObj.summary.requests.maxAllowed);
+  assert.ok(docObj.summary.snippets.planned > 0);
+  assert.ok(docObj.summary.snippets.blocked > 0);
+  const { entries, snippets, requests } = docObj.summary;
+  assert.equal(
+    entries.product.discovered,
+    entries.product.planned + entries.product.omitted + entries.product.blocked,
+  );
+  assert.equal(entries.test.discovered, entries.test.planned + entries.test.omitted + entries.test.blocked);
+  assert.equal(snippets.discovered, snippets.planned + snippets.omitted + snippets.blocked);
+  const omittedSum = Object.values(snippets.omittedByReason).reduce((a, b) => a + b, 0);
+  const blockedSum = Object.values(snippets.blockedByReason).reduce((a, b) => a + b, 0);
+  if (omittedSum !== snippets.omitted || blockedSum !== snippets.blocked) {
+    throw new Error('B08.b snippet reason totals do not match summary counts');
+  }
+  for (const reason of Object.keys(snippets.omittedByReason)) {
+    if (reason === 'budget_exceeded') {
+      throw new Error('budget_exceeded belongs in blockedByReason, not omittedByReason');
+    }
+  }
+  for (const reason of Object.keys(snippets.blockedByReason)) {
+    if (reason === 'not_approved' || reason === 'excluded_path' || reason === 'missing_source') {
+      throw new Error(`Permission/source omission reason ${reason} cannot be reclassified as blocked`);
+    }
+  }
+  assert.equal(requests.byDeliveryStatus.not_sent, requests.planned);
+}
+
 // Group 1: Historical snapshot integrity (read-only).
 test('Group 1 · historical snapshots baseline-030.json and baseline-040.json remain intact', () => {
   const b030 = JSON.parse(readFileSync(resolve(ROOT, 'fixtures/baseline-030.json'), 'utf8'));
@@ -618,9 +653,9 @@ test('Group 3 · all 12 v0.5 fixtures satisfy permanent structural and P1/P2 inv
 test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fixtures, and reject leaks', () => {
   const md = readFileSync(resolve(ROOT, 'docs/context-v1.md'), 'utf8');
   const blocks = [...md.matchAll(/```json\r?\n([\s\S]*?)```/g)].map((m) => JSON.parse(m[1]));
-  assert.equal(blocks.length, 6);
+  assert.equal(blocks.length, 7);
 
-  const [ex1Selection, ex2B02, ex3B03, ex4GetterSetter, ex5MultiSpan, ex6B08] = blocks;
+  const [ex1Selection, ex2B02, ex3B03, ex4GetterSetter, ex5MultiSpan, ex6B08, ex7B08b] = blocks;
 
   // Validate closed enums and estimate invariants.
   assert.equal(ex1Selection.limits.tokenEstimate.isEstimate, true);
@@ -1000,11 +1035,23 @@ test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fix
     'not_approved',
   );
 
-  // Cross-check Example 6 (B08 blocked state).
+  // Cross-check Example 6 (B08.a blocked state) and Example 7 (B08.b auxiliary context trimmed).
   assert.ok(PLAN_STATUSES.has(ex6B08.planStatus));
+  assert.equal(ex6B08.limits.primaryRequests, 6);
   assert.equal(ex6B08.limits.tokenEstimate.isEstimate, true);
   assert.equal(ex6B08.limits.tokenEstimate.costStatus, 'unknown');
   validateB08Summary(ex6B08);
+
+  assert.ok(PLAN_STATUSES.has(ex7B08b.planStatus));
+  assert.equal(ex7B08b.limits.primaryRequests, 1);
+  assert.equal(ex7B08b.limits.requiredRequests, 6);
+  assert.equal(ex7B08b.limits.plannedRequests, 5);
+  assert.equal(ex7B08b.limits.tokenEstimate.isEstimate, true);
+  assert.equal(ex7B08b.limits.tokenEstimate.costStatus, 'unknown');
+  validateB08bSummary(ex7B08b);
+  assert.equal(ex7B08b.localManifest.entries[0].planStatus, 'planned');
+  assert.equal(ex7B08b.localManifest.entries[0].blockedSnippets[0].reason, 'budget_exceeded');
+  assert.equal(ex7B08b.localManifest.entries[0].omittedSides[0].reason, 'not_approved');
 
   // Negative test 1: canary injected into cloned B03 packet must fail leak validator.
   const poisonedB03 = structuredClone(ex3B03.packet);
@@ -1020,10 +1067,13 @@ test('Group 4 · docs/context-v1.md JSON examples are valid, consistent with fix
   duplicatedSnippet.localManifest.items[2].id = duplicatedSnippet.localManifest.items[0].id;
   assert.throws(() => validateGetterSetterSpec(duplicatedSnippet), /Duplicate snippetId/);
 
-  // Negative test 3: reclassifying omitted permission reason into blockedByReason in B08 must fail validator.
+  // Negative test 3: reclassifying omitted permission reason into blockedByReason in B08.a/B08.b must fail validator.
   const poisonedB08 = structuredClone(ex6B08);
   poisonedB08.summary.snippets.blockedByReason = { budget_exceeded: 6, not_approved: 2 };
   assert.throws(() => validateB08Summary(poisonedB08), /cannot be reclassified as blocked/);
+  const poisonedB08b = structuredClone(ex7B08b);
+  poisonedB08b.summary.snippets.blockedByReason = { budget_exceeded: 1, not_approved: 1 };
+  assert.throws(() => validateB08bSummary(poisonedB08b), /cannot be reclassified as blocked/);
 
   // Verify closed MissingSourceDetail dictionary in docs/context-v1.md matches MISSING_DETAILS exactly.
   const missingMatch = md.match(/\*\*`MissingSourceDetail`\*\*[^\n]*\n\s*-\s*([^\n]+)/);

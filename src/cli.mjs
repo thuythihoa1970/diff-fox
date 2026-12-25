@@ -75,11 +75,25 @@ class CliError extends Error {
   }
 }
 
+const SAFE_BARE_CLI_ARG_RE = /^[A-Za-z0-9_./][A-Za-z0-9_./@-]*$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
 export function sanitizeCliText(text, env = {}) {
   return redactSecrets(typeof text === 'string' ? text : String(text || ''), {
     env,
     secretEnvOnly: true,
   });
+}
+
+// Format a CLI option with POSIX single-quoting when the value has spaces, quotes, metachars, or a leading dash.
+export function formatCliFlagArg(flag, value, fallbackPlaceholder = '<path>') {
+  if (typeof value !== 'string' || !value || CONTROL_CHAR_RE.test(value)) {
+    return `${flag} ${fallbackPlaceholder}`;
+  }
+  if (SAFE_BARE_CLI_ARG_RE.test(value)) {
+    return `${flag} ${value}`;
+  }
+  return `${flag}='${value.replace(/'/g, "'\\''")}'`;
 }
 
 export function parseApproveContextSpec(spec) {
@@ -551,7 +565,10 @@ export function formatPreviewText(preview, { showPackets = false } = {}) {
       );
     }
     for (const item of blockedItems) {
-      lines.push(`  - ${item.id} (blocked:${item.reason})`);
+      const spanTxt = item.span ? `, L${item.span.startLine}-L${item.span.endLine}` : '';
+      lines.push(
+        `  - ${item.id} (${item.kind}, ${item.side || 'any'}${spanTxt}) -> blocked:${item.reason}`,
+      );
     }
     for (const rej of manifest?.rejectedApprovals || []) {
       lines.push(`  - approval ${rej.id || rej.nodeId || rej.path || 'unknown'} (${rej.reason})`);
@@ -574,12 +591,78 @@ export function formatPreviewText(preview, { showPackets = false } = {}) {
   );
 
   const est = limits?.tokenEstimate || { estimatedInputTokens: 0, costStatus: 'unknown' };
+  const primaryTxt = Number.isSafeInteger(limits?.primaryRequests)
+    ? ` · primary: ${limits.primaryRequests}`
+    : '';
   lines.push(
-    `Packets: ${limits.plannedRequests}/${limits.maxRequests} (required: ${limits.requiredRequests} · ${budget.totalChars} chars / ${budget.totalBytes} bytes / ~${est.estimatedInputTokens} est. tokens, cost: ${est.costStatus})`,
+    `Packets: ${limits.plannedRequests}/${limits.maxRequests} (required: ${limits.requiredRequests}${primaryTxt} · ${budget.totalChars} chars / ${budget.totalBytes} bytes / ~${est.estimatedInputTokens} est. tokens, cost: ${est.costStatus})`,
   );
   for (const pb of budget?.packets || []) {
     lines.push(
       `  packet ${pb.part}: ${pb.chars} chars / ${pb.bytes} bytes / ~${pb.estimatedInputTokens} est. tokens`,
+    );
+  }
+
+  // B08.a: derive narrowing hints strictly from Phase-1-passed blockedFiles (never omitted/excluded/skipped).
+  if (planStatus === 'blocked' && blockReason === 'max_requests_exceeded') {
+    const primaryCount = Number.isSafeInteger(limits?.primaryRequests)
+      ? limits.primaryRequests
+      : limits.requiredRequests;
+    const sampleFile = blockedFiles[0]?.path || null;
+    const sampleDirEntry = blockedFiles.find((f) => typeof f.path === 'string' && f.path.includes('/'));
+    const rawRelDir = sampleDirEntry
+      ? sampleDirEntry.path.slice(0, sampleDirEntry.path.lastIndexOf('/'))
+      : null;
+    const combinedDir = rawRelDir ? (git?.dir ? `${git.dir.replace(/\/+$/, '')}/${rawRelDir}` : rawRelDir) : null;
+    const sampleDir =
+      combinedDir &&
+      !combinedDir.startsWith('/') &&
+      !CONTROL_CHAR_RE.test(combinedDir) &&
+      combinedDir.split('/').every((seg) => seg && seg !== '.' && seg !== '..')
+        ? combinedDir
+        : null;
+    const sampleExclude = blockedFiles.length > 1 ? blockedFiles[blockedFiles.length - 1].path : null;
+    const fileFlag = formatCliFlagArg('--file', sampleFile, '<path>');
+    const dirFlag = formatCliFlagArg('--dir', sampleDir, '<subdir>');
+    const excludeFlag = formatCliFlagArg('--exclude', sampleExclude, '<path>');
+    lines.push(
+      `Blocked (B08.a): primary changes need ${primaryCount} request(s) (full scope: ${limits.requiredRequests}), exceeding limit ${limits.maxRequests}.`,
+    );
+    lines.push('DiffFox does not automatically drop primary changes or raise --max-requests.');
+    lines.push(
+      "How to narrow scope with valid CLI flags (POSIX sh/bash/zsh quoting; uses --flag='...' for spaces, quotes, special chars, or leading '-'):",
+    );
+    lines.push(
+      `  ${fileFlag} (repeatable; replace any prior --file flags — adding --file accumulates instead of narrowing)`,
+    );
+    lines.push(`  ${dirFlag} (limit both revisions to one subdirectory)`);
+    lines.push(`  ${excludeFlag} (repeatable: exclude a selected file or prefix)`);
+    lines.push('  --selection <file> (supply an explicit JSON selection of changedPaths/approvedContexts)');
+    lines.push(
+      `  --max-requests ${primaryCount} (optional manual opt-in only to allow enough requests)`,
+    );
+  }
+
+  // B08.b: list trimmed auxiliary context snippets when primary changes fit within maxRequests.
+  const budgetBlockedItems =
+    planStatus === 'ready' ? blockedItems.filter((i) => i.reason === 'budget_exceeded') : [];
+  if (budgetBlockedItems.length > 0) {
+    const primaryCount = Number.isSafeInteger(limits?.primaryRequests)
+      ? limits.primaryRequests
+      : limits.plannedRequests;
+    lines.push(
+      `Partial scope (B08.b): kept all ${selectedFiles.length} primary changed file(s) (primary: ${primaryCount}) and ${plannedItems.length} approved context snippet(s) in ${limits.plannedRequests}/${limits.maxRequests} packet(s) (full scope required ${limits.requiredRequests}).`,
+    );
+    lines.push(`Trimmed auxiliary context (${budgetBlockedItems.length}):`);
+    for (const item of budgetBlockedItems) {
+      const spanTxt = item.span ? `, L${item.span.startLine}-L${item.span.endLine}` : '';
+      lines.push(`  ~ ${item.id} (${item.kind}, ${item.side || 'any'}${spanTxt}) -> budget_exceeded`);
+    }
+    lines.push(
+      `Re-measured payload: ${limits.plannedRequests} request(s) · ${budget.totalChars} chars / ${budget.totalBytes} bytes / ~${est.estimatedInputTokens} est. tokens.`,
+    );
+    lines.push(
+      'Preview made 0 network calls. Nothing is sent automatically; confirm the new planId/executionKey before running --ai.',
     );
   }
 
@@ -991,7 +1074,9 @@ export async function runCli(argv, opts = {}) {
     // Never echo a new executionKey here: the user must re-run the offline preview for the target.
     const targetHint = CONFIRMATION_BLOCK_REASONS.has(ai.blockReason)
       ? ` · next: run --preview-ai --ai ${provider} --model ${chosen}, then confirm with --confirm-plan and --confirm-execution`
-      : '';
+      : ai.blockReason === 'max_requests_exceeded' && ai.limits
+        ? ` · primary=${ai.limits.primaryRequests ?? ai.limits.requiredRequests} required=${ai.limits.requiredRequests} limit=${ai.limits.maxRequests} · narrow by replacing --file, or using --dir, --exclude, or --selection (or raise --max-requests explicitly)`
+        : '';
     const errCodes = (ai.partOutcomes || [])
       .map((p) =>
         p?.errorCode

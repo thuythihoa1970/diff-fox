@@ -437,25 +437,70 @@ test('DF-508 B05-B08 · outlier ordering, 7 canaries, unicode/boundary, and two-
   assert.equal(hugePlan.blockReason, 'packet_budget_exceeded');
   assert.equal(hugePlan.limits.tokenEstimate.isEstimate, true);
 
-  // B08: 6 > 5 blocks whole plan before network, preserves Phase 1 omitted items
-  const sixBase = new Map();
-  const sixHead = new Map();
+  // B08.a: primary changes need 6 > 5 -> blocks whole plan before network with narrowing guidance & no excluded leak.
+  const sixBase = new Map([['secrets/sec.ts', `export const k = '${CANARIES.excludedBody}';\n`]]);
+  const sixHead = new Map([['secrets/sec.ts', `export const k = '${CANARIES.excludedBody}_v2';\n`]]);
   for (let i = 1; i <= 6; i++) {
-    sixBase.set(`f${i}.ts`, `export function fn${i}() { return "${'x'.repeat(250)}${i}"; }\n`);
-    sixHead.set(`f${i}.ts`, `export function fn${i}() { return "${'y'.repeat(250)}${i}"; }\n`);
+    sixBase.set(`src/f${i}.ts`, `export function fn${i}() { return "${'x'.repeat(250)}${i}"; }\n`);
+    sixHead.set(`src/f${i}.ts`, `export function fn${i}() { return "${'y'.repeat(250)}${i}"; }\n`);
   }
   const sixReport = analyze(sixBase, sixHead, { ...meta, task: 'check 6 files' });
   const sixPlan = planReview(
     sixReport,
     'check 6 files',
-    { changedPaths: [...sixBase.keys()] },
+    {
+      changedPaths: ['src/f1.ts', 'src/f2.ts', 'src/f3.ts', 'src/f4.ts', 'src/f5.ts', 'src/f6.ts'],
+      excludedPaths: ['secrets/sec.ts'],
+    },
     { maxPacketChars: 900, maxPayloadBytes: 900, maxRequests: 5 },
   );
   assert.equal(sixPlan.planStatus, 'blocked');
   assert.equal(sixPlan.blockedBeforeNetwork, true);
   assert.equal(sixPlan.blockReason, 'max_requests_exceeded');
+  assert.equal(sixPlan.limits.primaryRequests, 6);
   assert.ok(sixPlan.limits.requiredRequests > 5);
   assert.deepEqual(sixPlan.packets, []);
+  const b08aTxt = formatPreviewText({
+    ...sixPlan,
+    git: { base: 'main', head: 'HEAD', baseSha: meta.baseSha, headSha: meta.headSha, mode: 'merge-base', dir: '', skipped: [] },
+    instructions: '',
+  });
+  assert.match(b08aTxt, /Blocked \(B08\.a\): primary changes need 6 request\(s\)/);
+  assert.match(b08aTxt, /--file src\/f1\.ts/);
+  assert.match(b08aTxt, /--dir src/);
+  assert.doesNotMatch(b08aTxt.slice(b08aTxt.indexOf('Blocked (B08.a):')), /secrets\/sec\.ts/);
+  assertNoCanaries(b08aTxt, 'B08.a.previewText');
+
+  // B08.b: primary fits (1 <= 2), auxiliary overflows -> keeps 100% primary once/side + outlier prefix,
+  // re-measures budget, lists trimmed budget_exceeded items, preserves Phase 1 omissions, 0/7 canaries.
+  const b08bPlan = planReview(
+    v99.report,
+    v99.task,
+    { changedPaths: ['pricing.ts'], approvedContexts: allApprovalsTask },
+    { maxRequests: 2 },
+  );
+  assert.equal(b08bPlan.planStatus, 'ready');
+  assert.equal(b08bPlan.limits.primaryRequests, 1);
+  assert.ok(b08bPlan.limits.requiredRequests > 2);
+  assert.equal(b08bPlan.packets.length, 2);
+  assert.equal(b08bPlan.packets[0].context[0].nodeId, v99.outlierId);
+  assert.equal(
+    b08bPlan.packets.flatMap((p) => p.files.filter((f) => f.path === 'pricing.ts')).reduce((s, f) => s + f.old.length, 0),
+    v99.report.files.find((f) => f.path === 'pricing.ts').old.split('\n').length,
+  );
+  assert.ok(b08bPlan.summary.snippets.blocked > 0);
+  assert.deepEqual(Object.keys(b08bPlan.summary.snippets.blockedByReason), ['budget_exceeded']);
+  const b08bChars = b08bPlan.packets.reduce((s, p) => s + JSON.stringify(p).length, 0);
+  assert.equal(b08bPlan.budget.totalChars, b08bChars);
+  const b08bTxt = formatPreviewText({
+    ...b08bPlan,
+    git: { base: 'main', head: 'HEAD', baseSha: meta.baseSha, headSha: meta.headSha, mode: 'merge-base', dir: '', skipped: [] },
+    instructions: '',
+  });
+  assert.match(b08bTxt, /Partial scope \(B08\.b\):/);
+  assert.match(b08bTxt, /Trimmed auxiliary context/);
+  assertNoCanaries(JSON.stringify(b08bPlan.packets), 'B08.b.packets');
+  assertNoCanaries(b08bTxt, 'B08.b.previewText');
 });
 
 test('DF-508 B09 · same-repo revocation/retry parity (B09.b/f), UI packet parity, and BB-1 model switch (B09.e)', async (t) => {

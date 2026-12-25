@@ -1767,38 +1767,83 @@ export function planReview(report, task, selection = {}, limits = {}) {
     );
   });
 
+  const earlyBlockReason =
+    limitsBlockReason || taskBlockReason || ambiguousSelectionBlockReason || selectionBlockReason;
+  const emptyPackResult = {
+    ok: true,
+    packets: [],
+    oversizedItems: [],
+    splitFiles: [],
+    splitSnippets: [],
+    unitPacketParts: new Map(),
+    filePacketParts: new Map(),
+  };
+
   const canAttemptPack = !limitsBlockReason && !taskBlockReason && !selectionBlockReason;
-  const packResult = canAttemptPack
+  const fullPackResult = canAttemptPack
     ? packItemsIntoPackets(requirements, selectedFileEntries, contextUnits, maxPacketChars, maxPayloadBytes)
-    : {
-        ok: true,
-        packets: [],
-        oversizedItems: [],
-        splitFiles: [],
-        splitSnippets: [],
-        unitPacketParts: new Map(),
-        filePacketParts: new Map(),
-      };
+    : emptyPackResult;
+  const primaryPackResult = canAttemptPack
+    ? contextUnits.length === 0
+      ? fullPackResult
+      : packItemsIntoPackets(requirements, selectedFileEntries, [], maxPacketChars, maxPayloadBytes)
+    : emptyPackResult;
 
-  const builtPackets = packResult.ok ? packResult.packets : [];
-  const requiredRequests = builtPackets.length;
-  const hasOversizedItem = !packResult.ok;
+  const primaryRequests = primaryPackResult.ok ? primaryPackResult.packets.length : 0;
+  const requiredRequests = fullPackResult.ok ? fullPackResult.packets.length : 0;
 
-  const blockReason =
-    limitsBlockReason ||
-    taskBlockReason ||
-    ambiguousSelectionBlockReason ||
-    selectionBlockReason ||
-    (hasOversizedItem
-      ? 'packet_budget_exceeded'
-      : requiredRequests > maxRequests
-        ? 'max_requests_exceeded'
-        : null);
+  let activePackResult = fullPackResult;
+  let keptContextCount = 0;
+  let blockReason = null;
+
+  if (earlyBlockReason) {
+    blockReason = earlyBlockReason;
+  } else if (!fullPackResult.ok) {
+    // Hard block per B07: never trim auxiliary context to mask an oversized shell or unsplittable line.
+    blockReason = 'packet_budget_exceeded';
+  } else if (requiredRequests <= maxRequests) {
+    activePackResult = fullPackResult;
+    keptContextCount = contextUnits.length;
+  } else if (!primaryPackResult.ok) {
+    blockReason = 'packet_budget_exceeded';
+    activePackResult = primaryPackResult;
+  } else if (primaryRequests > maxRequests) {
+    // B08.a: primary changed files alone exceed maxRequests -> block before network.
+    blockReason = 'max_requests_exceeded';
+    activePackResult = fullPackResult;
+  } else {
+    // B08.b: primary fits; binary-search longest priority prefix of contextUnits (preserving B05.a order).
+    let bestK = 0;
+    let bestPack = primaryPackResult;
+    let lo = 1;
+    let hi = contextUnits.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const probePack = packItemsIntoPackets(
+        requirements,
+        selectedFileEntries,
+        contextUnits.slice(0, mid),
+        maxPacketChars,
+        maxPayloadBytes,
+      );
+      if (probePack.ok && probePack.packets.length <= maxRequests) {
+        bestK = mid;
+        bestPack = probePack;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    activePackResult = bestPack;
+    keptContextCount = bestK;
+  }
 
   const planStatus = blockReason ? 'blocked' : 'ready';
   const blockedBeforeNetwork = blockReason !== null;
-  const finalPackets = blockedBeforeNetwork ? [] : builtPackets;
+  const finalPackets = blockedBeforeNetwork ? [] : activePackResult.packets;
   const plannedRequests = finalPackets.length;
+  const keptContextUnits = blockedBeforeNetwork ? [] : contextUnits.slice(0, keptContextCount);
+  const trimmedContextUnits = blockedBeforeNetwork ? [] : contextUnits.slice(keptContextCount);
 
   // Finalize Phase 1 vs Phase 2 item statuses (B08: never reclassify Phase 1 omitted items as blocked).
   const finalManifestItems = phase1Items.map((item) => {
@@ -1811,17 +1856,28 @@ export function planReview(report, task, selection = {}, limits = {}) {
         packetParts: [],
       };
     }
-    return item;
+    return { ...item };
   });
 
   if (!blockedBeforeNetwork) {
-    for (const unit of contextUnits) {
-      const parts = [...(packResult.unitPacketParts.get(unit.id) || [])].sort((a, b) => a - b);
+    const manifestItemById = new Map(finalManifestItems.map((m) => [m.id, m]));
+    for (const unit of keptContextUnits) {
+      const parts = [...(activePackResult.unitPacketParts.get(unit.id) || [])].sort((a, b) => a - b);
       for (const item of unit.manifestItems) {
-        const targetItem = finalManifestItems.find((m) => m.id === item.id);
+        const targetItem = manifestItemById.get(item.id);
         if (targetItem) {
           targetItem.planStatus = 'planned';
           targetItem.packetParts = parts;
+        }
+      }
+    }
+    for (const unit of trimmedContextUnits) {
+      for (const item of unit.manifestItems) {
+        const targetItem = manifestItemById.get(item.id);
+        if (targetItem) {
+          targetItem.planStatus = 'blocked';
+          targetItem.reason = 'budget_exceeded';
+          targetItem.packetParts = [];
         }
       }
     }
@@ -1841,14 +1897,14 @@ export function planReview(report, task, selection = {}, limits = {}) {
     return {
       ...f,
       planStatus: 'planned',
-      packetParts: [...(packResult.filePacketParts.get(f.path) || [])].sort((a, b) => a - b),
+      packetParts: [...(activePackResult.filePacketParts.get(f.path) || [])].sort((a, b) => a - b),
     };
   });
 
   // Compute cross-packet dependencies for split files, split snippets, and call edges across packets.
   const crossPacketDependencies = [];
-  if (!blockedBeforeNetwork && builtPackets.length > 1) {
-    for (const sf of packResult.splitFiles) {
+  if (!blockedBeforeNetwork && finalPackets.length > 1) {
+    for (const sf of activePackResult.splitFiles) {
       if (sf.parts.length > 1) {
         crossPacketDependencies.push({
           type: 'split_file',
@@ -1857,7 +1913,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
         });
       }
     }
-    for (const ss of packResult.splitSnippets) {
+    for (const ss of activePackResult.splitSnippets) {
       if (ss.parts.length > 1) {
         crossPacketDependencies.push({
           type: 'split_snippet',
@@ -1874,7 +1930,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
     };
     const contextLineParts = new Map();
     const contextNodeParts = new Map();
-    for (const pkt of builtPackets) {
+    for (const pkt of finalPackets) {
       for (const ctx of pkt.context || []) {
         const ctxSides = ctx.side === 'both' ? ['old', 'current'] : [ctx.side];
         for (const s of ctxSides) {
@@ -1887,7 +1943,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
     }
     const fileLineParts = new Map();
     const fileSideParts = new Map();
-    for (const pkt of builtPackets) {
+    for (const pkt of finalPackets) {
       for (const f of pkt.files || []) {
         const np = normalizePath(f.path);
         for (const s of ['old', 'current']) {
@@ -1927,7 +1983,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
     };
 
     const edgeDepBuckets = new Map();
-    for (const unit of contextUnits) {
+    for (const unit of keptContextUnits) {
       for (const site of unit.callSites || []) {
         const siteSide = site.side || (unit.side === 'both' ? 'current' : unit.side);
         const siteFromParts = contextLineParts.get(`${unit.nodeId}\0${siteSide}\0${site.line}`);
@@ -1977,10 +2033,15 @@ export function planReview(report, task, selection = {}, limits = {}) {
       cmpStr(a.kind, b.kind),
   );
 
-  // Measure budget and tokenEstimate (B07).
+  // Measure budget and tokenEstimate (B07) from finalPackets when ready, or full pack when blocked.
   const instructionsChars = instructions.length;
   const instructionsBytes = utf8ByteLength(instructions);
-  const packetBudgets = builtPackets.map((pkt) => {
+  const measuredPackets = blockedBeforeNetwork
+    ? fullPackResult.ok && primaryPackResult.ok
+      ? fullPackResult.packets
+      : []
+    : finalPackets;
+  const packetBudgets = measuredPackets.map((pkt) => {
     const { chars, bytes } = measurePacket(pkt);
     return {
       part: pkt.part,
@@ -2099,6 +2160,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
       maxPacketChars,
       maxPayloadBytes,
       maxRequests,
+      primaryRequests,
       requiredRequests,
       plannedRequests,
       tokenEstimate,
@@ -2121,9 +2183,9 @@ export function planReview(report, task, selection = {}, limits = {}) {
       rejectedApprovals,
       truncated: {
         sites: truncatedSites,
-        splitFiles: packResult.splitFiles,
-        splitSnippets: packResult.splitSnippets,
-        oversizedItems: packResult.oversizedItems,
+        splitFiles: blockedBeforeNetwork ? fullPackResult.splitFiles : activePackResult.splitFiles,
+        splitSnippets: blockedBeforeNetwork ? fullPackResult.splitSnippets : activePackResult.splitSnippets,
+        oversizedItems: !fullPackResult.ok ? fullPackResult.oversizedItems : activePackResult.oversizedItems,
       },
       crossPacketDependencies,
       provenanceIssues: collected.provenanceIssues,

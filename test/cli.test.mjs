@@ -14,7 +14,13 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { classifyCliOutcome, parseApproveContextSpec, runCli, sanitizeCliText } from '../src/cli.mjs';
+import {
+  classifyCliOutcome,
+  formatCliFlagArg,
+  parseApproveContextSpec,
+  runCli,
+  sanitizeCliText,
+} from '../src/cli.mjs';
 import { assess } from '../src/advice.mjs';
 import { snapshots } from '../src/git.mjs';
 import { checklist } from '../src/review.mjs';
@@ -2412,5 +2418,523 @@ test('DF-510 CLI · executionKey locks the confirmed provider/model for send and
     badRetry,
   ]);
   assert.equal(bad.code, 2);
+  assert.equal(networkCalls, 0);
+});
+
+test('DF-513 B08.a/b · CLI narrowing guidance without excluded leak, B08.b trimmed preview/send, and stale confirmation/retry rejection', async (t) => {
+  const baseFiles = {
+    'pricing.ts': 'export function calc(x: number) { return x * 1.08; }\n',
+    'secrets/hidden.ts': `import { calc } from './pricing';\nexport const SECRET = 'TOP_SECRET_CANARY_PATH_513';\nexport function sec(x: number) { return calc(x); }\n`,
+  };
+  const headFiles = {
+    'pricing.ts': 'export function calc(x: number) { return x * 1.10; }\n',
+    'secrets/hidden.ts': `import { calc } from './pricing';\nexport const SECRET = 'TOP_SECRET_CANARY_PATH_513';\nexport function sec(x: number) { return calc(x) + 1; }\n`,
+  };
+  for (let i = 1; i <= 6; i++) {
+    const pad = 'x'.repeat(240);
+    baseFiles[`sub/f${i}.ts`] = `import { calc } from '../pricing';\nexport function fn${i}(x: number) { const p = "${pad}"; return p ? calc(x) : ${i}; }\n`;
+    headFiles[`sub/f${i}.ts`] = `import { calc } from '../pricing';\nexport function fn${i}(x: number) { const p = "${pad}"; return p ? calc(x) + ${i} : 0; }\n`;
+    // Unchanged caller files eligible as Phase-1 auxiliary context for B08.b.
+    const ctxContent = `import { calc } from '../pricing';\nexport function ctx${i}(x: number) { const p = "${pad}"; return p ? calc(x) : ${i}; }\n`;
+    baseFiles[`ctx/c${i}.ts`] = ctxContent;
+    headFiles[`ctx/c${i}.ts`] = ctxContent;
+  }
+  const cwd = makeTempRepo(t, baseFiles, headFiles);
+  const taskFile = join(cwd, 'task.md');
+  writeFileSync(taskFile, 'Kiểm tra ngân sách DF-513 [calc]\n');
+
+  let networkCalls = 0;
+  const noNet = async () => {
+    networkCalls++;
+    throw new Error('NO_NETWORK');
+  };
+  const run = async (args, extra = {}) => {
+    const io = createMemoryIO();
+    const code = await runCli(args, {
+      cwd,
+      env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-513' }),
+      stdout: io.stdout,
+      stderr: io.stderr,
+      fetcher: noNet,
+      ...extra,
+    });
+    return { code, out: io.getOut(), err: io.getErr() };
+  };
+
+  // B08.a: 6 primary changed files > 5 maxRequests -> exit 3, 0 network, narrowing guidance, no excluded path leak.
+  const b08aArgs = [
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    '--file',
+    'sub/f1.ts',
+    '--file',
+    'sub/f2.ts',
+    '--file',
+    'sub/f3.ts',
+    '--file',
+    'sub/f4.ts',
+    '--file',
+    'sub/f5.ts',
+    '--file',
+    'sub/f6.ts',
+    '--exclude',
+    'secrets/hidden.ts',
+    '--max-packet-chars',
+    '1000',
+    '--max-payload-bytes',
+    '1000',
+    '--max-requests',
+    '5',
+  ];
+  const prevAText = await run([...b08aArgs, '--preview-ai', '--format', 'text']);
+  assert.equal(prevAText.code, 3);
+  assert.match(prevAText.out, /primary: 6/);
+  assert.match(prevAText.out, /required: 6/);
+  assert.match(prevAText.out, /Blocked \(B08\.a\): primary changes need 6 request\(s\)/);
+  assert.match(prevAText.out, /--file sub\/f1\.ts/);
+  assert.match(prevAText.out, /--dir sub/);
+  assert.match(prevAText.out, /--exclude sub\/f6\.ts/);
+  assert.match(prevAText.out, /--selection <file>/);
+  assert.match(prevAText.out, /--max-requests 6 \(optional manual opt-in/);
+  assert.doesNotMatch(prevAText.out, /TOP_SECRET_CANARY_PATH_513/);
+  const hintSlice = prevAText.out.slice(prevAText.out.indexOf('Blocked (B08.a):'));
+  assert.doesNotMatch(hintSlice, /secrets\/hidden\.ts/);
+
+  const sendA = await run([...b08aArgs, '--ai', 'openai', '--model', 'gpt-5.4-mini', '--out', join(cwd, 'a.json')]);
+  assert.equal(sendA.code, 3);
+  assert.match(sendA.err, /reason=max_requests_exceeded/);
+  assert.match(sendA.err, /primary=6 required=6 limit=5/);
+  assert.match(sendA.err, /narrow by replacing --file, or using --dir, --exclude, or --selection/);
+  assert.doesNotMatch(sendA.err, /secrets\/hidden\.ts/);
+  assert.equal(networkCalls, 0);
+
+  // B08.b: primary pricing.ts fits (1 <= 2), 6 approved unchanged contexts require > 2 -> preview ready with trimmed list.
+  const b08bBase = [
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    '--file',
+    'pricing.ts',
+    '--exclude',
+    'secrets/hidden.ts',
+    '--approve-context',
+    'ctx/c1.ts::ctx1#current:L2-L2',
+    '--approve-context',
+    'ctx/c2.ts::ctx2#current:L2-L2',
+    '--approve-context',
+    'ctx/c3.ts::ctx3#current:L2-L2',
+    '--approve-context',
+    'ctx/c4.ts::ctx4#current:L2-L2',
+    '--approve-context',
+    'ctx/c5.ts::ctx5#current:L2-L2',
+    '--approve-context',
+    'ctx/c6.ts::ctx6#current:L2-L2',
+    '--max-packet-chars',
+    '1100',
+    '--max-payload-bytes',
+    '1100',
+    '--ai',
+    'openai',
+    '--model',
+    'gpt-5.4-mini',
+  ];
+  const prevB2JsonRes = await run([...b08bBase, '--max-requests', '2', '--preview-ai', '--format', 'json']);
+  assert.equal(prevB2JsonRes.code, 0, prevB2JsonRes.err);
+  const prevB2 = JSON.parse(prevB2JsonRes.out);
+  assert.equal(prevB2.planStatus, 'ready');
+  assert.equal(prevB2.limits.primaryRequests, 1);
+  assert.ok(prevB2.limits.requiredRequests > 2);
+  assert.equal(prevB2.limits.plannedRequests, 2);
+  assert.ok(prevB2.summary.snippets.blocked > 0);
+  assert.deepEqual(prevB2.summary.snippets.blockedByReason, { budget_exceeded: prevB2.summary.snippets.blocked });
+  assert.doesNotMatch(JSON.stringify(prevB2.packets), /TOP_SECRET_CANARY_PATH_513|secrets\/hidden\.ts/);
+
+  const prevB2TextRes = await run([...b08bBase, '--max-requests', '2', '--preview-ai', '--format', 'text']);
+  assert.equal(prevB2TextRes.code, 0);
+  assert.match(prevB2TextRes.out, /Partial scope \(B08\.b\):/);
+  assert.match(prevB2TextRes.out, /Trimmed auxiliary context/);
+  assert.match(prevB2TextRes.out, /-> budget_exceeded/);
+  assert.match(prevB2TextRes.out, /Re-measured payload: 2 request\(s\)/);
+  assert.match(prevB2TextRes.out, /Preview made 0 network calls/);
+  assert.equal(networkCalls, 0);
+
+  // Confirmed B08.b run sends exact plan.packets and returns exit 4 (partial scope).
+  const sentPackets = [];
+  const outB2 = join(cwd, 'b2.json');
+  const sendB2 = await run(
+    [
+      ...b08bBase,
+      '--max-requests',
+      '2',
+      '--confirm-plan',
+      prevB2.planId,
+      '--confirm-execution',
+      prevB2.executionKey,
+      '--out',
+      outB2,
+    ],
+    {
+      fetcher: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const pkt = JSON.parse(body.input);
+        sentPackets.push(pkt);
+        return makeMockOpenAiResponse(prevB2.planId, pkt.part, 'ok');
+      },
+    },
+  );
+  assert.equal(sendB2.code, 4, sendB2.err);
+  assert.deepEqual(sentPackets, prevB2.packets);
+
+  // Changing --max-requests to 3 invalidates old confirmation and old --retry-from before network (exit 3, 0 calls).
+  // Under --exclude restricted scope, CLI sanitizes unknown blockReason codes to provider_error while still emitting confirm=plan:...
+  const staleSend = await run([
+    ...b08bBase,
+    '--max-requests',
+    '3',
+    '--confirm-plan',
+    prevB2.planId,
+    '--confirm-execution',
+    prevB2.executionKey,
+    '--out',
+    join(cwd, 'b3-stale.json'),
+  ]);
+  assert.equal(staleSend.code, 3);
+  assert.match(staleSend.err, /reason=(?:plan_changed_reconfirmation_required|provider_error)/);
+  assert.match(staleSend.err, /next: run --preview-ai/);
+  assert.doesNotMatch(staleSend.err, /secrets\/hidden\.ts/);
+  // Redacted report from --exclude run is intentionally rejected for retry (exit 2, readOnlyHistory).
+  const staleRetryRedacted = await run([
+    ...b08bBase,
+    '--max-requests',
+    '3',
+    '--confirm-plan',
+    prevB2.planId,
+    '--confirm-execution',
+    prevB2.executionKey,
+    '--retry-from',
+    outB2,
+    '--out',
+    join(cwd, 'b3-retry-redacted.json'),
+  ]);
+  assert.equal(staleRetryRedacted.code, 2);
+  assert.doesNotMatch(staleRetryRedacted.err, /secrets\/hidden\.ts/);
+  // Without --exclude, confirm both stale send and stale retry reject with exit 3 & exact blockReason.
+  const b08bUnrestricted = b08bBase.filter((arg, idx, arr) => arg !== '--exclude' && arr[idx - 1] !== '--exclude');
+  const prevUnrestrictedRes = await run([...b08bUnrestricted, '--max-requests', '2', '--preview-ai', '--format', 'json']);
+  assert.equal(prevUnrestrictedRes.code, 0);
+  const prevUnrestricted = JSON.parse(prevUnrestrictedRes.out);
+  const outUnrestricted = join(cwd, 'b2-unrestricted.json');
+  const sendUnrestricted = await run(
+    [
+      ...b08bUnrestricted,
+      '--max-requests',
+      '2',
+      '--confirm-plan',
+      prevUnrestricted.planId,
+      '--confirm-execution',
+      prevUnrestricted.executionKey,
+      '--out',
+      outUnrestricted,
+    ],
+    {
+      fetcher: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const pkt = JSON.parse(body.input);
+        return makeMockOpenAiResponse(prevUnrestricted.planId, pkt.part, 'ok');
+      },
+    },
+  );
+  assert.equal(sendUnrestricted.code, 4);
+  const staleUnrestricted = await run([
+    ...b08bUnrestricted,
+    '--max-requests',
+    '3',
+    '--confirm-plan',
+    prevUnrestricted.planId,
+    '--confirm-execution',
+    prevUnrestricted.executionKey,
+    '--out',
+    join(cwd, 'b3-stale-unrestricted.json'),
+  ]);
+  assert.equal(staleUnrestricted.code, 3);
+  assert.match(staleUnrestricted.err, /plan_changed_reconfirmation_required/);
+  const staleRetryUnrestricted = await run([
+    ...b08bUnrestricted,
+    '--max-requests',
+    '3',
+    '--confirm-plan',
+    prevUnrestricted.planId,
+    '--confirm-execution',
+    prevUnrestricted.executionKey,
+    '--retry-from',
+    outUnrestricted,
+    '--out',
+    join(cwd, 'b3-retry-unrestricted.json'),
+  ]);
+  assert.equal(staleRetryUnrestricted.code, 3);
+  assert.match(staleRetryUnrestricted.err, /plan_changed_reconfirmation_required/);
+  assert.equal(networkCalls, 0);
+});
+
+test('DF-513 review · B08.a narrowing hints safely format spaces, quotes, shell metachars, leading dashes, control chars, and narrow preview accurately', async (t) => {
+  // 1. Unit checks for formatCliFlagArg.
+  assert.equal(formatCliFlagArg('--file', 'sub/f1.ts'), '--file sub/f1.ts');
+  assert.equal(formatCliFlagArg('--file', 'src/order total.ts'), "--file='src/order total.ts'");
+  assert.equal(
+    formatCliFlagArg('--file', 'src/it\'s "quoted".ts'),
+    "--file='src/it'\\''s \"quoted\".ts'",
+  );
+  assert.equal(
+    formatCliFlagArg('--file', 'src/$HOME $(echo PWN) `id`;a|b&c.ts'),
+    "--file='src/$HOME $(echo PWN) `id`;a|b&c.ts'",
+  );
+  assert.equal(formatCliFlagArg('--file', '-lead.ts'), "--file='-lead.ts'");
+  assert.equal(formatCliFlagArg('--file', '--help'), "--file='--help'");
+  assert.equal(formatCliFlagArg('--dir', '~home/a.ts'), "--dir='~home/a.ts'");
+  assert.equal(formatCliFlagArg('--file', 'src/bad\nname.ts'), '--file <path>');
+  assert.equal(formatCliFlagArg('--file', 'src/bad\x1b[31m.ts'), '--file <path>');
+  assert.equal(formatCliFlagArg('--dir', '', '<subdir>'), '--dir <subdir>');
+
+  // 2. POSIX /bin/sh round-trip: every formatted token yields exact single literal argv without expansion.
+  const parseInSh = (flagToken) => {
+    const raw = execFileSync('/bin/sh', ['-c', `for a in ${flagToken}; do printf '%s\\0' "$a"; done`], {
+      encoding: 'utf8',
+    });
+    return raw.split('\0').filter((s, idx, arr) => idx < arr.length - 1);
+  };
+  const unitSamples = [
+    ['--file', 'src/order total.ts'],
+    ['--file', 'src/it\'s "quoted".ts'],
+    ['--file', 'src/$HOME $(echo PWN) `id`;a|b&c.ts'],
+    ['--file', '-lead.ts'],
+    ['--file', '--help'],
+    ['--dir', '-sub dir'],
+    ['--exclude', 'src/ex \'quoted\'.ts'],
+  ];
+  for (const [flag, val] of unitSamples) {
+    const formatted = formatCliFlagArg(flag, val);
+    const parsed = parseInSh(formatted);
+    if (formatted.includes('=')) {
+      assert.deepEqual(parsed, [`${flag}=${val}`], `shell round-trip for ${val}`);
+    } else {
+      assert.deepEqual(parsed, [flag, val], `shell round-trip for ${val}`);
+    }
+  }
+
+  // 3. End-to-end Git repo with 6 special-named changed files + excluded canary file.
+  const specialPaths = [
+    '-lead.ts',
+    '-sub dir/nested file.ts',
+    'src/order total.ts',
+    'src/it\'s "q".ts',
+    'src/$HOME $(echo PWN);a|b.ts',
+    'src/plain.ts',
+  ];
+  const baseFiles = {
+    'secrets/hidden secret.ts': "export const SECRET = 'CANARY_HIDDEN_SPECIAL_513';\n",
+  };
+  const headFiles = {
+    'secrets/hidden secret.ts': "export const SECRET = 'CANARY_HIDDEN_SPECIAL_513_V2';\n",
+  };
+  for (let i = 0; i < specialPaths.length; i++) {
+    const p = specialPaths[i];
+    const pad = 'x'.repeat(240);
+    baseFiles[p] = `export function fn${i}() { const p = "${pad}"; return p.length + ${i}; }\n`;
+    headFiles[p] = `export function fn${i}() { const p = "${pad}"; return p.length + ${i + 10}; }\n`;
+  }
+  const cwd = makeTempRepo(t, baseFiles, headFiles);
+  const taskFile = join(cwd, 'task.md');
+  writeFileSync(taskFile, 'Kiểm tra tên tệp đặc biệt DF-513\n');
+
+  let networkCalls = 0;
+  const noNet = async () => {
+    networkCalls++;
+    throw new Error('NO_NETWORK');
+  };
+  const run = async (args) => {
+    const io = createMemoryIO();
+    const code = await runCli(args, {
+      cwd,
+      env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-513-special' }),
+      stdout: io.stdout,
+      stderr: io.stderr,
+      fetcher: noNet,
+    });
+    return { code, out: io.getOut(), err: io.getErr() };
+  };
+
+  const blockedPrev = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    '--exclude',
+    'secrets/hidden secret.ts',
+    '--max-packet-chars',
+    '1000',
+    '--max-payload-bytes',
+    '1000',
+    '--max-requests',
+    '5',
+    '--preview-ai',
+    '--format',
+    'text',
+  ]);
+  assert.equal(blockedPrev.code, 3);
+  assert.match(blockedPrev.out, /POSIX sh\/bash\/zsh quoting/);
+  assert.match(blockedPrev.out, /replace any prior --file flags — adding --file accumulates instead of narrowing/);
+  assert.match(blockedPrev.out, /--file='-lead\.ts'/);
+  assert.match(blockedPrev.out, /--dir='-sub dir'/);
+  assert.doesNotMatch(blockedPrev.out, /CANARY_HIDDEN_SPECIAL_513/);
+  const hintBlock = blockedPrev.out.slice(blockedPrev.out.indexOf('Blocked (B08.a):'));
+  assert.doesNotMatch(hintBlock, /secrets\/hidden secret\.ts/);
+  assert.equal(networkCalls, 0);
+
+  // Extract emitted --file and --dir hint tokens directly from preview output and run via /bin/sh tokenization.
+  const fileHintLine = hintBlock.split('\n').find((l) => l.startsWith('  --file'));
+  const dirHintLine = hintBlock.split('\n').find((l) => l.startsWith('  --dir'));
+  assert.ok(fileHintLine && dirHintLine);
+  const fileToken = fileHintLine.trim().replace(/\s+\(repeatable;.*$/, '');
+  const dirToken = dirHintLine.trim().replace(/\s+\(limit both revisions.*$/, '');
+
+  const narrowedLead = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    '--exclude',
+    'secrets/hidden secret.ts',
+    ...parseInSh(fileToken),
+    '--max-packet-chars',
+    '1000',
+    '--max-payload-bytes',
+    '1000',
+    '--max-requests',
+    '5',
+    '--preview-ai',
+    '--format',
+    'json',
+  ]);
+  assert.equal(narrowedLead.code, 0, narrowedLead.err);
+  const leadPlan = JSON.parse(narrowedLead.out);
+  assert.equal(leadPlan.planStatus, 'ready');
+  assert.deepEqual(leadPlan.selection.changedPaths, ['-lead.ts']);
+  assert.doesNotMatch(JSON.stringify(leadPlan.packets), /CANARY_HIDDEN_SPECIAL_513|secrets\/hidden secret\.ts/);
+
+  const narrowedDir = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    '--exclude',
+    'secrets/hidden secret.ts',
+    ...parseInSh(dirToken),
+    '--max-packet-chars',
+    '1000',
+    '--max-payload-bytes',
+    '1000',
+    '--max-requests',
+    '5',
+    '--preview-ai',
+    '--format',
+    'json',
+  ]);
+  assert.equal(narrowedDir.code, 0, narrowedDir.err);
+  const dirPlan = JSON.parse(narrowedDir.out);
+  assert.equal(dirPlan.planStatus, 'ready');
+  assert.deepEqual(dirPlan.selection.changedPaths, ['nested file.ts']);
+  assert.doesNotMatch(JSON.stringify(dirPlan.packets), /CANARY_HIDDEN_SPECIAL_513|secrets\/hidden secret\.ts/);
+
+  // Narrowed preview for space, quote, and shell metacharacter filenames via formatCliFlagArg + /bin/sh.
+  for (const target of [
+    'src/order total.ts',
+    'src/it\'s "q".ts',
+    'src/$HOME $(echo PWN);a|b.ts',
+  ]) {
+    const res = await run([
+      '--repo',
+      cwd,
+      '--task',
+      taskFile,
+      '--exclude',
+      'secrets/hidden secret.ts',
+      ...parseInSh(formatCliFlagArg('--file', target)),
+      '--max-packet-chars',
+      '1000',
+      '--max-payload-bytes',
+      '1000',
+      '--max-requests',
+      '5',
+      '--preview-ai',
+      '--format',
+      'json',
+    ]);
+    assert.equal(res.code, 0, `${target}: ${res.err}`);
+    const plan = JSON.parse(res.out);
+    assert.equal(plan.planStatus, 'ready');
+    assert.deepEqual(plan.selection.changedPaths, [target]);
+    assert.doesNotMatch(JSON.stringify(plan.packets), /CANARY_HIDDEN_SPECIAL_513|secrets\/hidden secret\.ts/);
+  }
+
+  // Confirm replacing vs accumulating --file flags.
+  const accumulated = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    ...parseInSh(formatCliFlagArg('--file', '-lead.ts')),
+    ...parseInSh(formatCliFlagArg('--file', 'src/order total.ts')),
+    '--max-requests',
+    '5',
+    '--preview-ai',
+    '--format',
+    'json',
+  ]);
+  assert.equal(accumulated.code, 0, accumulated.err);
+  assert.deepEqual(JSON.parse(accumulated.out).selection.changedPaths, ['-lead.ts', 'src/order total.ts']);
+
+  const replaced = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    ...parseInSh(formatCliFlagArg('--file', 'src/order total.ts')),
+    '--max-requests',
+    '5',
+    '--preview-ai',
+    '--format',
+    'json',
+  ]);
+  assert.equal(replaced.code, 0, replaced.err);
+  assert.deepEqual(JSON.parse(replaced.out).selection.changedPaths, ['src/order total.ts']);
+
+  // Blocked send stderr reflects replacing --file without leaking paths.
+  const blockedSend = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    '--exclude',
+    'secrets/hidden secret.ts',
+    '--max-packet-chars',
+    '1000',
+    '--max-payload-bytes',
+    '1000',
+    '--max-requests',
+    '5',
+    '--ai',
+    'openai',
+    '--model',
+    'gpt-5.4-mini',
+    '--out',
+    join(cwd, 'blocked-special.json'),
+  ]);
+  assert.equal(blockedSend.code, 3);
+  assert.match(blockedSend.err, /reason=max_requests_exceeded/);
+  assert.match(blockedSend.err, /narrow by replacing --file/);
+  assert.doesNotMatch(blockedSend.err, /secrets\/hidden secret\.ts|CANARY_HIDDEN_SPECIAL_513/);
   assert.equal(networkCalls, 0);
 });

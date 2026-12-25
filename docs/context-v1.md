@@ -65,7 +65,7 @@ discovered = planned + omitted + blocked
 ### 3.2. Quy tắc nhóm theo `entryId` trước
 
 Khi tổng hợp `summary.entries` từ danh sách đoạn của từng `entryId`:
-1. Nếu kế hoạch sẵn sàng (`planStatus === "ready"`) và `entryId` có **ít nhất 1 đoạn `planned`** → tính **`1 planned`** cho `entryId` đó, đồng thời ghi rõ các phía/khoảng chưa gửi vào `omittedSides` / `omittedSnippets` kèm `reason`.
+1. Nếu kế hoạch sẵn sàng (`planStatus === "ready"`) và `entryId` có **ít nhất 1 đoạn `planned`** → tính **`1 planned`** cho `entryId` đó, đồng thời ghi rõ các phía/khoảng chưa gửi vào `omittedSides` / `omittedSnippets` (Pha 1) và `blockedSnippets` (`budget_exceeded`, Pha 2 B08.b) nếu có.
 2. Nếu không có đoạn `planned` nào và có **ít nhất 1 đoạn `blocked`** → tính **`1 blocked`** (vẫn ghi rõ phía/khoảng `omitted` nếu có).
 3. Nếu mọi đoạn của `entryId` đều `omitted` → tính **`1 omitted`**.
 
@@ -74,10 +74,16 @@ Khi tổng hợp `summary.entries` từ danh sách đoạn của từng `entryId
 ### 3.3. Quy tắc B08 (2 pha: phân biệt chặn ngân sách với loại do quyền)
 
 - **Pha 1 — Lọc quyền và nguồn**: Mọi đoạn chưa được duyệt (`not_approved`), sai phía/phiên bản/hash, nằm trong `excludedPaths` (`excluded_path`), hoặc `missing_source` đều bị chốt ngay **`omitted`**. Chỉ các đoạn hợp lệ qua Pha 1 mới đi tiếp vào tập ứng viên đóng gói.
-- **Pha 2 — Kiểm tra ngân sách**: Khi số lượt cần thiết vượt giới hạn (`required > maxAllowed`, ví dụ `6 > 5`), toàn kế hoạch chuyển `planStatus: "blocked"`, `blockedBeforeNetwork: true`, `blockReason: "max_requests_exceeded"`, `packets: []`:
-  - Chỉ các đoạn đã qua Pha 1 chuyển sang **`blocked`** (`reason: "budget_exceeded"`).
-  - Mọi đoạn đã loại ở Pha 1 **giữ nguyên `omitted`** (tuyệt đối không chuyển thành `blocked`).
-  - Khi tăng ngân sách, chỉ các mục `blocked` được mở khóa; các mục `omitted` do quyền/nguồn vẫn bị giữ nguyên ở máy.
+- **Pha 2 — Kiểm tra ngân sách (B07 & B08.a/B08.b, giữ nguyên enum đóng §4)**:
+  - **Chặn cứng kích thước gói (`B07`)**: Nếu vỏ gói hoặc bất kỳ 1 dòng không tách được (trong tệp thay đổi chính hoặc ngữ cảnh phụ đã duyệt) vượt `maxPacketChars` / `maxPayloadBytes` → `planStatus: "blocked"`, `blockedBeforeNetwork: true`, `blockReason: "packet_budget_exceeded"`, `packets: []`, CLI exit `3`, `0` mạng. Không tự lược ngữ cảnh phụ để che lỗi vượt cỡ gói.
+  - **B08.a — Thay đổi chính vượt giới hạn lượt (`primaryRequests > maxRequests`)**: Đóng gói riêng các tệp thay đổi chính để đo `limits.primaryRequests`. Nếu `primaryRequests > maxRequests` → `planStatus: "blocked"`, `blockedBeforeNetwork: true`, `blockReason: "max_requests_exceeded"`, `packets: []`, CLI exit `3`, `0` mạng. Báo rõ `primaryRequests`, `requiredRequests`, `maxRequests` và hướng dẫn thu hẹp bằng cờ CLI hợp lệ (`--file`, `--dir`, `--exclude`, `--selection`; chỉ nhắc `--max-requests` như lựa chọn chủ động, không tự bỏ thay đổi chính hay tự tăng giới hạn).
+    - Chỉ các đoạn đã qua Pha 1 chuyển sang **`blocked`** (`reason: "budget_exceeded"`).
+    - Mọi đoạn đã loại ở Pha 1 **giữ nguyên `omitted`** (tuyệt đối không chuyển thành `blocked`).
+  - **B08.b — Thay đổi chính vừa lượt, chỉ ngữ cảnh phụ gây vượt (`primaryRequests <= maxRequests < requiredRequests`)**: Giữ nguyên 100% tệp thay đổi chính (`planned`) và chọn **tiền tố dài nhất** của `contextUnits` theo đúng thứ tự ưu tiên ổn định (gồm ngoại lệ B05.a) bằng tìm kiếm nhị phân sao cho gói `<= maxRequests` (không greedy-skip). Đóng gói lại và đo lại `plannedRequests`, ký tự UTF-16, byte UTF-8, `tokenEstimate` và `crossPacketDependencies` trực tiếp từ `packets[]` cuối.
+    - Các đoạn ngữ cảnh phụ nằm ngoài tiền tố được giữ ghi **`blocked`** (`reason: "budget_exceeded"`, `packetParts: []`).
+    - Mọi đoạn đã loại ở Pha 1 **giữ nguyên `omitted`** (kể cả khi tăng `maxRequests`).
+    - Kế hoạch trả `planStatus: "ready"`, `blockedBeforeNetwork: false`, `blockReason: null` (`hasPartialScope: true`, lượt chạy mang `complete: false`). Không tự gửi; mọi thay đổi ngân sách, phạm vi lược hoặc thu hồi đều đổi `planId`/`executionKey` làm xác nhận cũ và retry cũ hết hiệu lực (`0` gọi mạng).
+  - Khi tăng `maxRequests`, chỉ các mục `blocked` được mở khóa; các mục `omitted` do quyền/nguồn vẫn bị giữ nguyên ở máy.
 
 ---
 
@@ -118,7 +124,7 @@ Khi tổng hợp `summary.entries` từ danh sách đoạn của từng `entryId
 
 ---
 
-## 6. Sáu ví dụ JSON đặc tả hợp lệ (khớp `fixtures/context.mjs`)
+## 6. Bảy ví dụ JSON đặc tả hợp lệ (khớp `fixtures/context.mjs`)
 
 ### Ví dụ 1 · `collectContext` + `selection` + `limits`
 
@@ -543,7 +549,7 @@ Khi tổng hợp `summary.entries` từ danh sách đoạn của từng `entryId
 }
 ```
 
-### Ví dụ 6 · Trạng thái chặn ngân sách `B08` (cần 6 lượt > giới hạn 5; giữ nguyên `omitted` do quyền)
+### Ví dụ 6 · Trạng thái chặn ngân sách `B08.a` (thay đổi chính cần 6 lượt > giới hạn 5; giữ nguyên `omitted` do quyền)
 
 ```json
 {
@@ -557,6 +563,7 @@ Khi tổng hợp `summary.entries` từ danh sách đoạn của từng `entryId
     "maxPacketChars": 20000,
     "maxPayloadBytes": 44000,
     "maxRequests": 5,
+    "primaryRequests": 6,
     "requiredRequests": 6,
     "plannedRequests": 0,
     "tokenEstimate": {
@@ -590,6 +597,118 @@ Khi tổng hợp `summary.entries` từ danh sách đoạn của từng `entryId
       "maxAllowed": 5,
       "byDeliveryStatus": {
         "not_sent": 0,
+        "cancelled_before_send": 0,
+        "aborted_in_flight": 0,
+        "transport_unknown": 0,
+        "sent_no_valid_result": 0,
+        "completed_valid": 0,
+        "copied_manual": 0,
+        "imported_manual": 0,
+        "unknown_legacy": 0
+      }
+    }
+  }
+}
+```
+
+### Ví dụ 7 · Trạng thái lược ngữ cảnh phụ `B08.b` (chính cần 1 lượt, đủ bộ cần 6 > giới hạn 5; giữ đủ chính và tiền tố ưu tiên)
+
+```json
+{
+  "contextSchema": 1,
+  "plannerVersion": "context-v1",
+  "localOnly": true,
+  "planStatus": "ready",
+  "blockedBeforeNetwork": false,
+  "blockReason": null,
+  "limits": {
+    "maxPacketChars": 1200,
+    "maxPayloadBytes": 1200,
+    "maxRequests": 5,
+    "primaryRequests": 1,
+    "requiredRequests": 6,
+    "plannedRequests": 5,
+    "tokenEstimate": {
+      "method": "heuristic_chars_div_4",
+      "estimatedInputTokens": 1950,
+      "isEstimate": true,
+      "costUSD": null,
+      "costStatus": "unknown"
+    }
+  },
+  "localManifest": {
+    "localOnly": true,
+    "entries": [
+      {
+        "entryId": "billing.ts::renewPlan",
+        "kind": "product",
+        "planStatus": "planned",
+        "plannedSnippets": ["billing.ts::renewPlan#current:L2-L5"],
+        "omittedSides": [{ "side": "old", "snippetId": "billing.ts::renewPlan#old:L2-L5", "reason": "not_approved" }],
+        "omittedSnippets": [{ "snippetId": "billing.ts::renewPlan#old:L2-L5", "reason": "not_approved" }],
+        "blockedSnippets": [{ "snippetId": "billing.ts::renewPlan#current:L6-L10", "reason": "budget_exceeded" }]
+      }
+    ],
+    "items": [
+      {
+        "id": "billing.ts::renewPlan#current:L2-L5",
+        "entryId": "billing.ts::renewPlan",
+        "nodeId": "billing.ts::renewPlan",
+        "path": "billing.ts",
+        "side": "current",
+        "span": { "startLine": 2, "endLine": 5, "startCol": null, "endCol": null, "excerptMode": "span_lines" },
+        "planStatus": "planned",
+        "packetParts": [2],
+        "deliveryStatus": "not_sent"
+      },
+      {
+        "id": "billing.ts::renewPlan#current:L6-L10",
+        "entryId": "billing.ts::renewPlan",
+        "nodeId": "billing.ts::renewPlan",
+        "path": "billing.ts",
+        "side": "current",
+        "span": { "startLine": 6, "endLine": 10, "startCol": null, "endCol": null, "excerptMode": "span_lines" },
+        "planStatus": "blocked",
+        "reason": "budget_exceeded",
+        "packetParts": [],
+        "deliveryStatus": "not_sent"
+      },
+      {
+        "id": "billing.ts::renewPlan#old:L2-L5",
+        "entryId": "billing.ts::renewPlan",
+        "nodeId": "billing.ts::renewPlan",
+        "path": "billing.ts",
+        "side": "old",
+        "span": { "startLine": 2, "endLine": 5, "startCol": null, "endCol": null, "excerptMode": "span_lines" },
+        "planStatus": "omitted",
+        "reason": "not_approved",
+        "packetParts": [],
+        "deliveryStatus": "not_sent"
+      }
+    ]
+  },
+  "summary": {
+    "entries": {
+      "unit": "unique_entry_id",
+      "product": { "discovered": 6, "planned": 5, "omitted": 1, "blocked": 0 },
+      "test": { "discovered": 0, "planned": 0, "omitted": 0, "blocked": 0 }
+    },
+    "snippets": {
+      "unit": "node_side_span_snippet_id",
+      "discovered": 10,
+      "planned": 5,
+      "omitted": 3,
+      "blocked": 2,
+      "omittedByReason": { "not_approved": 2, "excluded_path": 1 },
+      "blockedByReason": { "budget_exceeded": 2 }
+    },
+    "requests": {
+      "unit": "provider_request_packet",
+      "required": 6,
+      "planned": 5,
+      "maxAllowed": 5,
+      "byDeliveryStatus": {
+        "not_sent": 5,
         "cancelled_before_send": 0,
         "aborted_in_flight": 0,
         "transport_unknown": 0,

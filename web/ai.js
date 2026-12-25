@@ -303,14 +303,42 @@ export function renderPlanSummaryHtml(session) {
   if (uncovered.skippedFiles.length)
     uncoveredParts.push(`${uncovered.skippedFiles.length} tệp ngoài phân tích`);
 
+  const primaryMeta = Number.isSafeInteger(plan.limits.primaryRequests)
+    ? ` (chính ${plan.limits.primaryRequests})`
+    : '';
+  const budgetBlockedSnippets =
+    plan.planStatus === 'ready'
+      ? uncovered.blockedSnippets.filter((i) => i.reason === 'budget_exceeded')
+      : [];
+  const blockedFiles = uncovered.blockedFiles || [];
+  const b08aHint =
+    plan.planStatus === 'blocked' && plan.blockReason === 'max_requests_exceeded'
+      ? `<small>Thay đổi chính cần ${Number.isSafeInteger(plan.limits.primaryRequests) ? plan.limits.primaryRequests : plan.limits.requiredRequests} lượt (đầy đủ ${plan.limits.requiredRequests} lượt), vượt giới hạn ${plan.limits.maxRequests} lượt. Bỏ chọn/loại bớt tệp đang chọn${blockedFiles.length ? ` (ví dụ: ${h(blockedFiles[0].path)})` : ''} hoặc chủ động tăng số lượt tối đa.</small>`
+      : '';
+  const b08bPreview = budgetBlockedSnippets
+    .slice(0, 10)
+    .map((i) => {
+      const spanTxt = i.span ? ` L${i.span.startLine}-L${i.span.endLine}` : '';
+      return `<li><code>${h(i.id)}</code> (${h(i.side || 'any')}${h(spanTxt)}) · budget_exceeded</li>`;
+    })
+    .join('');
+  const b08bOverflow =
+    budgetBlockedSnippets.length > 10
+      ? `<li>…và ${budgetBlockedSnippets.length - 10} đoạn ngữ cảnh phụ khác bị lược.</li>`
+      : '';
+  const b08bBanner =
+    budgetBlockedSnippets.length > 0
+      ? `<div class="ai-block-banner" role="status"><b>Phạm vi một phần (đã lược ${budgetBlockedSnippets.length} đoạn ngữ cảnh phụ · budget_exceeded)</b><p>Giữ đủ các tệp thay đổi chính${primaryMeta}. Đã đo lại: ${plan.limits.plannedRequests}/${plan.limits.maxRequests} gói · ${plan.budget.totalChars.toLocaleString('vi-VN')} ký tự · ${plan.budget.totalBytes.toLocaleString('vi-VN')} bytes · ~${tok.estimatedInputTokens.toLocaleString('vi-VN')} token ước lượng. Không tự gửi; cần xác nhận lại kế hoạch mới.</p><ul>${b08bPreview}${b08bOverflow}</ul></div>`
+      : '';
+
   return `<div class="ai-budget-box" data-plan-id="${h(plan.planId)}" data-plan-status="${h(plan.planStatus)}">
     ${
       plan.planStatus === 'blocked'
-        ? `<div class="ai-block-banner" role="alert"><b>Bị chặn trước mạng (${h(plan.blockReason)})</b><p>${h(describeBlockReason(plan.blockReason))}</p></div>`
-        : ''
+        ? `<div class="ai-block-banner" role="alert"><b>Bị chặn trước mạng (${h(plan.blockReason)})</b><p>${h(describeBlockReason(plan.blockReason))}</p>${b08aHint}</div>`
+        : b08bBanner
     }
     <div class="ai-budget-grid">
-      <div><small>Số gói</small><b>${plan.limits.plannedRequests}/${plan.limits.maxRequests}</b><small>Cần ${plan.limits.requiredRequests} lượt</small></div>
+      <div><small>Số gói</small><b>${plan.limits.plannedRequests}/${plan.limits.maxRequests}</b><small>Cần ${plan.limits.requiredRequests} lượt${h(primaryMeta)}</small></div>
       <div><small>Kích thước (UTF-16 / UTF-8)</small><b>${plan.budget.totalChars.toLocaleString('vi-VN')} ký tự</b><small>${plan.budget.totalBytes.toLocaleString('vi-VN')} bytes</small></div>
       <div><small>Token đầu vào (ước lượng)</small><b>~${tok.estimatedInputTokens.toLocaleString('vi-VN')}</b><small>${h(costText)}</small></div>
       <div><small>Phần chưa bao phủ</small><b>${uncovered.omittedFiles.length + uncovered.omittedSnippets.length + uncovered.blockedSnippets.length}</b><small>${h(uncoveredParts.join(' · ') || 'Không có phần bị lược trong phạm vi')}</small></div>

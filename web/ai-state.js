@@ -37,7 +37,8 @@ const APPROVAL_DETAIL_LABELS = Object.freeze({
 
 const BLOCK_REASON_LABELS = Object.freeze({
   empty_selection: 'Chưa chọn tệp thay đổi nào có nội dung hợp lệ để gửi.',
-  max_requests_exceeded: 'Số gói cần gửi vượt quá giới hạn số lượt (maxRequests).',
+  max_requests_exceeded:
+    'Riêng các tệp thay đổi chính đã vượt quá giới hạn số lượt (maxRequests). DiffFox không tự bỏ thay đổi chính hay tự tăng giới hạn; hãy bỏ chọn/loại bớt tệp hoặc chủ động tăng số lượt tối đa.',
   packet_budget_exceeded: 'Nội dung vượt giới hạn ký tự hoặc byte cho mỗi gói.',
   invalid_limits: 'Giới hạn ngân sách không hợp lệ (cần số nguyên dương).',
   invalid_task: 'Chưa có yêu cầu task hợp lệ.',
