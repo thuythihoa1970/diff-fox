@@ -14,7 +14,13 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { classifyCliOutcome, parseApproveContextSpec, runCli, sanitizeCliText } from '../src/cli.mjs';
+import {
+  classifyCliOutcome,
+  formatCliFlagArg,
+  parseApproveContextSpec,
+  runCli,
+  sanitizeCliText,
+} from '../src/cli.mjs';
 import { assess } from '../src/advice.mjs';
 import { snapshots } from '../src/git.mjs';
 import { checklist } from '../src/review.mjs';
@@ -2500,7 +2506,7 @@ test('DF-513 B08.a/b · CLI narrowing guidance without excluded leak, B08.b trim
   assert.equal(sendA.code, 3);
   assert.match(sendA.err, /reason=max_requests_exceeded/);
   assert.match(sendA.err, /primary=6 required=6 limit=5/);
-  assert.match(sendA.err, /--file, --dir, --exclude, or --selection/);
+  assert.match(sendA.err, /narrow by replacing --file, or using --dir, --exclude, or --selection/);
   assert.doesNotMatch(sendA.err, /secrets\/hidden\.ts/);
   assert.equal(networkCalls, 0);
 
@@ -2670,5 +2676,265 @@ test('DF-513 B08.a/b · CLI narrowing guidance without excluded leak, B08.b trim
   ]);
   assert.equal(staleRetryUnrestricted.code, 3);
   assert.match(staleRetryUnrestricted.err, /plan_changed_reconfirmation_required/);
+  assert.equal(networkCalls, 0);
+});
+
+test('DF-513 review · B08.a narrowing hints safely format spaces, quotes, shell metachars, leading dashes, control chars, and narrow preview accurately', async (t) => {
+  // 1. Unit checks for formatCliFlagArg.
+  assert.equal(formatCliFlagArg('--file', 'sub/f1.ts'), '--file sub/f1.ts');
+  assert.equal(formatCliFlagArg('--file', 'src/order total.ts'), "--file='src/order total.ts'");
+  assert.equal(
+    formatCliFlagArg('--file', 'src/it\'s "quoted".ts'),
+    "--file='src/it'\\''s \"quoted\".ts'",
+  );
+  assert.equal(
+    formatCliFlagArg('--file', 'src/$HOME $(echo PWN) `id`;a|b&c.ts'),
+    "--file='src/$HOME $(echo PWN) `id`;a|b&c.ts'",
+  );
+  assert.equal(formatCliFlagArg('--file', '-lead.ts'), "--file='-lead.ts'");
+  assert.equal(formatCliFlagArg('--file', '--help'), "--file='--help'");
+  assert.equal(formatCliFlagArg('--dir', '~home/a.ts'), "--dir='~home/a.ts'");
+  assert.equal(formatCliFlagArg('--file', 'src/bad\nname.ts'), '--file <path>');
+  assert.equal(formatCliFlagArg('--file', 'src/bad\x1b[31m.ts'), '--file <path>');
+  assert.equal(formatCliFlagArg('--dir', '', '<subdir>'), '--dir <subdir>');
+
+  // 2. POSIX /bin/sh round-trip: every formatted token yields exact single literal argv without expansion.
+  const parseInSh = (flagToken) => {
+    const raw = execFileSync('/bin/sh', ['-c', `for a in ${flagToken}; do printf '%s\\0' "$a"; done`], {
+      encoding: 'utf8',
+    });
+    return raw.split('\0').filter((s, idx, arr) => idx < arr.length - 1);
+  };
+  const unitSamples = [
+    ['--file', 'src/order total.ts'],
+    ['--file', 'src/it\'s "quoted".ts'],
+    ['--file', 'src/$HOME $(echo PWN) `id`;a|b&c.ts'],
+    ['--file', '-lead.ts'],
+    ['--file', '--help'],
+    ['--dir', '-sub dir'],
+    ['--exclude', 'src/ex \'quoted\'.ts'],
+  ];
+  for (const [flag, val] of unitSamples) {
+    const formatted = formatCliFlagArg(flag, val);
+    const parsed = parseInSh(formatted);
+    if (formatted.includes('=')) {
+      assert.deepEqual(parsed, [`${flag}=${val}`], `shell round-trip for ${val}`);
+    } else {
+      assert.deepEqual(parsed, [flag, val], `shell round-trip for ${val}`);
+    }
+  }
+
+  // 3. End-to-end Git repo with 6 special-named changed files + excluded canary file.
+  const specialPaths = [
+    '-lead.ts',
+    '-sub dir/nested file.ts',
+    'src/order total.ts',
+    'src/it\'s "q".ts',
+    'src/$HOME $(echo PWN);a|b.ts',
+    'src/plain.ts',
+  ];
+  const baseFiles = {
+    'secrets/hidden secret.ts': "export const SECRET = 'CANARY_HIDDEN_SPECIAL_513';\n",
+  };
+  const headFiles = {
+    'secrets/hidden secret.ts': "export const SECRET = 'CANARY_HIDDEN_SPECIAL_513_V2';\n",
+  };
+  for (let i = 0; i < specialPaths.length; i++) {
+    const p = specialPaths[i];
+    const pad = 'x'.repeat(240);
+    baseFiles[p] = `export function fn${i}() { const p = "${pad}"; return p.length + ${i}; }\n`;
+    headFiles[p] = `export function fn${i}() { const p = "${pad}"; return p.length + ${i + 10}; }\n`;
+  }
+  const cwd = makeTempRepo(t, baseFiles, headFiles);
+  const taskFile = join(cwd, 'task.md');
+  writeFileSync(taskFile, 'Kiểm tra tên tệp đặc biệt DF-513\n');
+
+  let networkCalls = 0;
+  const noNet = async () => {
+    networkCalls++;
+    throw new Error('NO_NETWORK');
+  };
+  const run = async (args) => {
+    const io = createMemoryIO();
+    const code = await runCli(args, {
+      cwd,
+      env: cleanNoKeyEnv({ OPENAI_API_KEY: 'sk-test-513-special' }),
+      stdout: io.stdout,
+      stderr: io.stderr,
+      fetcher: noNet,
+    });
+    return { code, out: io.getOut(), err: io.getErr() };
+  };
+
+  const blockedPrev = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    '--exclude',
+    'secrets/hidden secret.ts',
+    '--max-packet-chars',
+    '1000',
+    '--max-payload-bytes',
+    '1000',
+    '--max-requests',
+    '5',
+    '--preview-ai',
+    '--format',
+    'text',
+  ]);
+  assert.equal(blockedPrev.code, 3);
+  assert.match(blockedPrev.out, /POSIX sh\/bash\/zsh quoting/);
+  assert.match(blockedPrev.out, /replace any prior --file flags — adding --file accumulates instead of narrowing/);
+  assert.match(blockedPrev.out, /--file='-lead\.ts'/);
+  assert.match(blockedPrev.out, /--dir='-sub dir'/);
+  assert.doesNotMatch(blockedPrev.out, /CANARY_HIDDEN_SPECIAL_513/);
+  const hintBlock = blockedPrev.out.slice(blockedPrev.out.indexOf('Blocked (B08.a):'));
+  assert.doesNotMatch(hintBlock, /secrets\/hidden secret\.ts/);
+  assert.equal(networkCalls, 0);
+
+  // Extract emitted --file and --dir hint tokens directly from preview output and run via /bin/sh tokenization.
+  const fileHintLine = hintBlock.split('\n').find((l) => l.startsWith('  --file'));
+  const dirHintLine = hintBlock.split('\n').find((l) => l.startsWith('  --dir'));
+  assert.ok(fileHintLine && dirHintLine);
+  const fileToken = fileHintLine.trim().replace(/\s+\(repeatable;.*$/, '');
+  const dirToken = dirHintLine.trim().replace(/\s+\(limit both revisions.*$/, '');
+
+  const narrowedLead = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    '--exclude',
+    'secrets/hidden secret.ts',
+    ...parseInSh(fileToken),
+    '--max-packet-chars',
+    '1000',
+    '--max-payload-bytes',
+    '1000',
+    '--max-requests',
+    '5',
+    '--preview-ai',
+    '--format',
+    'json',
+  ]);
+  assert.equal(narrowedLead.code, 0, narrowedLead.err);
+  const leadPlan = JSON.parse(narrowedLead.out);
+  assert.equal(leadPlan.planStatus, 'ready');
+  assert.deepEqual(leadPlan.selection.changedPaths, ['-lead.ts']);
+  assert.doesNotMatch(JSON.stringify(leadPlan.packets), /CANARY_HIDDEN_SPECIAL_513|secrets\/hidden secret\.ts/);
+
+  const narrowedDir = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    '--exclude',
+    'secrets/hidden secret.ts',
+    ...parseInSh(dirToken),
+    '--max-packet-chars',
+    '1000',
+    '--max-payload-bytes',
+    '1000',
+    '--max-requests',
+    '5',
+    '--preview-ai',
+    '--format',
+    'json',
+  ]);
+  assert.equal(narrowedDir.code, 0, narrowedDir.err);
+  const dirPlan = JSON.parse(narrowedDir.out);
+  assert.equal(dirPlan.planStatus, 'ready');
+  assert.deepEqual(dirPlan.selection.changedPaths, ['nested file.ts']);
+  assert.doesNotMatch(JSON.stringify(dirPlan.packets), /CANARY_HIDDEN_SPECIAL_513|secrets\/hidden secret\.ts/);
+
+  // Narrowed preview for space, quote, and shell metacharacter filenames via formatCliFlagArg + /bin/sh.
+  for (const target of [
+    'src/order total.ts',
+    'src/it\'s "q".ts',
+    'src/$HOME $(echo PWN);a|b.ts',
+  ]) {
+    const res = await run([
+      '--repo',
+      cwd,
+      '--task',
+      taskFile,
+      '--exclude',
+      'secrets/hidden secret.ts',
+      ...parseInSh(formatCliFlagArg('--file', target)),
+      '--max-packet-chars',
+      '1000',
+      '--max-payload-bytes',
+      '1000',
+      '--max-requests',
+      '5',
+      '--preview-ai',
+      '--format',
+      'json',
+    ]);
+    assert.equal(res.code, 0, `${target}: ${res.err}`);
+    const plan = JSON.parse(res.out);
+    assert.equal(plan.planStatus, 'ready');
+    assert.deepEqual(plan.selection.changedPaths, [target]);
+    assert.doesNotMatch(JSON.stringify(plan.packets), /CANARY_HIDDEN_SPECIAL_513|secrets\/hidden secret\.ts/);
+  }
+
+  // Confirm replacing vs accumulating --file flags.
+  const accumulated = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    ...parseInSh(formatCliFlagArg('--file', '-lead.ts')),
+    ...parseInSh(formatCliFlagArg('--file', 'src/order total.ts')),
+    '--max-requests',
+    '5',
+    '--preview-ai',
+    '--format',
+    'json',
+  ]);
+  assert.equal(accumulated.code, 0, accumulated.err);
+  assert.deepEqual(JSON.parse(accumulated.out).selection.changedPaths, ['-lead.ts', 'src/order total.ts']);
+
+  const replaced = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    ...parseInSh(formatCliFlagArg('--file', 'src/order total.ts')),
+    '--max-requests',
+    '5',
+    '--preview-ai',
+    '--format',
+    'json',
+  ]);
+  assert.equal(replaced.code, 0, replaced.err);
+  assert.deepEqual(JSON.parse(replaced.out).selection.changedPaths, ['src/order total.ts']);
+
+  // Blocked send stderr reflects replacing --file without leaking paths.
+  const blockedSend = await run([
+    '--repo',
+    cwd,
+    '--task',
+    taskFile,
+    '--exclude',
+    'secrets/hidden secret.ts',
+    '--max-packet-chars',
+    '1000',
+    '--max-payload-bytes',
+    '1000',
+    '--max-requests',
+    '5',
+    '--ai',
+    'openai',
+    '--model',
+    'gpt-5.4-mini',
+    '--out',
+    join(cwd, 'blocked-special.json'),
+  ]);
+  assert.equal(blockedSend.code, 3);
+  assert.match(blockedSend.err, /reason=max_requests_exceeded/);
+  assert.match(blockedSend.err, /narrow by replacing --file/);
+  assert.doesNotMatch(blockedSend.err, /secrets\/hidden secret\.ts|CANARY_HIDDEN_SPECIAL_513/);
   assert.equal(networkCalls, 0);
 });

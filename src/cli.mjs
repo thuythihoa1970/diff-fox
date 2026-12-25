@@ -75,11 +75,25 @@ class CliError extends Error {
   }
 }
 
+const SAFE_BARE_CLI_ARG_RE = /^[A-Za-z0-9_./][A-Za-z0-9_./@-]*$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
 export function sanitizeCliText(text, env = {}) {
   return redactSecrets(typeof text === 'string' ? text : String(text || ''), {
     env,
     secretEnvOnly: true,
   });
+}
+
+// Format a CLI option with POSIX single-quoting when the value has spaces, quotes, metachars, or a leading dash.
+export function formatCliFlagArg(flag, value, fallbackPlaceholder = '<path>') {
+  if (typeof value !== 'string' || !value || CONTROL_CHAR_RE.test(value)) {
+    return `${flag} ${fallbackPlaceholder}`;
+  }
+  if (SAFE_BARE_CLI_ARG_RE.test(value)) {
+    return `${flag} ${value}`;
+  }
+  return `${flag}='${value.replace(/'/g, "'\\''")}'`;
 }
 
 export function parseApproveContextSpec(spec) {
@@ -596,28 +610,33 @@ export function formatPreviewText(preview, { showPackets = false } = {}) {
       : limits.requiredRequests;
     const sampleFile = blockedFiles[0]?.path || null;
     const sampleDirEntry = blockedFiles.find((f) => typeof f.path === 'string' && f.path.includes('/'));
-    const sampleDir = sampleDirEntry ? sampleDirEntry.path.slice(0, sampleDirEntry.path.lastIndexOf('/')) : null;
+    const rawRelDir = sampleDirEntry
+      ? sampleDirEntry.path.slice(0, sampleDirEntry.path.lastIndexOf('/'))
+      : null;
+    const combinedDir = rawRelDir ? (git?.dir ? `${git.dir.replace(/\/+$/, '')}/${rawRelDir}` : rawRelDir) : null;
+    const sampleDir =
+      combinedDir &&
+      !combinedDir.startsWith('/') &&
+      !CONTROL_CHAR_RE.test(combinedDir) &&
+      combinedDir.split('/').every((seg) => seg && seg !== '.' && seg !== '..')
+        ? combinedDir
+        : null;
     const sampleExclude = blockedFiles.length > 1 ? blockedFiles[blockedFiles.length - 1].path : null;
+    const fileFlag = formatCliFlagArg('--file', sampleFile, '<path>');
+    const dirFlag = formatCliFlagArg('--dir', sampleDir, '<subdir>');
+    const excludeFlag = formatCliFlagArg('--exclude', sampleExclude, '<path>');
     lines.push(
       `Blocked (B08.a): primary changes need ${primaryCount} request(s) (full scope: ${limits.requiredRequests}), exceeding limit ${limits.maxRequests}.`,
     );
     lines.push('DiffFox does not automatically drop primary changes or raise --max-requests.');
-    lines.push('How to narrow scope with valid CLI flags:');
     lines.push(
-      sampleFile
-        ? `  --file ${sampleFile} (repeatable: select only specific changed files)`
-        : '  --file <path> (repeatable: select only specific changed files)',
+      "How to narrow scope with valid CLI flags (POSIX sh/bash/zsh quoting; uses --flag='...' for spaces, quotes, special chars, or leading '-'):",
     );
     lines.push(
-      sampleDir
-        ? `  --dir ${sampleDir} (limit both revisions to one subdirectory)`
-        : '  --dir <subdir> (limit both revisions to one subdirectory)',
+      `  ${fileFlag} (repeatable; replace any prior --file flags — adding --file accumulates instead of narrowing)`,
     );
-    lines.push(
-      sampleExclude
-        ? `  --exclude ${sampleExclude} (repeatable: exclude a selected file or prefix)`
-        : '  --exclude <path> (repeatable: exclude a selected file or prefix)',
-    );
+    lines.push(`  ${dirFlag} (limit both revisions to one subdirectory)`);
+    lines.push(`  ${excludeFlag} (repeatable: exclude a selected file or prefix)`);
     lines.push('  --selection <file> (supply an explicit JSON selection of changedPaths/approvedContexts)');
     lines.push(
       `  --max-requests ${primaryCount} (optional manual opt-in only to allow enough requests)`,
@@ -1056,7 +1075,7 @@ export async function runCli(argv, opts = {}) {
     const targetHint = CONFIRMATION_BLOCK_REASONS.has(ai.blockReason)
       ? ` · next: run --preview-ai --ai ${provider} --model ${chosen}, then confirm with --confirm-plan and --confirm-execution`
       : ai.blockReason === 'max_requests_exceeded' && ai.limits
-        ? ` · primary=${ai.limits.primaryRequests ?? ai.limits.requiredRequests} required=${ai.limits.requiredRequests} limit=${ai.limits.maxRequests} · narrow with --file, --dir, --exclude, or --selection (or raise --max-requests explicitly)`
+        ? ` · primary=${ai.limits.primaryRequests ?? ai.limits.requiredRequests} required=${ai.limits.requiredRequests} limit=${ai.limits.maxRequests} · narrow by replacing --file, or using --dir, --exclude, or --selection (or raise --max-requests explicitly)`
         : '';
     const errCodes = (ai.partOutcomes || [])
       .map((p) =>
