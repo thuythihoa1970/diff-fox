@@ -16,6 +16,7 @@ export const REDACTED_SCOPE_RE = /^redacted:scope:[a-f0-9]{16}$/;
 export const MASKED_NAME = '[Đã che]';
 export const MASKED_PATH = '[Đã che đường dẫn]';
 export const MASKED_CODE_SPECIFIER = '[đường dẫn bị loại]';
+export const MASKED_NOTE = '[Đã che ghi chú thuộc phạm vi bị loại]';
 
 const RESOLVE_EXTS = Object.freeze([
   '.ts',
@@ -56,9 +57,22 @@ const SIDE_LABELS = Object.freeze({
   current: 'Sau PR',
 });
 
-const FROM_SPEC_RE = /(\bfrom\s*)(['"])([^'"]+)\2/g;
-const SIDE_EFFECT_IMPORT_RE = /(\bimport\s+)(['"])([^'"]+)\2/g;
-const CALL_SPEC_RE = /(\b(?:require|import)\s*\(\s*)(['"])([^'"]+)\2/g;
+// Allow whitespace and comments across lines without nested quantifiers.
+const GAP = '(?:[ \\t\\r\\n]|/\\*[\\s\\S]*?\\*/|//[^\\r\\n]*\\r?\\n)';
+const FROM_SPEC_RE = new RegExp(`(\\bfrom${GAP}+)(['"])([^'"\\r\\n]+)\\2`, 'g');
+const SIDE_EFFECT_IMPORT_RE = new RegExp(`(\\bimport${GAP}+)(['"])([^'"\\r\\n]+)\\2`, 'g');
+const CALL_QUOTE_SPEC_RE = new RegExp(
+  `(\\b(?:require|import)${GAP}*\\(${GAP}*)(['"])([^'"\\r\\n]+)\\2`,
+  'g',
+);
+const CALL_BACKTICK_SPEC_RE = new RegExp(
+  '(\\b(?:require|import)' +
+    GAP +
+    '*\\(' +
+    GAP +
+    '*)(`)((?:[^`\\\\$\\r\\n]|\\\\[^\\r\\n]|\\$(?!\\{))+)(`)',
+  'g',
+);
 
 const indexCache = new WeakMap();
 
@@ -252,29 +266,26 @@ export function isModuleSpecifierExcluded(specifier, fromFilePath, hardExcludedP
 }
 
 export function maskExcludedImportsInLine(lineText, filePath = '', hardExcludedPaths = []) {
-  if (typeof lineText !== 'string' || !lineText) return '';
+  return maskExcludedCode(lineText, filePath, hardExcludedPaths);
+}
+
+// Preserve 1-to-1 line numbering while redacting excluded module specifiers across lines and static backticks.
+export function maskExcludedCode(code, filePath = '', hardExcludedPaths = []) {
+  if (typeof code !== 'string' || !code) return '';
   if (!Array.isArray(hardExcludedPaths) || hardExcludedPaths.length === 0) {
-    if (!/(?:\.git|node_modules|dist|out|build|coverage|\.next|\.nuxt|vendor|\.cache)/.test(lineText)) {
-      return lineText;
+    if (!/(?:\.git|node_modules|dist|out|build|coverage|\.next|\.nuxt|vendor|\.cache)/.test(code)) {
+      return code;
     }
   }
   const replaceIfExcluded = (match, prefix, quote, spec) =>
     isModuleSpecifierExcluded(spec, filePath, hardExcludedPaths)
       ? `${prefix}${quote}${MASKED_CODE_SPECIFIER}${quote}`
       : match;
-  return lineText
+  return code
     .replace(FROM_SPEC_RE, replaceIfExcluded)
     .replace(SIDE_EFFECT_IMPORT_RE, replaceIfExcluded)
-    .replace(CALL_SPEC_RE, replaceIfExcluded);
-}
-
-// Preserve 1-to-1 line numbering while redacting excluded module specifiers.
-export function maskExcludedCode(code, filePath = '', hardExcludedPaths = []) {
-  if (typeof code !== 'string' || !code) return '';
-  return code
-    .split('\n')
-    .map((line) => maskExcludedImportsInLine(line, filePath, hardExcludedPaths))
-    .join('\n');
+    .replace(CALL_QUOTE_SPEC_RE, replaceIfExcluded)
+    .replace(CALL_BACKTICK_SPEC_RE, replaceIfExcluded);
 }
 
 function formatLineRange(span) {
@@ -641,6 +652,17 @@ export function buildFlowContextIndex(model, review = {}) {
     return isLocationHardExcluded(loc, hardExcludedPaths);
   }
 
+  function isRowExcluded(row) {
+    if (!row || typeof row !== 'object') return false;
+    if (row.impact?.id && isNodeExcluded(row.impact.id)) return true;
+    if (typeof row.key === 'string' && row.key.startsWith('impact:')) {
+      const impactId = row.key.slice('impact:'.length);
+      if (isNodeExcluded(impactId) || isLocationExcluded(impactId)) return true;
+    }
+    if (Array.isArray(row.ids) && row.ids.some((id) => isNodeExcluded(id))) return true;
+    return false;
+  }
+
   function maskLine(line, filePath = '') {
     return maskExcludedImportsInLine(line, filePath, hardExcludedPaths);
   }
@@ -893,6 +915,7 @@ export function buildFlowContextIndex(model, review = {}) {
     isNodeExcluded,
     isPathExcluded,
     isLocationExcluded,
+    isRowExcluded,
     maskLine,
     maskCode,
     getNodeStatus,
@@ -903,6 +926,21 @@ export function buildFlowContextIndex(model, review = {}) {
     indexCache.set(model, { sig, index });
   }
   return index;
+}
+
+// Keep note masking consistent between the Notes tab and the inspector textarea without mutating stored notes.
+export function formatRowNoteState(row, rawNote, index) {
+  const note = typeof rawNote === 'string' ? rawNote : '';
+  const excluded = Boolean(row && index?.isRowExcluded?.(row));
+  if (!excluded) {
+    return { excluded: false, displayText: note, inputValue: note, readOnly: false };
+  }
+  return {
+    excluded: true,
+    displayText: note ? MASKED_NOTE : '',
+    inputValue: note ? MASKED_NOTE : '',
+    readOnly: true,
+  };
 }
 
 function defaultEsc(v) {

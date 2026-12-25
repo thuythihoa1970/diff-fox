@@ -24,10 +24,12 @@ import { checklist, locationOf, markdown } from '../src/review.mjs';
 import { fileDiff } from '../src/shared.mjs';
 import {
   MASKED_NAME,
+  MASKED_NOTE,
   MASKED_PATH,
   buildFlowContextIndex,
   captureReturnAnchor,
   clampScrollPosition,
+  formatRowNoteState,
   isRectInsideContainer,
   renderFlowStatusHtml,
   resolveReturnTarget,
@@ -228,7 +230,8 @@ function side() {
   }
   if ($('#result-note'))
     $('#result-note').oninput = (e) => {
-      const r = rows[panel.row];
+      const r = rows[panel?.row];
+      if (!r || flowIndex().isRowExcluded(r)) return;
       (review.results[r.key] ??= {}).note = e.target.value;
       save();
     };
@@ -333,14 +336,15 @@ function notes() {
   const inline = review.notes.map((n, i) => {
     const excluded = idx.isLocationExcluded(n.location);
     return `<article><div class="row"><b>${h(excluded ? MASKED_PATH : n.location)}</b><div class="grow"></div>
-    ${ib('edit-note', 'Sửa ghi chú', 'Pencil', at(i))}${ib('remove-note', 'Xoá ghi chú', 'Trash2', at(i))}</div><p>${h(excluded ? '[Đã che ghi chú thuộc phạm vi bị loại]' : n.text)}</p></article>`;
+    ${excluded ? '' : ib('edit-note', 'Sửa ghi chú', 'Pencil', at(i))}${ib('remove-note', 'Xoá ghi chú', 'Trash2', at(i))}</div><p>${h(excluded ? MASKED_NOTE : n.text)}</p></article>`;
   });
   const feedback = rows
     .filter((r) => review.results[r.key]?.note)
-    .map(
-      (r) => `<article>
-    ${btn('row', h(safeRowText(r, idx)), 'MessageSquare', 'link', at(rows.indexOf(r)))}<p>${h(idx.isNodeExcluded(r.impact?.id) ? '[Đã che ghi chú thuộc phạm vi bị loại]' : review.results[r.key].note)}</p></article>`,
-    );
+    .map((r) => {
+      const noteState = formatRowNoteState(r, review.results[r.key].note, idx);
+      return `<article>
+    ${btn('row', h(safeRowText(r, idx)), 'MessageSquare', 'link', at(rows.indexOf(r)))}<p>${h(noteState.displayText)}</p></article>`;
+    });
   return `<section class="group"><h3>Nhận xét của bạn</h3>${
     [...inline, ...feedback].join('') ||
     '<p>Mở một hàm hoặc tệp rồi chọn dòng code để ghi chú. Bạn có thể chọn kèm ghi chú khi xuất báo cáo.</p>'
@@ -478,6 +482,7 @@ function inspector() {
   const current = n?.current || n?.old;
   const proof = model === initial && meta.demo && r?.impact && meta.examples?.[r.text];
   const flowStatus = r ? idx.getRowStatus(r, panel.node) : n ? idx.getNodeStatus(n.id) : null;
+  const noteState = r ? formatRowNoteState(r, result.note, idx) : null;
   return `<div class="ins-title">${ico(r ? (r.impact ? 'Network' : 'Target') : 'SquareFunction', 18)}
     <b>${r ? (r.impact ? 'Ảnh hưởng tiềm ẩn' : 'Kiểm tra yêu cầu') : 'Chi tiết mã'}</b><div class="grow"></div>${ib('close-ins', 'Đóng chi tiết', 'X')}</div>
     <div class="scroll detail">${citationHeader(panel.citation)}
@@ -524,7 +529,13 @@ function inspector() {
     }`
         : ''
     }
-    ${r ? `<label>Nhận xét<textarea id="result-note" rows="3" placeholder="Bằng chứng, ca kiểm thử hoặc vấn đề cần sửa…">${h(result.note)}</textarea></label>` : ''}
+    ${
+      r
+        ? noteState.readOnly
+          ? `<label>Nhận xét<textarea id="result-note" rows="3" readonly disabled aria-label="Nhận xét đã che thuộc phạm vi bị loại" placeholder="${h(MASKED_NOTE)}">${h(noteState.inputValue)}</textarea></label>`
+          : `<label>Nhận xét<textarea id="result-note" rows="3" placeholder="Bằng chứng, ca kiểm thử hoặc vấn đề cần sửa…">${h(noteState.inputValue)}</textarea></label>`
+        : ''
+    }
     </div>${r ? `<div class="verify">${result.status ? ib('reset-row', 'Bỏ kết quả', 'RotateCcw') : ''}${btn('fail', 'Có vấn đề', 'CircleAlert', 'danger ' + (result.status === 'fail' ? 'on' : ''))}${btn('pass', 'Đã xác nhận', 'Check', 'primary')}</div>` : ''}`;
 }
 
@@ -776,13 +787,18 @@ function showFile(i, citation) {
 function note(location = 'Chung', i = -1) {
   const idx = flowIndex();
   const excluded = idx.isLocationExcluded(location);
+  const existing = typeof review.notes[i]?.text === 'string' ? review.notes[i].text : '';
   noteDraft = { location, i };
   modal(
     'Ghi chú review',
-    `<p>${h(excluded ? MASKED_PATH : location)}</p><textarea rows="5" id="note" aria-label="Ghi chú">${h(excluded ? '' : review.notes[i]?.text)}</textarea>`,
-    btn('save-note', 'Lưu ghi chú', 'Check', 'primary'),
+    `<p>${h(excluded ? MASKED_PATH : location)}</p>${
+      excluded
+        ? `<textarea rows="5" id="note" readonly disabled aria-label="Ghi chú đã che thuộc phạm vi bị loại" placeholder="${h(MASKED_NOTE)}">${h(existing ? MASKED_NOTE : '')}</textarea>`
+        : `<textarea rows="5" id="note" aria-label="Ghi chú">${h(existing)}</textarea>`
+    }`,
+    excluded ? '' : btn('save-note', 'Lưu ghi chú', 'Check', 'primary'),
   );
-  $('#note').focus();
+  if (!excluded) $('#note').focus();
 }
 function saveAs(content, name, type) {
   const url = URL.createObjectURL(new Blob([content], { type }));
@@ -1338,6 +1354,7 @@ document.addEventListener('click', async (e) => {
       note(review.notes[i].location, i);
       break;
     case 'save-note': {
+      if (flowIndex().isLocationExcluded(noteDraft?.location)) return;
       const text = $('#note').value.trim();
       if (!text) {
         $('#note').focus();

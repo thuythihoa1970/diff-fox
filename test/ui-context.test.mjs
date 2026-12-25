@@ -32,10 +32,12 @@ import {
 import {
   MASKED_CODE_SPECIFIER,
   MASKED_NAME,
+  MASKED_NOTE,
   MASKED_PATH,
   buildFlowContextIndex,
   captureReturnAnchor,
   clampScrollPosition,
+  formatRowNoteState,
   isRectInsideContainer,
   maskExcludedCode,
   maskExcludedImportsInLine,
@@ -1498,6 +1500,63 @@ test('DF-511 BB-3 · 4-tier flow status reasons, in-place revocation cache inval
       maskExcludedImportsInLine("import { diffLines } from 'diff';", 'caller.ts', ['vaultdir_511/']),
       "import { diffLines } from 'diff';",
     );
+    // Multiline `from` with whitespace/comments and static backtick dynamic import/require
+    const multilineSrc = [
+      'import {',
+      '  calculateTotal',
+      '} from',
+      "  './vaultdir_511/secretbarrel_511';",
+      'export { calculateTotal }',
+      'from /* comment */',
+      '  "../vaultdir_511/secretbarrel_511";',
+      'import { helper } from // inline comment',
+      "  './vaultdir_511/secretbarrel_511';",
+      'import',
+      "  './vaultdir_511/secretbarrel_511';",
+      'const lazy1 = await import(`./vaultdir_511/secretbarrel_511`);',
+      'const lazy2 = await import(',
+      '  /* lazy */ `./vaultdir_511/secretbarrel_511`',
+      ');',
+      'const reqBt = require(`./vaultdir_511/secretbarrel_511`);',
+      'const okDyn = await import(`./allowed.ts`);',
+      'const okTpl = await import(`./vaultdir_511/${name}`);',
+      'export const out = calculateTotal(10);',
+    ].join('\n');
+    const maskedMultiline = maskExcludedCode(multilineSrc, 'caller.ts', ['vaultdir_511/']);
+    assert.equal(maskedMultiline.split('\n').length, multilineSrc.split('\n').length);
+    assert.equal(maskedMultiline.includes('secretbarrel_511'), false);
+    assert.equal(maskedMultiline.includes('`./allowed.ts`'), true);
+    assert.equal(maskedMultiline.includes('`./vaultdir_511/${name}`'), true);
+    assert.equal(maskedMultiline.includes('calculateTotal(10)'), true);
+    assert.equal((maskedMultiline.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 7);
+    assert.equal(
+      maskExcludedImportsInLine('await import(`./vaultdir_511/secretbarrel_511`);', 'caller.ts', ['vaultdir_511/']),
+      `await import(\`${MASKED_CODE_SPECIFIER}\`);`,
+    );
+    assert.equal(
+      maskExcludedCode('export { calculateTotal }\nfrom /* comment */\n  "../vaultdir_511/secretbarrel_511";', 'sub/caller.ts', ['vaultdir_511/']),
+      `export { calculateTotal }\nfrom /* comment */\n  "${MASKED_CODE_SPECIFIER}";`,
+    );
+
+    // Unified row note masking (excluded impact row, excluded task row, and barrel-only allowed row)
+    const noteCanary = 'DF511_ROW_NOTE_CANARY_42';
+    const exclImpactRow = { key: `impact:secrets/vault.ts::${CANARIES.excludedPath}`, kind: 'impact', impact: { id: `secrets/vault.ts::${CANARIES.excludedPath}` }, ids: [] };
+    const exclTaskRow = { key: 'task:0:secret', kind: 'task', ids: [`secrets/vault.ts::${CANARIES.excludedPath}`] };
+    const barrelAllowedRow = { key: 'impact:caller.ts::callViaBarrel', kind: 'impact', impact: { id: 'caller.ts::callViaBarrel' }, ids: ['pricing.ts::calculateTotal', 'caller.ts::callViaBarrel'] };
+    const rawNoteStore = { note: noteCanary };
+    assert.equal(idxBefore.isRowExcluded(exclImpactRow), true);
+    assert.equal(idxBefore.isRowExcluded(exclTaskRow), true);
+    assert.equal(barrelIdx.isRowExcluded(barrelAllowedRow), false);
+    const exclImpactNote = formatRowNoteState(exclImpactRow, rawNoteStore.note, idxBefore);
+    assert.deepEqual(exclImpactNote, { excluded: true, displayText: MASKED_NOTE, inputValue: MASKED_NOTE, readOnly: true });
+    assert.equal(JSON.stringify(exclImpactNote).includes(noteCanary), false);
+    const exclTaskNote = formatRowNoteState(exclTaskRow, rawNoteStore.note, idxBefore);
+    assert.deepEqual(exclTaskNote, { excluded: true, displayText: MASKED_NOTE, inputValue: MASKED_NOTE, readOnly: true });
+    assert.equal(JSON.stringify(exclTaskNote).includes(noteCanary), false);
+    const allowedBarrelNote = formatRowNoteState(barrelAllowedRow, rawNoteStore.note, barrelIdx);
+    assert.deepEqual(allowedBarrelNote, { excluded: false, displayText: noteCanary, inputValue: noteCanary, readOnly: false });
+    assert.equal(rawNoteStore.note, noteCanary); // original stored note untouched
+
     assert.equal(MASKED_NAME, '[Đã che]');
     assert.equal(MASKED_PATH, '[Đã che đường dẫn]');
   } finally {

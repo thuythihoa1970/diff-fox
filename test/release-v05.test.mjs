@@ -29,8 +29,11 @@ import {
 } from '../src/session.mjs';
 import { createAiSessionState, resolveCitationTarget } from '../web/ai-state.js';
 import {
+  MASKED_CODE_SPECIFIER,
+  MASKED_NOTE,
   buildFlowContextIndex,
   captureReturnAnchor,
+  formatRowNoteState,
   maskExcludedCode,
   renderFlowStatusHtml,
   resolveReturnTarget,
@@ -1231,6 +1234,31 @@ test('DF-511 / B15.b & B15.c · focus/scroll return anchor, flow exclusion reaso
     maskExcludedCode("import { calculateTotal } from './vault_df511/barrel_df511';\nreturn calculateTotal(x);\n", 'caller.ts', [`${exclDir}/`]).includes(exclDir),
     false,
   );
+  const mlBarrel = [
+    'import {',
+    '  calculateTotal',
+    '} from',
+    `  './${exclDir}/barrel_df511';`,
+    `const dyn = await import(\`./${exclDir}/barrel_df511\`);`,
+    'export function ok(x: number) { return calculateTotal(x); }',
+  ].join('\n');
+  const mlMasked = maskExcludedCode(mlBarrel, 'caller.ts', [`${exclDir}/`]);
+  assert.equal(mlMasked.split('\n').length, mlBarrel.split('\n').length);
+  assert.equal(mlMasked.includes(exclDir), false);
+  assert.equal(mlMasked.includes('barrel_df511'), false);
+  assert.equal(mlMasked.includes(MASKED_CODE_SPECIFIER), true);
+  assert.equal(mlMasked.includes('return calculateTotal(x);'), true);
+
+  // Unified note masking for excluded flow rows leaves original note string untouched
+  const rawExclNote = { note: `CANARY_${CANARIES.excludedPath}` };
+  const exclRow = { key: `impact:${exclBarrel}::secret`, kind: 'impact', impact: { id: `${exclBarrel}::secret` }, ids: [] };
+  const noteState = formatRowNoteState(exclRow, rawExclNote.note, liveIdx);
+  assert.equal(noteState.excluded, true);
+  assert.equal(noteState.readOnly, true);
+  assert.equal(noteState.displayText, MASKED_NOTE);
+  assert.equal(noteState.inputValue, MASKED_NOTE);
+  assert.equal(noteState.inputValue.includes(CANARIES.excludedPath), false);
+  assert.equal(rawExclNote.note, `CANARY_${CANARIES.excludedPath}`);
 
   // In-place revocation of a direct file updates index immediately
   mergeRevokedScope(liveReview, { revokedPaths: ['pricing.ts'] });
