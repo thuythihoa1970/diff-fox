@@ -59,8 +59,8 @@ const SIDE_LABELS = Object.freeze({
 
 // Allow whitespace and comments across lines without nested quantifiers.
 const GAP = '(?:[ \\t\\r\\n]|/\\*[\\s\\S]*?\\*/|//[^\\r\\n]*\\r?\\n)';
-const FROM_SPEC_RE = new RegExp(`(\\bfrom${GAP}+)(['"])([^'"\\r\\n]+)\\2`, 'g');
-const SIDE_EFFECT_IMPORT_RE = new RegExp(`(\\bimport${GAP}+)(['"])([^'"\\r\\n]+)\\2`, 'g');
+const FROM_SPEC_RE = new RegExp(`(\\bfrom${GAP}*)(['"])([^'"\\r\\n]+)\\2`, 'g');
+const SIDE_EFFECT_IMPORT_RE = new RegExp(`(\\bimport${GAP}*)(['"])([^'"\\r\\n]+)\\2`, 'g');
 const CALL_QUOTE_SPEC_RE = new RegExp(
   `(\\b(?:require|import)${GAP}*\\(${GAP}*)(['"])([^'"\\r\\n]+)\\2`,
   'g',

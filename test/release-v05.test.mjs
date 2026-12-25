@@ -1248,6 +1248,21 @@ test('DF-511 / B15.b & B15.c · focus/scroll return anchor, flow exclusion reaso
   assert.equal(mlMasked.includes('barrel_df511'), false);
   assert.equal(mlMasked.includes(MASKED_CODE_SPECIFIER), true);
   assert.equal(mlMasked.includes('return calculateTotal(x);'), true);
+  // Compact zero-whitespace import/export/side-effect forms with allowed controls
+  const compactBarrel = [
+    `import{calculateTotal}from'./${exclDir}/barrel_df511';`,
+    `export{calculateTotal}from"./${exclDir}/barrel_df511";`,
+    `import'./${exclDir}/barrel_df511';`,
+    "import{keep}from'./allowed';",
+    "import'./allowed';",
+  ].join('\n');
+  const compactMasked = maskExcludedCode(compactBarrel, 'caller.ts', [`${exclDir}/`]);
+  assert.equal(compactMasked.split('\n').length, compactBarrel.split('\n').length);
+  assert.equal(compactMasked.includes(exclDir), false);
+  assert.equal(compactMasked.includes('barrel_df511'), false);
+  assert.equal((compactMasked.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 3);
+  assert.equal(compactMasked.includes("import{keep}from'./allowed';"), true);
+  assert.equal(compactMasked.includes("import'./allowed';"), true);
 
   // Unified note masking for excluded flow rows leaves original note string untouched
   const rawExclNote = { note: `CANARY_${CANARIES.excludedPath}` };

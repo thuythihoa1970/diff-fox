@@ -1537,6 +1537,37 @@ test('DF-511 BB-3 · 4-tier flow status reasons, in-place revocation cache inval
       maskExcludedCode('export { calculateTotal }\nfrom /* comment */\n  "../vaultdir_511/secretbarrel_511";', 'sub/caller.ts', ['vaultdir_511/']),
       `export { calculateTotal }\nfrom /* comment */\n  "${MASKED_CODE_SPECIFIER}";`,
     );
+    // Zero whitespace between `from`/`import` and quote (valid JS/TS) plus allowed controls
+    const compactSrc = [
+      "import{calculateTotal}from'./vaultdir_511/secretbarrel_511';",
+      'export{calculateTotal}from"./vaultdir_511/secretbarrel_511";',
+      "export*from'./vaultdir_511/secretbarrel_511';",
+      "import'./vaultdir_511/secretbarrel_511';",
+      'import"./vaultdir_511/secretbarrel_511";',
+      "import{ok}from'./allowed';",
+      'export*from"./allowed";',
+      "import'./allowed';",
+    ].join('\n');
+    const maskedCompact = maskExcludedCode(compactSrc, 'caller.ts', ['vaultdir_511/']);
+    assert.equal(maskedCompact.split('\n').length, compactSrc.split('\n').length);
+    assert.equal(maskedCompact.includes('secretbarrel_511'), false);
+    assert.equal(maskedCompact.includes('vaultdir_511'), false);
+    assert.equal(maskedCompact.includes("import{ok}from'./allowed';"), true);
+    assert.equal(maskedCompact.includes('export*from"./allowed";'), true);
+    assert.equal(maskedCompact.includes("import'./allowed';"), true);
+    assert.equal((maskedCompact.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 5);
+    assert.equal(
+      maskExcludedImportsInLine("import{calculateTotal}from'./vaultdir_511/secretbarrel_511';", 'caller.ts', ['vaultdir_511/']),
+      `import{calculateTotal}from'${MASKED_CODE_SPECIFIER}';`,
+    );
+    assert.equal(
+      maskExcludedImportsInLine('export{calculateTotal}from"./vaultdir_511/secretbarrel_511";', 'caller.ts', ['vaultdir_511/']),
+      `export{calculateTotal}from"${MASKED_CODE_SPECIFIER}";`,
+    );
+    assert.equal(
+      maskExcludedImportsInLine("import'./vaultdir_511/secretbarrel_511';", 'caller.ts', ['vaultdir_511/']),
+      `import'${MASKED_CODE_SPECIFIER}';`,
+    );
 
     // Unified row note masking (excluded impact row, excluded task row, and barrel-only allowed row)
     const noteCanary = 'DF511_ROW_NOTE_CANARY_42';
