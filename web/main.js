@@ -717,7 +717,7 @@ function help() {
     <h3>3. Xem cả các luồng cũ</h3>
     <p>Đường ngắn nhất từ một điểm vào không đổi đến mã thay đổi là gợi ý cần xem lại. Đây là phân tích tĩnh, có thể bỏ sót callback, kiểu động, thư viện, dữ liệu, đường dẫn đặc biệt và tác động ngoài JS/TS. DiffFox không tự chạy kiểm thử hoặc thao tác GitHub.</p>
     <h3>4. Đối chiếu cùng AI nếu cần</h3>
-    <p>Chọn AI review, chọn nhà cung cấp, model và tệp. Xem trước task, mã trước và sau PR cùng tên các hàm liên quan. Bấm chạy mới gửi dữ liệu. Bạn có thể sao chép prompt và nhập JSON thủ công. Mở từng trích dẫn để kiểm tra lập luận của model. Chỉ reviewer quyết định việc merge.</p>
+    <p>Chọn AI review, chọn nhà cung cấp, model và tệp. Xem trước tiêu chí, mã trước và sau PR của tệp đã chọn và chỉ những đoạn ngữ cảnh bạn duyệt tường minh. Xác nhận kế hoạch rồi bấm chạy mới gửi dữ liệu. Bạn có thể sao chép prompt và nhập JSON thủ công. Mở từng trích dẫn để kiểm tra lập luận của model. Chỉ reviewer quyết định việc merge.</p>
     <h3>Phạm vi lần này</h3>
     <p>${h(meta.dir || meta.repo)} · ${h(s.baseFiles)} tệp trước, ${h(s.headFiles)} tệp sau · ${h(s.total)} khai báo sau PR. ${model.nodes.reduce((a, n) => a + Number(n.current?.unresolved || 0), 0)} lời gọi chưa phân giải trong các nút sau PR, gồm cả hàm thư viện.</p>
     ${meta.baseSha ? `<p>Base · ${h(meta.baseSha)}<br>Head · ${h(meta.headSha)}</p>` : ''}
