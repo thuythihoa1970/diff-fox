@@ -4,7 +4,7 @@ Target [thuythihoa1970/diff-fox](https://github.com/thuythihoa1970/diff-fox) for
 
 ## Maintainer role and expectations
 
-DiffFox is currently maintained on a best-effort basis by the project owner/maintainer. There is no guaranteed response or review SLA; public maintainer governance, co-maintainer list, and dedicated contact channels are pending owner confirmation prior to formal public release. Keep pull requests small, focused, and verifiable without real AI API keys.
+DiffFox is maintained on a best-effort basis by the project owner and DiffFox contributors, with no guaranteed response or review SLA. Contributions are licensed under the project's [MIT License](LICENSE). Keep pull requests small, focused, and verifiable without real AI API keys.
 
 ## Where changes belong
 
@@ -16,7 +16,7 @@ DiffFox is currently maintained on a best-effort basis by the project owner/main
 | CI scope, comparisons and human verification | `src/evidence.mjs`, `src/behavior.mjs`, `src/decisions.mjs` |
 | Local migration, portable reports and evidence UI | `src/session.mjs`, `web/evidence.js` |
 | Context discovery, planning, budget, execution and CLI | `src/context.mjs`, `src/plan.mjs`, `src/run-core.mjs`, `src/run.mjs`, `src/cli.mjs`, `src/shared.mjs` |
-| Browser worker, viewer and state | `web/worker.js`, `web/main.js`, `web/graph.js`, `web/ai-state.js`, `web/flow-state.js`, `web/ui.js`, `web/evidence.js`, `web/advice.js` |
+| Browser worker, viewer and state | `web/worker.js`, `web/main.js`, `web/graph.js`, `web/ai-state.js`, `web/flow-state.js`, `web/ui.js`, `web/advice.js` |
 | Model preferences, context and citation checks | `src/models.mjs`, `src/ai.mjs`, `web/ai.js` |
 | Provider calls and loopback service | `src/providers.mjs`, `src/server.mjs`, `bin/serve.mjs` |
 | CLI, build, offline demos and fixtures | `bin/`, `scripts/build.mjs`, `scripts/demo.mjs`, `scripts/demo-v05.mjs`, `scripts/baseline.mjs`, `fixtures/context.mjs`, `fixtures/review.mjs`, `fixtures/baseline-030.json`, `fixtures/baseline-040.json` |

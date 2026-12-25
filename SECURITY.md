@@ -12,21 +12,23 @@ DiffFox is a local-first pull request review tool designed with strict opt-in bo
 
 ## Supported Versions
 
-DiffFox is currently in pre-1.0 development (`package.json` version `0.4.0`). Security fixes target the `main` development branch and the latest published release. A formal long-term support policy is pending confirmation by the project owner.
+DiffFox is currently in pre-1.0 development (`package.json` version `0.4.0`; next planned release `0.5.0`, not yet tagged). Security fixes target the `main` development branch and the latest release on a best-effort basis, with no guaranteed response SLA.
 
 ## Reporting a Vulnerability (Private Channel)
 
 **Do not open a public GitHub issue, pull request, or discussion to report a security vulnerability.**
 
-> **Status (pending owner confirmation)**: A dedicated private reporting channel (such as GitHub Private Vulnerability Reporting and/or a private security email address) and response SLA have not yet been finalized for public disclosure. The project owner must confirm and enable a private reporting channel before formal public release announcements.
+Submit vulnerability reports privately via **GitHub Private Vulnerability Reporting** (`https://github.com/thuythihoa1970/diff-fox/security/advisories/new`, or **Security → Advisories → Report a vulnerability** in the repository). Reports are triaged on a **best-effort basis with no fixed response SLA**.
 
-When reporting through the designated private channel (once enabled by the owner), please include:
+> **Setup note**: If the Private Vulnerability Reporting form is not yet active in repository settings, the repository owner must enable it before accepting public submissions.
+
+When reporting through the private channel, please include:
 
 - DiffFox version or commit SHA
 - Affected component or command (CLI, local server, viewer, session export/import, or build artifact)
 - Minimal **synthetic** reproduction steps — do not include real API keys, credentials, or private proprietary code
 
-*Lưu ý tiếng Việt*: Không mở Issue hoặc PR công khai cho lỗ hổng bảo mật. Kênh tiếp nhận báo lỗi bảo mật riêng (GitHub Private Vulnerability Reporting và/hoặc email bảo mật riêng) cùng thời gian phản hồi mục tiêu đang chờ chủ dự án xác nhận và bật trước khi công bố phát hành rộng rãi.
+*Lưu ý tiếng Việt*: Không mở Issue hoặc PR công khai cho lỗ hổng bảo mật. Gửi báo lỗi bảo mật riêng qua GitHub Private Vulnerability Reporting (**Security → Advisories → Report a vulnerability**); dự án xử lý theo tinh thần best-effort, chưa cam kết SLA cố định. Nếu biểu mẫu chưa hiển thị, chủ dự án cần bật tính năng Private Vulnerability Reporting trong cài đặt repo trước khi tiếp nhận báo cáo công khai.
 
 ## Out of Scope
 
