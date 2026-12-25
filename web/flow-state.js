@@ -244,11 +244,7 @@ function matchesExcludedWithExtensions(candidatePath, hardExcludedPaths) {
   return false;
 }
 
-export function isModuleSpecifierExcluded(specifier, fromFilePath, hardExcludedPaths = []) {
-  if (typeof specifier !== 'string' || !specifier.trim()) return false;
-  // Strip ?query / #hash suffixes when matching exclusion rules while preserving them on allowed imports.
-  const spec = specifier.trim().replace(/[?#][\s\S]*$/, '').trim();
-  if (!spec) return false;
+function isResolvedSpecifierExcluded(spec, fromFilePath, hardExcludedPaths) {
   if (spec.startsWith('./') || spec.startsWith('../')) {
     const resolved = resolvePosixPath(fromFilePath, spec);
     if (!resolved) return false;
@@ -259,6 +255,21 @@ export function isModuleSpecifierExcluded(specifier, fromFilePath, hardExcludedP
   if (ignored(clean)) return true;
   if (!Array.isArray(hardExcludedPaths) || hardExcludedPaths.length === 0) return false;
   return matchesExcludedWithExtensions(clean, hardExcludedPaths);
+}
+
+export function isModuleSpecifierExcluded(specifier, fromFilePath, hardExcludedPaths = []) {
+  if (typeof specifier !== 'string' || !specifier.trim()) return false;
+  // Check both raw specifier and query/hash-stripped forms so real files containing `#` (e.g. report#1.js) stay matched.
+  const raw = specifier.trim();
+  const noQuery = raw.replace(/\?[\s\S]*$/, '').trim();
+  const noSuffix = raw.replace(/[?#][\s\S]*$/, '').trim();
+  const lastHash = noQuery.lastIndexOf('#');
+  const noTrailingHash = lastHash > 0 ? noQuery.slice(0, lastHash).trim() : '';
+  const candidates = new Set([raw, noQuery, noSuffix, noTrailingHash].filter(Boolean));
+  for (const candidate of candidates) {
+    if (isResolvedSpecifierExcluded(candidate, fromFilePath, hardExcludedPaths)) return true;
+  }
+  return false;
 }
 
 export function maskExcludedImportsInLine(lineText, filePath = '', hardExcludedPaths = []) {

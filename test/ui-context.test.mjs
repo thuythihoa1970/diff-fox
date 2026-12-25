@@ -1609,6 +1609,22 @@ test('DF-511 BB-3 · 4-tier flow status reasons, in-place revocation cache inval
       `import { o1 } from "${MASKED_CODE_SPECIFIER}";`,
     );
 
+    // Real file containing `#` in filename with single-file exclusion and same-folder controls
+    const hashFileSrc = [
+      "const r1 = require('./vault/report#1.js');",
+      'const r2 = require("./vault/report#1.js");',
+      "import { r3 } from './vault/report#1.js?raw';",
+      "const r4 = await import('./vault/report#1.js#v1');",
+      "const keep1 = require('./vault/keep.js');",
+      "const keep2 = require('./vault/report#2.js');",
+    ].join('\n');
+    const maskedHashFile = maskExcludedCode(hashFileSrc, 'caller.ts', ['vault/report#1.js']);
+    assert.equal(maskedHashFile.split('\n').length, hashFileSrc.split('\n').length);
+    assert.equal(maskedHashFile.includes('report#1'), false);
+    assert.equal((maskedHashFile.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 4);
+    assert.equal(maskedHashFile.includes("const keep1 = require('./vault/keep.js');"), true);
+    assert.equal(maskedHashFile.includes("const keep2 = require('./vault/report#2.js');"), true);
+
     // Unified row note masking (excluded impact row, excluded task row, and barrel-only allowed row)
     const noteCanary = 'DF511_ROW_NOTE_CANARY_42';
     const exclImpactRow = { key: `impact:secrets/vault.ts::${CANARIES.excludedPath}`, kind: 'impact', impact: { id: `secrets/vault.ts::${CANARIES.excludedPath}` }, ids: [] };

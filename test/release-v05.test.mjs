@@ -1281,6 +1281,18 @@ test('DF-511 / B15.b & B15.c · focus/scroll return anchor, flow exclusion reaso
   assert.equal((maskedDirQuotes.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 3);
   assert.equal(maskedDirQuotes.includes("import { ok1 } from './allowed.js?raw';"), true);
   assert.equal(maskedDirQuotes.includes('import { ok2 } from "./allowed/owner\'s.js#v1";'), true);
+  // Real file containing `#` in filename (e.g. vault/report#1.js) with same-folder controls
+  const hashNameSrc = [
+    "const r1 = require('./vault/report#1.js');",
+    "const keep1 = require('./vault/keep.js');",
+    "const keep2 = require('./vault/report#2.js');",
+  ].join('\n');
+  const maskedHashName = maskExcludedCode(hashNameSrc, 'caller.ts', ['vault/report#1.js']);
+  assert.equal(maskedHashName.split('\n').length, hashNameSrc.split('\n').length);
+  assert.equal(maskedHashName.includes('report#1'), false);
+  assert.equal(maskedHashName.includes(MASKED_CODE_SPECIFIER), true);
+  assert.equal(maskedHashName.includes("const keep1 = require('./vault/keep.js');"), true);
+  assert.equal(maskedHashName.includes("const keep2 = require('./vault/report#2.js');"), true);
 
   // Unified note masking for excluded flow rows leaves original note string untouched
   const rawExclNote = { note: `CANARY_${CANARIES.excludedPath}` };
