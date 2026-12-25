@@ -34,7 +34,7 @@ function neighborhood(nodes, edges, focus) {
   return nodes.filter((n) => seen.has(n.id));
 }
 
-function drawEdge(e, g, hot) {
+function drawEdge(e, g, hot, nodesById, privacy) {
   const a = g.node(e.from),
     b = g.node(e.to);
   let x = a.x,
@@ -64,9 +64,22 @@ function drawEdge(e, g, hot) {
   }
   const color = palette[e.state],
     tag = e.state === 'added' ? 'plus' : e.state === 'removed' ? 'minus' : '';
-  const tip = (e.current || e.old)
-    .map((s) => `L${s.line}  ${s.guard ? s.guard + ' · ' : ''}${s.invocation}`)
-    .join('\n');
+  const fromNode = nodesById?.get(e.from);
+  const toNode = nodesById?.get(e.to);
+  const isEdgeMasked = Boolean(
+    privacy?.isNodeExcluded?.(fromNode || e.from) || privacy?.isNodeExcluded?.(toNode || e.to),
+  );
+  const tip = isEdgeMasked
+    ? '[Đã che liên kết]'
+    : (e.current || e.old)
+        .map((s) => {
+          const inv = privacy?.maskText ? privacy.maskText(s.invocation, fromNode?.path) : s.invocation;
+          const guard = s.guard
+            ? (privacy?.maskText ? privacy.maskText(s.guard, fromNode?.path) : s.guard) + ' · '
+            : '';
+          return `L${s.line}  ${guard}${inv}`;
+        })
+        .join('\n');
   return `<g opacity="${hot ? 1 : 0.28}"><title>${esc(tip)}</title>
     <path d="${d}" stroke="${color}" stroke-width="2" fill="none" stroke-linejoin="round"
       stroke-dasharray="${e.state === 'removed' ? '6 5' : e.kind === 'ref' ? '3 5' : 'none'}" marker-end="url(#end-${e.state})"/>
@@ -80,22 +93,29 @@ function drawEdge(e, g, hot) {
     </g>`;
 }
 
-function card(n, g, i, focus, hot, impact) {
+function card(n, g, i, focus, hot, impact, privacy) {
   const p = g.node(n.id),
     info = n.current || n.old;
+  const masked = Boolean(privacy?.isNodeExcluded?.(n));
+  const displayName = masked ? '[Đã che]' : n.name;
+  const displayFile = masked ? '[Đã che]' : basename(n.path);
+  const tooltip = masked
+    ? `[Đã che] · ${states[n.state]}`
+    : `${n.name} · ${info.path}:${info.line} · ${states[n.state]}`;
   const glyph = n.kind === 'function' ? 'ƒ' : n.kind === 'module' ? '{}' : n.kind === 'type' ? 'T' : '=';
   const badge = { added: 'Plus', removed: 'Minus', modified: 'Pencil' }[n.state];
   return `<button class="vertex ${n.state} ${focus === n.id ? 'focused' : ''} ${hot ? '' : 'faded'}" data-action="node" data-i="${i}"
     style="left:${p.x - W / 2}px;top:${p.y - H / 2}px;width:${W}px;height:${H}px"
-    title="${esc(n.name + ' · ' + info.path + ':' + info.line + ' · ' + states[n.state])}">
-    <span class="vtitle"><span class="fn">${glyph}</span><strong>${esc(n.name)}</strong></span>
-    <span class="vmeta"><span>${esc(basename(n.path))}<span class="ln">:${info.line}</span></span>
+    title="${esc(tooltip)}" aria-label="${esc(tooltip)}">
+    <span class="vtitle"><span class="fn">${glyph}</span><strong>${esc(displayName)}</strong></span>
+    <span class="vmeta"><span>${esc(displayFile)}${masked ? '' : `<span class="ln">:${info.line}</span>`}</span>
     ${badge ? ico(badge, 14) : impact ? `<span class="impact-dot" title="Có thể bị ảnh hưởng">${ico('Network', 16)}</span>` : ''}</span>
     </button>`;
 }
 
-export function draw(model, mode, focus = '', highlight = []) {
+export function draw(model, mode, focus = '', highlight = [], privacy = null) {
   const stage = $('#stage');
+  const nodesById = new Map(model.nodes.map((n) => [n.id, n]));
   const all = model.nodes.filter((n) => mode === 'both' || n[mode]);
   const edges = model.edges.filter((e) => mode === 'both' || e[mode]);
   const nodes = neighborhood(all, edges, focus);
@@ -133,8 +153,8 @@ export function draw(model, mode, focus = '', highlight = []) {
     .join('');
   stage.innerHTML = `<div id="plane" style="width:${width}px;height:${height}px">
     <svg class="links" width="${width}" height="${height}"><defs>${markers}</defs>
-    ${[...unique.values()].map((e) => drawEdge(e, g, !hot.size || (hot.has(e.from) && hot.has(e.to)))).join('')}</svg>
-    ${nodes.map((n) => card({ ...n, ...(mode !== 'both' ? { current: n[mode] } : {}) }, g, model.nodes.indexOf(n), focus, !hot.size || hot.has(n.id), impact.has(n.id))).join('')}</div>`;
+    ${[...unique.values()].map((e) => drawEdge(e, g, !hot.size || (hot.has(e.from) && hot.has(e.to)), nodesById, privacy)).join('')}</svg>
+    ${nodes.map((n) => card({ ...n, ...(mode !== 'both' ? { current: n[mode] } : {}) }, g, model.nodes.indexOf(n), focus, !hot.size || hot.has(n.id), impact.has(n.id), privacy)).join('')}</div>`;
   box = { width, height, center: ids.has(focus) ? g.node(focus) : null };
   $('#scope').textContent =
     nodes.length < all.length ? nodes.length + ' / ' + all.length + ' nút · Tìm hàm để đổi vùng' : '';

@@ -23,10 +23,18 @@ import { formatPromptForPacket, makeExecutionKey, retryPlannedReview, runPlanned
 import {
   SessionImportError,
   importSession,
+  mergeRevokedScope,
   portable,
   sanitizeReportForOutput,
 } from '../src/session.mjs';
 import { createAiSessionState, resolveCitationTarget } from '../web/ai-state.js';
+import {
+  buildFlowContextIndex,
+  captureReturnAnchor,
+  maskExcludedCode,
+  renderFlowStatusHtml,
+  resolveReturnTarget,
+} from '../web/flow-state.js';
 import {
   CANARIES,
   callCycle,
@@ -1146,4 +1154,87 @@ test('DF-509 / B16 · artifact scan and BB-4 regression (zero excluded leaks in 
       assert.equal(txt.includes(pat), false, `${rel} leaked ${pat}`);
     }
   }
+});
+
+test('DF-511 / B15.b & B15.c · focus/scroll return anchor, flow exclusion reasons, and live privacy masking', () => {
+  const wide = wideCallers100();
+  const rows = checklist(wide, wide.metadata.task);
+  const idx29 = rows.findIndex((r) => r.text === 'renewPlan29');
+  const idx94 = rows.findIndex((r) => r.text === 'renewPlan94');
+  assert.ok(idx29 >= 0 && idx94 > idx29);
+
+  // B15.c: closing restores exact anchor on row 30 (renewPlan29) and near end of list
+  const anchor29 = captureReturnAnchor({ tab: 'checks', row: rows[idx29], rowIndex: idx29, sideScrollTop: 2168, windowScrollY: 320 });
+  assert.equal(resolveReturnTarget(rows, anchor29).rowIndex, idx29);
+  assert.equal(resolveReturnTarget(rows, anchor29).rowKey, rows[idx29].key);
+
+  const anchor94 = captureReturnAnchor({ tab: 'checks', row: rows[idx94], rowIndex: idx94, sideScrollTop: 6400, windowScrollY: 850 });
+  assert.equal(resolveReturnTarget(rows, anchor94).rowIndex, idx94);
+
+  // B15.b: 1-step status surface exposes not_approved for wideCallers100 without AI run
+  const wideIdx = buildFlowContextIndex(wide, { task: wide.metadata.task });
+  const st29 = wideIdx.getRowStatus(rows[idx29]);
+  assert.equal(st29.overallReason, 'not_approved');
+  assert.match(renderFlowStatusHtml(st29), /not_approved/);
+
+  // Privacy: live excludedPaths and barrel-only exclusion leak zero CANARIES and update immediately on in-place revocation
+  const leak = leakAndExclusion();
+  const exclDir = 'vault_df511';
+  const exclBarrel = `${exclDir}/barrel_df511.ts`;
+  const combinedReport = analyze(
+    new Map([
+      ['pricing.ts', 'export function calculateTotal(x: number) { return Math.round(x * 100) / 100; }\n'],
+      [exclBarrel, `export { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = 1;\n`],
+      ['caller.ts', `import { calculateTotal } from './${exclDir}/barrel_df511';\nexport function callViaBarrel(x: number) { return calculateTotal(x); }\n`],
+    ]),
+    new Map([
+      ['pricing.ts', 'export function calculateTotal(x: number) { return x; }\n'],
+      [exclBarrel, `export { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = 2;\n`],
+      ['caller.ts', `import { calculateTotal } from './${exclDir}/barrel_df511';\nexport function callViaBarrel(x: number) { return calculateTotal(x); }\n`],
+    ]),
+    { ...meta, task: 'check calculateTotal' },
+  );
+  const liveReview = {
+    task: 'check calculateTotal',
+    revokedScope: { excludedPaths: [`${exclDir}/`, ...leak.excludedPaths], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
+    ai: {
+      planId: 'plan:sha256:df511b15',
+      runStatus: 'completed',
+      manifest: {
+        files: [{ path: 'pricing.ts', planStatus: 'planned', packetParts: [1] }],
+        items: [
+          {
+            id: 'caller.ts::callViaBarrel#current:L2-L2',
+            nodeId: 'caller.ts::callViaBarrel',
+            path: 'caller.ts',
+            side: 'current',
+            span: { startLine: 2, endLine: 2 },
+            planStatus: 'planned',
+            reason: null,
+            packetParts: [1],
+          },
+        ],
+        excluded: [],
+        provenanceIssues: [],
+      },
+    },
+  };
+  const liveIdx = buildFlowContextIndex(combinedReport, liveReview);
+  assert.equal(liveIdx.isPathExcluded(exclBarrel), true);
+  assert.equal(liveIdx.isNodeExcluded('caller.ts::callViaBarrel'), false);
+  const barrelCallerHtml = renderFlowStatusHtml(liveIdx.getNodeStatus('caller.ts::callViaBarrel'));
+  assert.match(barrelCallerHtml, /excluded_path/);
+  assert.equal(barrelCallerHtml.includes(exclDir), false);
+  assert.equal(barrelCallerHtml.includes('barrel_df511'), false);
+  assertNoCanaries(barrelCallerHtml, 'DF-511.barrelCallerHtml');
+  assert.equal(
+    maskExcludedCode("import { calculateTotal } from './vault_df511/barrel_df511';\nreturn calculateTotal(x);\n", 'caller.ts', [`${exclDir}/`]).includes(exclDir),
+    false,
+  );
+
+  // In-place revocation of a direct file updates index immediately
+  mergeRevokedScope(liveReview, { revokedPaths: ['pricing.ts'] });
+  const afterRevoke = buildFlowContextIndex(combinedReport, liveReview);
+  assert.equal(afterRevoke.getNodeStatus('pricing.ts::calculateTotal').sides.current.reason, 'outside_selection');
+  assert.equal(afterRevoke.getNodeStatus('pricing.ts::calculateTotal').sides.current.revoked, true);
 });
