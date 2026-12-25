@@ -102,19 +102,20 @@ Chọn **Dùng thủ công** để sao chép prompt sang công cụ AI được 
 
 ### Dùng AI qua CLI
 
-Trước khi gửi, chạy `--preview-ai` hoàn toàn ngoại tuyến (không cần API key, không gọi mạng, không tự fetch Git remote) để kiểm tra `base`/`HEAD`, tệp chọn (`--file`), đường dẫn loại trừ (`--exclude`, luôn thắng), ngữ cảnh được duyệt tường minh (`--approve-context "<nodeId>#(old|current)[:L<start>-L<end>]"`), phần bị loại và ngân sách (`--max-requests`, `--max-packet-chars`, `--max-payload-bytes`). Dùng `--format text` (kèm `--show-packets` nếu muốn xem nội dung gói trên `stdout`) hoặc `--format json`. Khi gửi qua `--ai`, dùng **đúng cùng phạm vi** và truyền `planId` đầy đủ từ preview vào `--confirm-plan`:
+Trước khi gửi, chạy `--preview-ai` hoàn toàn ngoại tuyến (không cần API key, không gọi mạng, không tự fetch Git remote) để kiểm tra `base`/`HEAD`, tệp chọn (`--file`), đường dẫn loại trừ (`--exclude`, luôn thắng), ngữ cảnh được duyệt tường minh (`--approve-context "<nodeId>#(old|current)[:L<start>-L<end>]"`), phần bị loại và ngân sách (`--max-requests`, `--max-packet-chars`, `--max-payload-bytes`). Dùng `--format text` (kèm `--show-packets` nếu muốn xem nội dung gói trên `stdout`) hoặc `--format json`. Khi gửi qua `--ai`, dùng **đúng cùng phạm vi** và **đúng cùng `--ai`/`--model`** đã preview, rồi truyền `planId` đầy đủ vào `--confirm-plan` và `executionKey` do preview in ra vào `--confirm-execution`. Khóa này gắn xác nhận với provider và model (sau khi chuẩn hóa alias và cắt khoảng trắng); nếu đổi model hoặc provider, CLI từ chối trước mọi cuộc gọi mạng (mã thoát `3`, `provider_or_model_changed`) và bạn phải preview lại với đích mới rồi xác nhận lại. Script cũ chỉ truyền `--confirm-plan` cần bổ sung `--confirm-execution` lấy từ lần chạy `--preview-ai --ai <provider> --model <id>`:
 
 ```sh
 node bin/difffox.mjs --models ollama
 node bin/difffox.mjs --repo ../project --base main --head HEAD \
   --task task.md --exclude secrets/ \
   --approve-context "billing.ts::renewPlan#current:L2-L5" \
-  --preview-ai --format text
+  --ai ollama --model qwen2.5-coder:7b --preview-ai --format text
 node bin/difffox.mjs --repo ../project --base main --head HEAD \
   --task task.md --exclude secrets/ \
   --approve-context "billing.ts::renewPlan#current:L2-L5" \
   --ai ollama --model qwen2.5-coder:7b \
-  --confirm-plan plan:sha256:9f8e7d6c5b4a3210 --out review.html
+  --confirm-plan plan:sha256:9f8e7d6c5b4a3210 \
+  --confirm-execution exec:sha256:1a2b3c4d5e6f7081 --out review.html
 ```
 
 Nếu dùng partial/shallow clone, hãy fetch đủ commit và blob cục bộ trước vì DiffFox chặn Git tự tải ngầm. Dùng `--retry-from review.json` để tái sử dụng các gói đã đạt từ lần chạy lỗi từng phần hoặc bị hủy khi `planId`, `provider` và `model` không đổi. Quy ước mã thoát: `0` đạt đủ, `1` lỗi toàn bộ/IO, `2` lỗi CLI/thiếu object Git/retry hỏng, `3` bị chặn trước mạng, `4` xong nhưng thiếu bằng chứng, `5` lỗi từng phần (giữ gói đạt), `6` đã hủy hoặc mất quyền giữa chừng. Để đọc `.env`, thêm `--env-file=.env` ngay sau `node`.
