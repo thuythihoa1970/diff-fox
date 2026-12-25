@@ -45,6 +45,117 @@ const SENTINEL_SPLIT = 9999;
 const UNTRUSTED_RULE_SOURCES = new Set(['head', 'pr-head', 'pr_head', 'pr/head', 'untrusted']);
 const KIND_PRIORITY = Object.freeze({ caller: 0, callee: 1, type: 2, test: 3 });
 
+const REGEX_AFTER_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'case',
+  'in',
+  'instanceof',
+  'typeof',
+  'void',
+  'delete',
+  'of',
+  'await',
+  'yield',
+  'new',
+  'else',
+  'do',
+]);
+
+const NON_SELF_KEYWORDS = new Set([
+  'default',
+  'constructor',
+  'function',
+  'class',
+  'get',
+  'set',
+  'async',
+  'static',
+  'export',
+  'import',
+  'return',
+  'if',
+  'else',
+  'for',
+  'while',
+  'switch',
+  'case',
+  'try',
+  'catch',
+  'finally',
+  'new',
+  'this',
+  'super',
+  'true',
+  'false',
+  'null',
+  'undefined',
+  'void',
+  'typeof',
+  'const',
+  'let',
+  'var',
+]);
+
+const DECL_PREV_TOKENS = new Set([
+  'function',
+  'class',
+  'const',
+  'let',
+  'var',
+  'get',
+  'set',
+  'async',
+  'static',
+  'public',
+  'private',
+  'protected',
+  'override',
+  'readonly',
+  'abstract',
+]);
+
+const MULTI_CHAR_PUNCTUATORS = [
+  '>>>=',
+  '===',
+  '!==',
+  '...',
+  '??=',
+  '&&=',
+  '||=',
+  '**=',
+  '<<=',
+  '>>=',
+  '>>>',
+  '=>',
+  '?.',
+  '==',
+  '!=',
+  '<=',
+  '>=',
+  '&&',
+  '||',
+  '??',
+  '++',
+  '--',
+  '**',
+  '<<',
+  '>>',
+  '+=',
+  '-=',
+  '*=',
+  '/=',
+  '%=',
+  '&=',
+  '|=',
+  '^=',
+];
+
+const ID_START_RE = /^[\p{ID_Start}$_]/u;
+const ID_CONTINUE_RE = /^[\p{ID_Continue}$\u200C\u200D]/u;
+const SELF_IDENT_RE = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u;
+const DECL_FIRST_NEXT_TOKENS = new Set(['(', '<', '=', ':', '?', '!']);
+
 function cmpStr(a, b) {
   const sa = String(a ?? '');
   const sb = String(b ?? '');
@@ -226,6 +337,363 @@ function createDraftPacket(requirements) {
 export function computeTaskVersion(task) {
   const normalized = (typeof task === 'string' ? task : '').replace(/\r\n?/g, '\n');
   return 'task:' + contentHash(normalized);
+}
+
+// Pure JS/TS tokenizer (browser-safe) that strips whitespace/comments while tracking template & regex state.
+function tokenizeJsTs(source) {
+  const tokens = [];
+  const len = source.length;
+  const templateBraceDepths = [];
+  let i = 0;
+  let prevCanEndExpr = false;
+
+  const isAsciiDigit = (c) => c >= '0' && c <= '9';
+  const isHexDigit = (c) =>
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  const isBinDigit = (c) => c === '0' || c === '1';
+  const isOctDigit = (c) => c >= '0' && c <= '7';
+
+  const scanTemplateChunk = (prefix) => {
+    const start = i;
+    while (i < len) {
+      const ch = source[i];
+      if (ch === '\\') {
+        i += i + 1 < len ? 2 : 1;
+        continue;
+      }
+      if (ch === '`') {
+        tokens.push(prefix + source.slice(start, i + 1));
+        i++;
+        prevCanEndExpr = true;
+        return;
+      }
+      if (ch === '$' && source[i + 1] === '{') {
+        tokens.push(prefix + source.slice(start, i + 2));
+        i += 2;
+        templateBraceDepths.push(0);
+        prevCanEndExpr = false;
+        return;
+      }
+      i++;
+    }
+    tokens.push(prefix + source.slice(start, i));
+    prevCanEndExpr = true;
+  };
+
+  while (i < len) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    // Whitespace trivia (does not affect prevCanEndExpr).
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+
+    // Line and block comments (does not affect prevCanEndExpr).
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < len && source[i] !== '\n' && source[i] !== '\r') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      if (i < len) i += 2;
+      continue;
+    }
+
+    // String literals.
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      const start = i++;
+      while (i < len) {
+        const c = source[i];
+        if (c === '\\') {
+          i += i + 1 < len ? 2 : 1;
+          continue;
+        }
+        i++;
+        if (c === quote) break;
+      }
+      tokens.push(source.slice(start, i));
+      prevCanEndExpr = true;
+      continue;
+    }
+
+    // Template literals (supports nested `${...}`).
+    if (ch === '`') {
+      i++;
+      scanTemplateChunk('`');
+      continue;
+    }
+
+    // Resume template chunk when closing brace matches a `${` expression.
+    if (ch === '}' && templateBraceDepths.length > 0) {
+      const depth = templateBraceDepths[templateBraceDepths.length - 1];
+      if (depth === 0) {
+        templateBraceDepths.pop();
+        i++;
+        scanTemplateChunk('}');
+        continue;
+      }
+      templateBraceDepths[templateBraceDepths.length - 1] = depth - 1;
+      tokens.push('}');
+      i++;
+      prevCanEndExpr = false;
+      continue;
+    }
+    if (ch === '{' && templateBraceDepths.length > 0) {
+      templateBraceDepths[templateBraceDepths.length - 1]++;
+      tokens.push('{');
+      i++;
+      prevCanEndExpr = false;
+      continue;
+    }
+
+    // Regex literal only when previous token cannot end an expression.
+    if (ch === '/' && !prevCanEndExpr) {
+      let j = i + 1;
+      let inClass = false;
+      let foundEnd = false;
+      while (j < len) {
+        const c = source[j];
+        if (c === '\n' || c === '\r') break;
+        if (c === '\\') {
+          j += j + 1 < len && source[j + 1] !== '\n' && source[j + 1] !== '\r' ? 2 : 1;
+          continue;
+        }
+        if (c === '[') {
+          inClass = true;
+          j++;
+          continue;
+        }
+        if (c === ']' && inClass) {
+          inClass = false;
+          j++;
+          continue;
+        }
+        if (c === '/' && !inClass) {
+          foundEnd = true;
+          j++;
+          while (j < len && /[a-zA-Z]/.test(source[j])) j++;
+          break;
+        }
+        j++;
+      }
+      if (foundEnd) {
+        tokens.push(source.slice(i, j));
+        i = j;
+        prevCanEndExpr = true;
+        continue;
+      }
+    }
+
+    // Numeric literals (hex, binary, octal, decimal, float, exponent, separators, bigint).
+    if (isAsciiDigit(ch) || (ch === '.' && next !== undefined && isAsciiDigit(next))) {
+      const start = i;
+      if (ch === '0' && (next === 'x' || next === 'X')) {
+        i += 2;
+        while (i < len && (isHexDigit(source[i]) || source[i] === '_')) i++;
+        if (i < len && source[i] === 'n') i++;
+      } else if (ch === '0' && (next === 'b' || next === 'B')) {
+        i += 2;
+        while (i < len && (isBinDigit(source[i]) || source[i] === '_')) i++;
+        if (i < len && source[i] === 'n') i++;
+      } else if (ch === '0' && (next === 'o' || next === 'O')) {
+        i += 2;
+        while (i < len && (isOctDigit(source[i]) || source[i] === '_')) i++;
+        if (i < len && source[i] === 'n') i++;
+      } else {
+        let sawDot = ch === '.';
+        i++;
+        while (i < len && (isAsciiDigit(source[i]) || source[i] === '_')) i++;
+        if (!sawDot && i < len && source[i] === '.' && source[i + 1] !== '.') {
+          sawDot = true;
+          i++;
+          while (i < len && (isAsciiDigit(source[i]) || source[i] === '_')) i++;
+        }
+        if (i < len && (source[i] === 'e' || source[i] === 'E')) {
+          const expNext = source[i + 1];
+          const expSign = expNext === '+' || expNext === '-';
+          const digitIdx = i + (expSign ? 2 : 1);
+          if (digitIdx < len && isAsciiDigit(source[digitIdx])) {
+            i = digitIdx + 1;
+            while (i < len && (isAsciiDigit(source[i]) || source[i] === '_')) i++;
+          }
+        } else if (!sawDot && i < len && source[i] === 'n') {
+          i++;
+        }
+      }
+      tokens.push(source.slice(start, i));
+      prevCanEndExpr = true;
+      continue;
+    }
+
+    // Unicode JS identifiers / keywords.
+    const cp = source.codePointAt(i);
+    const charStr = String.fromCodePoint(cp);
+    if (ID_START_RE.test(charStr)) {
+      const start = i;
+      i += charStr.length;
+      while (i < len) {
+        const nextCp = source.codePointAt(i);
+        const nextChar = String.fromCodePoint(nextCp);
+        if (!ID_CONTINUE_RE.test(nextChar)) break;
+        i += nextChar.length;
+      }
+      const tok = source.slice(start, i);
+      tokens.push(tok);
+      prevCanEndExpr = !REGEX_AFTER_KEYWORDS.has(tok);
+      continue;
+    }
+
+    // Multi-char punctuators (longest match first).
+    let matchedPunct = null;
+    for (const p of MULTI_CHAR_PUNCTUATORS) {
+      if (source.startsWith(p, i)) {
+        matchedPunct = p;
+        break;
+      }
+    }
+    if (matchedPunct) {
+      tokens.push(matchedPunct);
+      i += matchedPunct.length;
+      prevCanEndExpr = matchedPunct === '++' || matchedPunct === '--';
+      continue;
+    }
+
+    // Single-char punctuator.
+    tokens.push(charStr);
+    i += charStr.length;
+    prevCanEndExpr = charStr === ')' || charStr === ']';
+  }
+
+  return tokens;
+}
+
+function extractSelfIdentifier(symbol) {
+  if (typeof symbol !== 'string' || !symbol) return null;
+  const dotIdx = symbol.lastIndexOf('.');
+  const leaf = dotIdx >= 0 ? symbol.slice(dotIdx + 1) : symbol;
+  return SELF_IDENT_RE.test(leaf) && !NON_SELF_KEYWORDS.has(leaf) ? leaf : null;
+}
+
+function computeBodySig(lines, symbol) {
+  const source = (lines || []).map(([, txt]) => txt).join('\n');
+  const tokens = tokenizeJsTs(source);
+  const selfName = extractSelfIdentifier(symbol);
+  if (selfName) {
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i] !== selfName) continue;
+      const prev = tokens[i - 1];
+      const prev2 = tokens[i - 2];
+      const next = tokens[i + 1];
+      const isDecl =
+        (i === 0 && DECL_FIRST_NEXT_TOKENS.has(next)) ||
+        DECL_PREV_TOKENS.has(prev) ||
+        (prev === '*' && (i === 1 || prev2 === 'function' || DECL_PREV_TOKENS.has(prev2)));
+      const isDirectRecCall =
+        next === '(' && ((prev !== '.' && prev !== '?.') || (prev === '.' && prev2 === 'this'));
+      if (isDecl || isDirectRecCall) {
+        tokens[i] = '<SELF>';
+      }
+    }
+  }
+  return contentHash(JSON.stringify(tokens));
+}
+
+function computeCallProfile(unit) {
+  // Merged 'both' units carry callSites from both old and current; keep only current to avoid double-counting.
+  const profileSites =
+    unit.side === 'both'
+      ? (unit.callSites || []).filter((s) => s.side === 'current')
+      : unit.callSites || [];
+  const tuples = profileSites.map((site) => [
+    site.to === unit.nodeId ? '<SELF>' : String(site.to || ''),
+    String(site.kind || ''),
+    String(site.invocation || ''),
+    Boolean(site.awaited),
+    String(site.guard || '').trim().replace(/\s+/g, ' '),
+  ]);
+  tuples.sort(
+    (a, b) =>
+      cmpStr(a[0], b[0]) ||
+      cmpStr(a[1], b[1]) ||
+      cmpStr(a[2], b[2]) ||
+      (a[3] ? 1 : 0) - (b[3] ? 1 : 0) ||
+      cmpStr(a[4], b[4]),
+  );
+  return {
+    callProfile: tuples,
+    hasGuard: tuples.some((t) => t[4].length > 0),
+    callSiteCount: tuples.length,
+  };
+}
+
+// Compute Phase-2 outlier ranking metadata strictly over already-approved contextUnits.
+function computeCohortRankingMeta(contextUnits) {
+  const unitInfo = new Map();
+  const cohorts = new Map();
+
+  for (const unit of contextUnits) {
+    const cohortKey = `${unit.hasTaskCriterion ? '1' : '0'}\0${unit.hop}\0${KIND_PRIORITY[unit.kind] ?? 99}`;
+    const { callProfile, hasGuard, callSiteCount } = computeCallProfile(unit);
+    const bodySig = computeBodySig(unit.lines, unit.symbol);
+    const behaviorSig = contentHash(JSON.stringify({ callProfile, bodySig }));
+    const info = { cohortKey, behaviorSig, hasGuard, callSiteCount, rewired: Boolean(unit.rewired) };
+    unitInfo.set(unit, info);
+
+    if (!cohorts.has(cohortKey)) cohorts.set(cohortKey, new Map());
+    const clusters = cohorts.get(cohortKey);
+    if (!clusters.has(behaviorSig)) {
+      clusters.set(behaviorSig, {
+        behaviorSig,
+        nodeIds: new Set(),
+        rewiredNodeIds: new Set(),
+        hasGuard,
+        callSiteCount,
+      });
+    }
+    const cluster = clusters.get(behaviorSig);
+    cluster.nodeIds.add(unit.nodeId);
+    if (info.rewired) cluster.rewiredNodeIds.add(unit.nodeId);
+  }
+
+  const dominantByCohort = new Map();
+  for (const [cohortKey, clusters] of cohorts) {
+    let dominant = null;
+    for (const cluster of clusters.values()) {
+      if (
+        !dominant ||
+        cluster.nodeIds.size > dominant.nodeIds.size ||
+        (cluster.nodeIds.size === dominant.nodeIds.size &&
+          cmpStr(cluster.behaviorSig, dominant.behaviorSig) < 0)
+      ) {
+        dominant = cluster;
+      }
+    }
+    dominantByCohort.set(cohortKey, dominant);
+  }
+
+  const meta = new Map();
+  for (const unit of contextUnits) {
+    const info = unitInfo.get(unit);
+    const clusters = cohorts.get(info.cohortKey);
+    const cluster = clusters.get(info.behaviorSig);
+    const dominant = dominantByCohort.get(info.cohortKey);
+    const maxPeerCount = dominant ? dominant.nodeIds.size : 0;
+    const dominantRewired = dominant ? dominant.rewiredNodeIds.size * 2 > dominant.nodeIds.size : false;
+    const cohortPeerCount = cluster.nodeIds.size;
+    let divergenceScore = 0;
+    if (maxPeerCount > 1 && dominant && info.behaviorSig !== dominant.behaviorSig) {
+      if (info.hasGuard !== dominant.hasGuard) divergenceScore += 4;
+      if (info.callSiteCount !== dominant.callSiteCount) divergenceScore += 2;
+      if (info.rewired !== dominantRewired) divergenceScore += 1;
+    }
+    meta.set(unit, { cohortPeerCount, divergenceScore });
+  }
+  return meta;
 }
 
 function packItemsIntoPackets(requirements, fileEntries, contextUnits, maxPacketChars, maxPayloadBytes) {
@@ -1244,6 +1712,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
           cur.reasons.includes('task_criterion') ||
           old.requirementIds.length > 0 ||
           cur.requirementIds.length > 0,
+        rewired: false,
         callSites: [...old.callSites, ...cur.callSites],
         manifestItems: [oldEntry.item, curEntry.item],
       });
@@ -1269,6 +1738,7 @@ export function planReview(report, task, selection = {}, limits = {}) {
           lines: c.lines.map(([ln, txt]) => [ln, txt]),
           hop: c.hop,
           hasTaskCriterion: c.reasons.includes('task_criterion') || c.requirementIds.length > 0,
+          rewired: Boolean(c.rewired),
           callSites: c.callSites,
           manifestItems: [entry.item],
         });
@@ -1276,20 +1746,26 @@ export function planReview(report, task, selection = {}, limits = {}) {
     }
   }
 
-  // Phase 2: Deterministic input-order-invariant sort, dual-limit packing, and B08 budget gate.
+  // Phase 2: Deterministic input-order-invariant sort (with outlier cohort ranking), dual-limit packing, and B08 budget gate.
   selectedFileEntries.sort((a, b) => cmpStr(a.normalizedPath, b.normalizedPath));
-  contextUnits.sort(
-    (a, b) =>
+  const unitRankMeta = computeCohortRankingMeta(contextUnits);
+  contextUnits.sort((a, b) => {
+    const ma = unitRankMeta.get(a);
+    const mb = unitRankMeta.get(b);
+    return (
       (a.hasTaskCriterion ? 0 : 1) - (b.hasTaskCriterion ? 0 : 1) ||
       a.hop - b.hop ||
       (KIND_PRIORITY[a.kind] ?? 99) - (KIND_PRIORITY[b.kind] ?? 99) ||
+      ma.cohortPeerCount - mb.cohortPeerCount ||
+      mb.divergenceScore - ma.divergenceScore ||
       cmpStr(a.path, b.path) ||
       cmpStr(a.nodeId, b.nodeId) ||
       a.span.startLine - b.span.startLine ||
       a.span.endLine - b.span.endLine ||
       cmpStr(a.side, b.side) ||
-      cmpStr(a.id, b.id),
-  );
+      cmpStr(a.id, b.id)
+    );
+  });
 
   const canAttemptPack = !limitsBlockReason && !taskBlockReason && !selectionBlockReason;
   const packResult = canAttemptPack

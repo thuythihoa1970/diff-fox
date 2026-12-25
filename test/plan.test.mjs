@@ -21,6 +21,8 @@ import {
 import { DEFAULT_LIMITS, computeTaskVersion, planReview } from '../src/plan.mjs';
 import {
   CANARIES,
+  callCycle,
+  duplicateNames,
   leakAndExclusion,
   missingCallerType,
   rewiredTarget,
@@ -1280,4 +1282,449 @@ test('Review P2·B06 · scope callSites by span lines/side and record exact from
       { side: 'old', toNodeId: 'legacy.ts::calc', fromParts: [pOld], toParts: [pLegacy] },
     ],
   );
+});
+
+test('B05.a · outlier cohort ranking prioritizes distinct flow without task hint, handles ties/budgets/privacy', () => {
+  const ALLOWED_CONTEXT_KEYS = [
+    'id',
+    'kind',
+    'lines',
+    'nodeId',
+    'path',
+    'side',
+    'sourceRefs',
+    'span',
+    'split',
+    'symbol',
+  ];
+  const assertNoInternalContextFields = (plan) => {
+    for (const pkt of plan.packets) {
+      for (const ctx of pkt.context) {
+        for (const k of Object.keys(ctx)) {
+          assert.ok(ALLOWED_CONTEXT_KEYS.includes(k), `Unexpected context key: ${k}`);
+        }
+      }
+    }
+  };
+
+  // 1. variant99Plus1 with 100 approvals, maxRequests: 20.
+  const v99 = variant99Plus1();
+  const orderedFrom = (plan) =>
+    plan.packets.flatMap((p) => p.context.map((c) => ({ part: p.part, nodeId: c.nodeId })));
+
+  // (a) No hint -> outlier at 1/100, packet 1/3.
+  const noHintApprovals = makeApprovals(
+    v99.report,
+    v99.task,
+    { changedPaths: ['pricing.ts'] },
+    (c) => c.side === 'current',
+  );
+  const planNoHint = planReview(
+    v99.report,
+    v99.task,
+    { changedPaths: ['pricing.ts'], approvedContexts: noHintApprovals },
+    { maxRequests: 20 },
+  );
+  assert.equal(planNoHint.planStatus, 'ready');
+  assert.equal(planNoHint.packets.length, 3);
+  assert.equal(planNoHint.summary.entries.product.planned, 100);
+  assertSummaryInvariants(planNoHint);
+  assertNoInternalContextFields(planNoHint);
+  const ordNoHint = orderedFrom(planNoHint);
+  assert.equal(ordNoHint.length, 100);
+  assert.deepEqual(ordNoHint[0], { part: 1, nodeId: v99.outlierId });
+  assert.deepEqual(ordNoHint[1], { part: 1, nodeId: 'routes/route00.ts::renewPlan00' });
+
+  // Repeat-run & reversed-approval determinism.
+  const planNoHintRepeat = planReview(
+    v99.report,
+    v99.task,
+    { changedPaths: ['pricing.ts'], approvedContexts: [...noHintApprovals].reverse() },
+    { maxRequests: 20 },
+  );
+  assert.equal(planNoHintRepeat.planId, planNoHint.planId);
+  assert.deepEqual(planNoHintRepeat.packets, planNoHint.packets);
+
+  // (b) Explicit outlier hint [renewPlan99] -> outlier stays 1/100, packet 1/3.
+  const taskOutlierHint = `${v99.task}\n- Kiểm tra ngoại lệ [renewPlan99]`;
+  const planOutlierHint = planReview(
+    v99.report,
+    taskOutlierHint,
+    {
+      changedPaths: ['pricing.ts'],
+      approvedContexts: makeApprovals(
+        v99.report,
+        taskOutlierHint,
+        { changedPaths: ['pricing.ts'] },
+        (c) => c.side === 'current',
+      ),
+    },
+    { maxRequests: 20 },
+  );
+  assert.deepEqual(orderedFrom(planOutlierHint)[0], { part: 1, nodeId: v99.outlierId });
+
+  // (c) Changed target hint only [calculateTotal] -> outlier STILL ranks 1/100, packet 1/3.
+  const taskTargetHint = 'Kiểm tra thay đổi hàm tính giá [calculateTotal]';
+  const planTargetHint = planReview(
+    v99.report,
+    taskTargetHint,
+    {
+      changedPaths: ['pricing.ts'],
+      approvedContexts: makeApprovals(
+        v99.report,
+        taskTargetHint,
+        { changedPaths: ['pricing.ts'] },
+        (c) => c.side === 'current',
+      ),
+    },
+    { maxRequests: 20 },
+  );
+  assert.deepEqual(orderedFrom(planTargetHint)[0], { part: 1, nodeId: v99.outlierId });
+
+  // (d) Explicit standard caller hint [renewPlan42] -> renewPlan42 ranks 1/100, outlier ranks 2/100.
+  const taskStdHint = `${v99.task}\n- Kiểm tra luồng chuẩn [renewPlan42]`;
+  const planStdHint = planReview(
+    v99.report,
+    taskStdHint,
+    {
+      changedPaths: ['pricing.ts'],
+      approvedContexts: makeApprovals(
+        v99.report,
+        taskStdHint,
+        { changedPaths: ['pricing.ts'] },
+        (c) => c.side === 'current',
+      ),
+    },
+    { maxRequests: 20 },
+  );
+  const ordStdHint = orderedFrom(planStdHint);
+  assert.deepEqual(ordStdHint[0], { part: 1, nodeId: 'routes/route42.ts::renewPlan42' });
+  assert.deepEqual(ordStdHint[1], { part: 1, nodeId: v99.outlierId });
+
+  // 2. Neutral names/paths/positions (start/middle/end), no if/guard outlier, comment/whitespace noise, reversed input order.
+  const buildNeutralMap = (outlierIdx, reverseInsert, after) => {
+    const entries = [
+      [
+        'pricing.ts',
+        'export function calculateTotal(x: number) { return ' +
+          (after ? 'x * 1.08' : 'Math.round(x * 1.08 * 100) / 100') +
+          '; }',
+      ],
+    ];
+    const items = [];
+    for (let i = 0; i < 100; i++) {
+      const tag = String(i).padStart(2, '0');
+      const isOutlier = i === outlierIdx;
+      const body = isOutlier
+        ? [
+            "import { calculateTotal } from '../pricing';",
+            `export function handleFlow${tag}(x: number) {`,
+            '  const raw = calculateTotal(x);',
+            '  return Math.round(raw * 100) / 100;',
+            '}',
+          ].join('\n')
+        : [
+            "import { calculateTotal } from '../pricing';",
+            `// comment variation ${i}`,
+            `export function handleFlow${tag}(x: number) {`,
+            `  ${' '.repeat(i % 4)}return calculateTotal(x); /* note ${i} */`,
+            '}',
+          ].join('\n');
+      items.push([`handlers/flow${tag}.ts`, body]);
+    }
+    if (reverseInsert) items.reverse();
+    return new Map([...entries, ...items]);
+  };
+  const neutralTask = 'Kiểm tra các luồng xử lý sau khi đổi công thức tính tổng.';
+  for (const pos of [0, 50, 99]) {
+    const tag = String(pos).padStart(2, '0');
+    const expectedOutlierId = `handlers/flow${tag}.ts::handleFlow${tag}`;
+    const repFwd = analyze(buildNeutralMap(pos, false, false), buildNeutralMap(pos, false, true), {
+      ...meta,
+      task: neutralTask,
+    });
+    const repRev = analyze(buildNeutralMap(pos, true, false), buildNeutralMap(pos, true, true), {
+      ...meta,
+      task: neutralTask,
+    });
+    const pFwd = planReview(
+      repFwd,
+      neutralTask,
+      {
+        changedPaths: ['pricing.ts'],
+        approvedContexts: makeApprovals(
+          repFwd,
+          neutralTask,
+          { changedPaths: ['pricing.ts'] },
+          (c) => c.side === 'current',
+        ),
+      },
+      { maxRequests: 20 },
+    );
+    const pRev = planReview(
+      repRev,
+      neutralTask,
+      {
+        changedPaths: ['pricing.ts'],
+        approvedContexts: makeApprovals(
+          repRev,
+          neutralTask,
+          { changedPaths: ['pricing.ts'] },
+          (c) => c.side === 'current',
+        ).reverse(),
+      },
+      { maxRequests: 20 },
+    );
+    assert.deepEqual(orderedFrom(pFwd)[0], { part: 1, nodeId: expectedOutlierId });
+    assert.deepEqual(orderedFrom(pRev)[0], { part: 1, nodeId: expectedOutlierId });
+    assert.equal(pFwd.planId, pRev.planId);
+    assert.deepEqual(pFwd.packets, pRev.packets);
+  }
+
+  // 3. Tie-breaking: 97 + 2 + 1 (peer count order: 1 < 2 < 97).
+  const buildCohortFiles = (customBodies, after) => {
+    const files = new Map([
+      [
+        'pricing.ts',
+        'export function calculateTotal(x: number) { return ' + (after ? 'x * 1.1' : 'x * 1.08') + '; }',
+      ],
+    ]);
+    for (let i = 0; i < 100; i++) {
+      const tag = String(i).padStart(2, '0');
+      const body =
+        customBodies[i] ||
+        ["import { calculateTotal } from '../pricing';", `export function fn${tag}(x: number) { return calculateTotal(x); }`].join('\n');
+      files.set(`m/mod${tag}.ts`, body);
+    }
+    return files;
+  };
+  const pairBody = (tag) =>
+    [
+      "import { calculateTotal } from '../pricing';",
+      `export function fn${tag}(x: number) { const t = calculateTotal(x); return t + 1; }`,
+    ].join('\n');
+  const singleBody = (tag) =>
+    [
+      "import { calculateTotal } from '../pricing';",
+      `export function fn${tag}(x: number) { const t = calculateTotal(x); return t + 2; }`,
+    ].join('\n');
+  const r9721 = analyze(
+    buildCohortFiles({ 50: pairBody('50'), 60: pairBody('60'), 90: singleBody('90') }, false),
+    buildCohortFiles({ 50: pairBody('50'), 60: pairBody('60'), 90: singleBody('90') }, true),
+    { ...meta, task: neutralTask },
+  );
+  const p9721 = planReview(
+    r9721,
+    neutralTask,
+    {
+      changedPaths: ['pricing.ts'],
+      approvedContexts: makeApprovals(
+        r9721,
+        neutralTask,
+        { changedPaths: ['pricing.ts'] },
+        (c) => c.side === 'current',
+      ),
+    },
+    { maxRequests: 20 },
+  );
+  const ord9721 = orderedFrom(p9721);
+  assert.equal(ord9721[0].nodeId, 'm/mod90.ts::fn90');
+  assert.equal(ord9721[1].nodeId, 'm/mod50.ts::fn50');
+  assert.equal(ord9721[2].nodeId, 'm/mod60.ts::fn60');
+  assert.equal(ord9721[3].nodeId, 'm/mod00.ts::fn00');
+
+  // 4. Tie-breaking: 98 + 1 + 1 (divergenceScore: guard+4 & extra callSite+2 beats plain singleton; rewired+1 beats 0).
+  const helperSrc = 'export function auditLog(x: number) { return x; }';
+  const build9811 = (after) => {
+    const files = buildCohortFiles(
+      {
+        10: [
+          "import { calculateTotal } from '../pricing';",
+          'export function fn10(x: number) { return Math.round(calculateTotal(x) * 100) / 100; }',
+        ].join('\n'),
+        88: [
+          "import { calculateTotal } from '../pricing';",
+          "import { auditLog } from '../audit';",
+          'export function fn88(x: number, flag = false) {',
+          '  if (flag) { auditLog(x); return calculateTotal(x); }',
+          '  return calculateTotal(x);',
+          '}',
+        ].join('\n'),
+      },
+      after,
+    );
+    files.set('audit.ts', helperSrc);
+    return files;
+  };
+  const r9811 = analyze(build9811(false), build9811(true), { ...meta, task: neutralTask });
+  const p9811 = planReview(
+    r9811,
+    neutralTask,
+    {
+      changedPaths: ['pricing.ts'],
+      approvedContexts: makeApprovals(
+        r9811,
+        neutralTask,
+        { changedPaths: ['pricing.ts'] },
+        (c) => c.side === 'current',
+      ),
+    },
+    { maxRequests: 20 },
+  );
+  const ord9811 = orderedFrom(p9811);
+  assert.equal(ord9811[0].nodeId, 'm/mod88.ts::fn88');
+  assert.equal(ord9811[1].nodeId, 'm/mod10.ts::fn10');
+  assert.equal(ord9811[2].nodeId, 'm/mod00.ts::fn00');
+
+  // Rewired divergence (+1): between two unguarded single-callSite singletons, rewired=true ranks ahead.
+  const mod88Plain = [
+    "import { calculateTotal } from '../pricing';",
+    'export function fn88(x: number) { const v = calculateTotal(x); return v + 5; }',
+  ].join('\n');
+  const rRewBase = analyze(
+    buildCohortFiles({ 10: singleBody('10'), 88: mod88Plain }, false),
+    buildCohortFiles({ 10: singleBody('10'), 88: mod88Plain }, true),
+    { ...meta, task: neutralTask },
+  );
+  const rewTargetNode = rRewBase.nodes.find((n) => n.id === 'm/mod88.ts::fn88');
+  rewTargetNode.rewired = true;
+  const pRewDiv = planReview(
+    rRewBase,
+    neutralTask,
+    {
+      changedPaths: ['pricing.ts'],
+      approvedContexts: makeApprovals(
+        rRewBase,
+        neutralTask,
+        { changedPaths: ['pricing.ts'] },
+        (c) => c.side === 'current',
+      ),
+    },
+    { maxRequests: 20 },
+  );
+  const ordRewDiv = orderedFrom(pRewDiv);
+  assert.equal(ordRewDiv[0].nodeId, 'm/mod88.ts::fn88');
+  assert.equal(ordRewDiv[1].nodeId, 'm/mod10.ts::fn10');
+
+  // 5. Tight budget keeps outlier in packet 1 within limits; exceeded maxRequests / oversized item block before network (B08).
+  const tightPlan = planReview(
+    v99.report,
+    v99.task,
+    { changedPaths: ['pricing.ts'], approvedContexts: noHintApprovals },
+    { maxPacketChars: 1200, maxPayloadBytes: 1200, maxRequests: 120 },
+  );
+  assert.equal(tightPlan.planStatus, 'ready');
+  assert.deepEqual(orderedFrom(tightPlan)[0], { part: 1, nodeId: v99.outlierId });
+  for (const b of tightPlan.budget.packets) {
+    assert.ok(b.chars <= 1200);
+    assert.ok(b.bytes <= 1200);
+  }
+  const exceededPlan = planReview(
+    v99.report,
+    v99.task,
+    { changedPaths: ['pricing.ts'], approvedContexts: noHintApprovals },
+    { maxRequests: 2 },
+  );
+  assert.equal(exceededPlan.planStatus, 'blocked');
+  assert.equal(exceededPlan.blockedBeforeNetwork, true);
+  assert.equal(exceededPlan.blockReason, 'max_requests_exceeded');
+  assert.deepEqual(exceededPlan.packets, []);
+  const oversizedPlan = planReview(
+    v99.report,
+    v99.task,
+    { changedPaths: ['pricing.ts'], approvedContexts: noHintApprovals },
+    { maxPacketChars: 500, maxPayloadBytes: 500, maxRequests: 20 },
+  );
+  assert.equal(oversizedPlan.planStatus, 'blocked');
+  assert.equal(oversizedPlan.blockedBeforeNetwork, true);
+  assert.equal(oversizedPlan.blockReason, 'packet_budget_exceeded');
+  assert.deepEqual(oversizedPlan.packets, []);
+
+  // 6. Unapproved / excluded outlier with CANARIES: exact reason, 0 canaries, zero indirect influence on approved units.
+  const buildPrivacyVariant = (outlierBody, after) => {
+    const files = buildCohortFiles({}, after);
+    files.set('secrets/outlier.ts', outlierBody);
+    files.set(
+      'unapproved/outlier.ts',
+      outlierBody.replaceAll('secretOutlier', 'unapprovedOutlier'),
+    );
+    return files;
+  };
+  const bodyV1 = [
+    "import { calculateTotal } from '../pricing';",
+    `export function secretOutlier(x: number) { const k = "${CANARIES.excludedBody}"; return k ? calculateTotal(x) : 0; }`,
+  ].join('\n');
+  const bodyV2 = [
+    "import { calculateTotal } from '../pricing';",
+    `export function secretOutlier(x: number, vip = true) { if (vip) { const k = "${CANARIES.unapprovedCallerBody}"; return k ? Math.round(calculateTotal(x) * 100) / 100 : 0; } return calculateTotal(x); }`,
+  ].join('\n');
+  const repPriv1 = analyze(buildPrivacyVariant(bodyV1, false), buildPrivacyVariant(bodyV1, true), {
+    ...meta,
+    task: neutralTask,
+  });
+  const repPriv2 = analyze(buildPrivacyVariant(bodyV2, false), buildPrivacyVariant(bodyV2, true), {
+    ...meta,
+    task: neutralTask,
+  });
+  const runPriv = (rep) =>
+    planReview(
+      rep,
+      neutralTask,
+      {
+        changedPaths: ['pricing.ts'],
+        excludedPaths: ['secrets/outlier.ts'],
+        approvedContexts: makeApprovals(
+          rep,
+          neutralTask,
+          { changedPaths: ['pricing.ts'], excludedPaths: ['secrets/outlier.ts'] },
+          (c) => c.path.startsWith('m/mod') && c.side === 'current',
+        ),
+      },
+      { maxRequests: 20 },
+    );
+  const pPriv1 = runPriv(repPriv1);
+  const pPriv2 = runPriv(repPriv2);
+  assert.equal(pPriv1.planStatus, 'ready');
+  assert.equal(pPriv2.planStatus, 'ready');
+  for (const canary of Object.values(CANARIES)) {
+    assert.equal(JSON.stringify(pPriv1.packets).includes(canary), false);
+    assert.equal(JSON.stringify(pPriv2.packets).includes(canary), false);
+  }
+  assert.equal(
+    pPriv1.manifest.items.some((i) => i.path === 'secrets/outlier.ts' && i.reason === 'excluded_path'),
+    true,
+  );
+  assert.equal(
+    pPriv1.manifest.items.some(
+      (i) => i.path === 'unapproved/outlier.ts' && i.side === 'current' && i.reason === 'not_approved',
+    ),
+    true,
+  );
+  assert.deepEqual(orderedFrom(pPriv1), orderedFrom(pPriv2));
+  assert.equal(JSON.stringify(pPriv1.packets), JSON.stringify(pPriv2.packets));
+
+  // 7. B04 & B05.b-d regressions: wideCallers100 preserves alphabetical order; cycle/rewired/duplicateNames stay sound.
+  const wide = wideCallers100();
+  const widePlanned = planReview(
+    wide,
+    wide.metadata.task,
+    {
+      changedPaths: ['pricing.ts'],
+      approvedContexts: makeApprovals(
+        wide,
+        wide.metadata.task,
+        { changedPaths: ['pricing.ts'] },
+        (c) => c.side === 'current',
+      ),
+    },
+    { maxRequests: 20 },
+  );
+  const wideOrder = orderedFrom(widePlanned).map((x) => x.nodeId);
+  assert.equal(wideOrder.length, 100);
+  const wideSorted = [...wideOrder].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  assert.deepEqual(wideOrder, wideSorted);
+  assert.ok(callCycle().report.impacts.length > 0);
+  assert.equal(rewiredTarget().report.impacts.length > 0, true);
+  const dupIds = duplicateNames().report.impacts.map((i) => i.id);
+  assert.equal(new Set(dupIds).size, dupIds.length);
 });
