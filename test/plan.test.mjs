@@ -803,7 +803,7 @@ test('B06 & B07 · deterministic order-invariant packing, splitting, crossPacket
   assert.deepEqual(hugeBlocked.packets, []);
 });
 
-test('B08 · Phase 1 omissions stay immutable when 6 > 5 maxRequests blocks only Phase-1-passed items', () => {
+test('B08 · B08.a blocks primary > maxRequests and B08.b trims auxiliary context while keeping Phase 1 omissions immutable', () => {
   const mkFiles = (mult) => {
     const files = new Map([
       ['a.ts', `export function calcA(x: number) { return x * ${mult}; }`],
@@ -860,7 +860,6 @@ test('B08 · Phase 1 omissions stay immutable when 6 > 5 maxRequests blocks only
     { changedPaths: ['a.ts', 'b.ts'] },
     (c) => (c.path === 'b.ts' || c.path === 'callerB.ts') && c.side === 'current',
   );
-  // Also include a dangling approval for unapproved/remaining old side or none for c1..c8 old sides (not_approved).
   const approvals = [...validC1ToC6, ...missingTvC7, ...staleTvC8, ...staleOutsideB];
 
   // Tight packet budget so a.ts + c1 share packet 1 and c2..c6 each take a packet (exact 6 > 5).
@@ -876,11 +875,12 @@ test('B08 · Phase 1 omissions stay immutable when 6 > 5 maxRequests blocks only
     { ...tightLimits5, maxRequests: 20 },
   );
   assert.equal(probe.planStatus, 'ready');
+  assert.equal(probe.limits.primaryRequests, 1);
   const reqCount = probe.summary.requests.required;
   assert.equal(reqCount, 6);
 
-  // Set maxRequests to 5 (6 > 5).
-  const blockedPlan = planReview(
+  // B08.b: primary fits (1 <= 5), auxiliary causes 6 > 5 -> keep 100% primary + longest prefix (c1..c5), trim c6.
+  const trimmedPlan = planReview(
     report,
     taskA,
     {
@@ -891,43 +891,116 @@ test('B08 · Phase 1 omissions stay immutable when 6 > 5 maxRequests blocks only
     tightLimits5,
   );
 
-  assert.equal(blockedPlan.planStatus, 'blocked');
-  assert.equal(blockedPlan.blockedBeforeNetwork, true);
-  assert.equal(blockedPlan.blockReason, 'max_requests_exceeded');
-  assert.deepEqual(blockedPlan.packets, []);
-  assert.equal(blockedPlan.summary.requests.required, reqCount);
-  assert.equal(blockedPlan.summary.requests.planned, 0);
-  assertSummaryInvariants(blockedPlan);
+  assert.equal(trimmedPlan.planStatus, 'ready');
+  assert.equal(trimmedPlan.blockedBeforeNetwork, false);
+  assert.equal(trimmedPlan.blockReason, null);
+  assert.equal(trimmedPlan.limits.primaryRequests, 1);
+  assert.equal(trimmedPlan.limits.requiredRequests, 6);
+  assert.equal(trimmedPlan.limits.plannedRequests, 5);
+  assert.equal(trimmedPlan.packets.length, 5);
+  assert.equal(trimmedPlan.summary.requests.required, 6);
+  assert.equal(trimmedPlan.summary.requests.planned, 5);
+  assert.equal(trimmedPlan.summary.requests.byDeliveryStatus.not_sent, 5);
+  assertSummaryInvariants(trimmedPlan);
 
-  // Only the 6 Phase-1-passed snippets became blocked (budget_exceeded).
-  assert.equal(blockedPlan.summary.snippets.blocked, 6);
-  assert.deepEqual(blockedPlan.summary.snippets.blockedByReason, { budget_exceeded: 6 });
+  // Verify every primary changed file line appears exactly once per side in final packets.
+  const primaryInPkts = trimmedPlan.packets.flatMap((p) => p.files.filter((f) => f.path === 'a.ts'));
+  const oldLines = primaryInPkts.flatMap((f) => f.old);
+  const curLines = primaryInPkts.flatMap((f) => f.current);
+  assert.deepEqual(oldLines, [[1, 'export function calcA(x: number) { return x * 1.08; }']]);
+  assert.deepEqual(curLines, [[1, 'export function calcA(x: number) { return x * 1.10; }']]);
+
+  // Verify longest priority prefix c1..c5 is kept and only c6 is blocked (budget_exceeded).
+  const keptCtxPaths = trimmedPlan.packets.flatMap((p) => p.context.map((c) => c.path));
+  assert.deepEqual(keptCtxPaths, ['c1.ts', 'c2.ts', 'c3.ts', 'c4.ts', 'c5.ts']);
+  assert.equal(trimmedPlan.summary.snippets.planned, 5);
+  assert.equal(trimmedPlan.summary.snippets.blocked, 1);
+  assert.deepEqual(trimmedPlan.summary.snippets.blockedByReason, { budget_exceeded: 1 });
+  const c6Cur = trimmedPlan.manifest.items.find((i) => i.path === 'c6.ts' && i.side === 'current');
+  assert.equal(c6Cur.planStatus, 'blocked');
+  assert.equal(c6Cur.reason, 'budget_exceeded');
+  assert.deepEqual(c6Cur.packetParts, []);
+
+  // Re-measured budget/tokenEstimate match finalPackets exactly.
+  const expectedChars = trimmedPlan.packets.reduce((s, p) => s + JSON.stringify(p).length, 0);
+  const expectedBytes = trimmedPlan.packets.reduce((s, p) => s + Buffer.byteLength(JSON.stringify(p), 'utf8'), 0);
+  assert.equal(trimmedPlan.budget.totalChars, expectedChars);
+  assert.equal(trimmedPlan.budget.totalBytes, expectedBytes);
+  assert.equal(trimmedPlan.budget.packets.length, 5);
+  assert.ok(trimmedPlan.budget.totalChars < probe.budget.totalChars);
+  assert.ok(trimmedPlan.limits.tokenEstimate.estimatedInputTokens < probe.limits.tokenEstimate.estimatedInputTokens);
+  assert.equal(
+    trimmedPlan.manifest.crossPacketDependencies.some(
+      (d) => d.fromNodeId && d.fromNodeId.startsWith('c6.ts::'),
+    ),
+    false,
+  );
 
   // Phase 1 omissions retain their exact original reasons.
-  const c7Cur = blockedPlan.manifest.items.find((i) => i.path === 'c7.ts' && i.side === 'current');
-  const c8Cur = blockedPlan.manifest.items.find((i) => i.path === 'c8.ts' && i.side === 'current');
-  const bCur = blockedPlan.manifest.items.find((i) => i.path === 'b.ts' && i.side === 'current');
-  const callerBCur = blockedPlan.manifest.items.find((i) => i.path === 'callerB.ts' && i.side === 'current');
-  const secExcl = blockedPlan.manifest.items.find((i) => i.path === 'secrets/sec.ts');
+  const assertPhase1Omissions = (plan) => {
+    const c7Cur = plan.manifest.items.find((i) => i.path === 'c7.ts' && i.side === 'current');
+    const c8Cur = plan.manifest.items.find((i) => i.path === 'c8.ts' && i.side === 'current');
+    const bCur = plan.manifest.items.find((i) => i.path === 'b.ts' && i.side === 'current');
+    const callerBCur = plan.manifest.items.find((i) => i.path === 'callerB.ts' && i.side === 'current');
+    const secExcl = plan.manifest.items.find((i) => i.path === 'secrets/sec.ts');
+    assert.equal(c7Cur.planStatus, 'omitted');
+    assert.equal(c7Cur.reason, 'not_approved');
+    assert.equal(c7Cur.approvalDetail, 'approval_task_version_missing');
+    assert.equal(c8Cur.planStatus, 'omitted');
+    assert.equal(c8Cur.reason, 'not_approved');
+    assert.equal(c8Cur.approvalDetail, 'approval_task_version_mismatch');
+    assert.equal(bCur.planStatus, 'omitted');
+    assert.equal(bCur.reason, 'outside_selection');
+    assert.equal(callerBCur.planStatus, 'omitted');
+    assert.equal(callerBCur.reason, 'outside_selection');
+    assert.equal(secExcl.planStatus, 'omitted');
+    assert.equal(secExcl.reason, 'excluded_path');
+  };
+  assertPhase1Omissions(trimmedPlan);
 
-  assert.equal(c7Cur.planStatus, 'omitted');
-  assert.equal(c7Cur.reason, 'not_approved');
-  assert.equal(c7Cur.approvalDetail, 'approval_task_version_missing');
+  // B08.a: 6 primary files > 5 maxRequests -> blocks whole plan before network, preserves Phase 1 omissions.
+  const b08aBase = mkFiles('1.08');
+  const b08aHead = mkFiles('1.10');
+  const primary6Paths = ['c1.ts', 'c2.ts', 'c3.ts', 'c4.ts', 'c5.ts', 'c6.ts'];
+  for (const p of primary6Paths) {
+    b08aHead.set(p, b08aBase.get(p).replace('calcA(x) : 0', 'calcA(x) + 1 : 0'));
+  }
+  b08aHead.set('secrets/sec.ts', b08aBase.get('secrets/sec.ts').replace('calcA(x);', 'calcA(x) + 1;'));
+  const b08aReport = analyze(b08aBase, b08aHead, { ...meta, task: taskA });
+  const b08aBlocked = planReview(
+    b08aReport,
+    taskA,
+    {
+      changedPaths: primary6Paths,
+      excludedPaths: ['secrets/sec.ts'],
+      approvedContexts: approvals,
+    },
+    tightLimits5,
+  );
+  assert.equal(b08aBlocked.planStatus, 'blocked');
+  assert.equal(b08aBlocked.blockedBeforeNetwork, true);
+  assert.equal(b08aBlocked.blockReason, 'max_requests_exceeded');
+  assert.deepEqual(b08aBlocked.packets, []);
+  assert.equal(b08aBlocked.limits.primaryRequests, 6);
+  assert.equal(b08aBlocked.limits.requiredRequests, 6);
+  assert.equal(b08aBlocked.limits.plannedRequests, 0);
+  assert.equal(b08aBlocked.summary.requests.required, 6);
+  assert.equal(b08aBlocked.summary.requests.planned, 0);
+  assert.equal(
+    b08aBlocked.manifest.files.filter((f) => f.planStatus === 'blocked' && f.reason === 'budget_exceeded').length,
+    6,
+  );
+  assert.equal(
+    b08aBlocked.manifest.files.find((f) => f.path === 'secrets/sec.ts').planStatus,
+    'omitted',
+  );
+  assert.equal(
+    b08aBlocked.manifest.files.find((f) => f.path === 'secrets/sec.ts').reason,
+    'excluded_path',
+  );
+  assertSummaryInvariants(b08aBlocked);
 
-  assert.equal(c8Cur.planStatus, 'omitted');
-  assert.equal(c8Cur.reason, 'not_approved');
-  assert.equal(c8Cur.approvalDetail, 'approval_task_version_mismatch');
-
-  assert.equal(bCur.planStatus, 'omitted');
-  assert.equal(bCur.reason, 'outside_selection');
-
-  assert.equal(callerBCur.planStatus, 'omitted');
-  assert.equal(callerBCur.reason, 'outside_selection');
-
-  assert.equal(secExcl.planStatus, 'omitted');
-  assert.equal(secExcl.reason, 'excluded_path');
-
-  // Increasing maxRequests to reqCount unlocks ONLY the 6 blocked items; Phase 1 omitted items stay omitted.
+  // Increasing maxRequests to reqCount unlocks ONLY blocked items; Phase 1 omitted items stay omitted.
   const unblockedPlan = planReview(
     report,
     taskA,
@@ -943,12 +1016,251 @@ test('B08 · Phase 1 omissions stay immutable when 6 > 5 maxRequests blocks only
   assert.equal(unblockedPlan.packets.length, reqCount);
   assert.equal(unblockedPlan.summary.snippets.planned, 6);
   assert.equal(unblockedPlan.summary.snippets.blocked, 0);
-  assert.equal(unblockedPlan.summary.snippets.omitted, blockedPlan.summary.snippets.omitted);
+  assert.equal(unblockedPlan.summary.snippets.omitted, trimmedPlan.summary.snippets.omitted);
   assert.deepEqual(
     unblockedPlan.summary.snippets.omittedByReason,
-    blockedPlan.summary.snippets.omittedByReason,
+    trimmedPlan.summary.snippets.omittedByReason,
   );
+  assertPhase1Omissions(unblockedPlan);
   assertSummaryInvariants(unblockedPlan);
+});
+
+test('B08.b · exact threshold, zero-context-fit, mixed entry planned+blocked, B07 hard block, and planId invalidation', () => {
+  // 1. Exact threshold (5 === 5) keeps all 5 packets with 0 trimmed items vs over threshold (6 > 5 -> trims 1).
+  const threshBase = new Map([['pricing.ts', 'export function calc(x: number) { return x * 1.08; }\n']]);
+  const threshHead = new Map([['pricing.ts', 'export function calc(x: number) { return x * 1.10; }\n']]);
+  for (let i = 1; i <= 5; i++) {
+    threshBase.set(
+      `c${i}.ts`,
+      `import { calc } from './pricing';\nexport function call${i}(x: number) { const p = "${'t'.repeat(200)}"; return p ? calc(x) : ${i}; }\n`,
+    );
+    threshHead.set(`c${i}.ts`, threshBase.get(`c${i}.ts`));
+  }
+  const threshTask = 'Kiểm tra đúng ngưỡng 5/5 và vượt ngưỡng 6/5.';
+  const threshReport = analyze(threshBase, threshHead, { ...meta, task: threshTask });
+  const threshApprovals = makeApprovals(
+    threshReport,
+    threshTask,
+    { changedPaths: ['pricing.ts'] },
+    (c) => c.side === 'current',
+  );
+  const threshLimits = { maxPacketChars: 1200, maxPayloadBytes: 1200, maxRequests: 5 };
+  const exact5 = planReview(
+    threshReport,
+    threshTask,
+    { changedPaths: ['pricing.ts'], approvedContexts: threshApprovals },
+    threshLimits,
+  );
+  assert.equal(exact5.planStatus, 'ready');
+  assert.equal(exact5.limits.requiredRequests, 5);
+  assert.equal(exact5.limits.plannedRequests, 5);
+  assert.equal(exact5.summary.snippets.planned, 5);
+  assert.equal(exact5.summary.snippets.blocked, 0);
+  assertSummaryInvariants(exact5);
+
+  const rp = roundingPair();
+  const multiSpanBase = new Map([
+    ['pricing.ts', 'export function calc(x: number) { return x * 1.08; }\n'],
+    [
+      'billing.ts',
+      [
+        "import { calc } from './pricing';",
+        'export function renewPlan(x: number) {',
+        '  const a = calc(x);',
+        '  const b = a + 1;',
+        '  const c = b + 2;',
+        `  const pad = "${'p'.repeat(300)}";`,
+        '  return pad ? c : 0;',
+        '}',
+      ].join('\n'),
+    ],
+  ]);
+  const multiSpanHead = new Map(multiSpanBase);
+  multiSpanHead.set('pricing.ts', 'export function calc(x: number) { return x * 1.10; }\n');
+  const task = 'Kiểm tra hai span của cùng entry.';
+  const mixedReport = analyze(multiSpanBase, multiSpanHead, { ...meta, task });
+  const node = mixedReport.nodes.find((n) => n.id === 'billing.ts::renewPlan');
+  const span1 = { startLine: 2, endLine: 4, startCol: null, endCol: null, excerptMode: 'span_lines' };
+  const span2 = { startLine: 5, endLine: 8, startCol: null, endCol: null, excerptMode: 'span_lines' };
+  const ext1 = extractSpanSource(node, 'current', span1);
+  const ext2 = extractSpanSource(node, 'current', span2);
+  assert.equal(ext1.ok && ext2.ok, true);
+  const tv = computeTaskVersion(task);
+  const mixedSel = {
+    changedPaths: ['pricing.ts'],
+    requestedSpans: [
+      { nodeId: node.id, side: 'current', span: span1 },
+      { nodeId: node.id, side: 'current', span: span2 },
+    ],
+    approvedContexts: [
+      {
+        id: `${node.id}#current:L2-L4`,
+        nodeId: node.id,
+        path: node.path,
+        side: 'current',
+        span: ext1.span,
+        sourceVersion: meta.headSha,
+        contentHash: ext1.contentHash,
+        taskVersion: tv,
+      },
+      {
+        id: `${node.id}#current:L5-L8`,
+        nodeId: node.id,
+        path: node.path,
+        side: 'current',
+        span: ext2.span,
+        sourceVersion: meta.headSha,
+        contentHash: ext2.contentHash,
+        taskVersion: tv,
+      },
+    ],
+  };
+
+  // Same entryId has both a kept span (L2-L4) and a trimmed span (L5-L8).
+  const span1Size = JSON.stringify(
+    planReview(mixedReport, task, {
+      ...mixedSel,
+      requestedSpans: [mixedSel.requestedSpans[0]],
+      approvedContexts: [mixedSel.approvedContexts[0]],
+    }).packets[0],
+  ).length;
+  const span2Size = JSON.stringify(
+    planReview(mixedReport, task, {
+      ...mixedSel,
+      requestedSpans: [mixedSel.requestedSpans[1]],
+      approvedContexts: [mixedSel.approvedContexts[1]],
+    }).packets[0],
+  ).length;
+  const onePktLimit = {
+    maxPacketChars: Math.max(span1Size, span2Size) + 40,
+    maxPayloadBytes: Math.max(span1Size, span2Size) + 200,
+    maxRequests: 1,
+  };
+  const mixedProbe = planReview(mixedReport, task, mixedSel, { ...onePktLimit, maxRequests: 5 });
+  assert.equal(mixedProbe.planStatus, 'ready');
+  assert.equal(mixedProbe.limits.primaryRequests, 1);
+  assert.equal(mixedProbe.limits.requiredRequests, 2);
+
+  const mixedTrimmed = planReview(mixedReport, task, mixedSel, onePktLimit);
+  assert.equal(mixedTrimmed.planStatus, 'ready');
+  assert.equal(mixedTrimmed.limits.plannedRequests, 1);
+  assert.equal(mixedTrimmed.limits.requiredRequests, 2);
+  assertSummaryInvariants(mixedTrimmed);
+  const entryRec = mixedTrimmed.manifest.entries.find((e) => e.entryId === node.id);
+  assert.equal(entryRec.planStatus, 'planned');
+  assert.deepEqual(entryRec.plannedSnippets, [`${node.id}#current:L2-L4`]);
+  assert.deepEqual(entryRec.blockedSnippets, [
+    { snippetId: `${node.id}#current:L5-L8`, reason: 'budget_exceeded' },
+  ]);
+  assert.deepEqual(mixedTrimmed.summary.entries.product, {
+    discovered: 1,
+    planned: 1,
+    omitted: 0,
+    blocked: 0,
+  });
+  assert.equal(mixedTrimmed.summary.snippets.planned, 1);
+  assert.equal(mixedTrimmed.summary.snippets.blocked, 1);
+  assert.deepEqual(mixedTrimmed.summary.snippets.blockedByReason, { budget_exceeded: 1 });
+
+  // 2. Zero auxiliary context fits (bestK === 0): primary fills maxRequests exactly, all approved contexts blocked.
+  const zeroBase = new Map([
+    [
+      'pricing.ts',
+      `export function calc(x: number) {\n  // ${'p'.repeat(240)}\n  return x * 1.08;\n}\n`,
+    ],
+    [
+      'billing.ts',
+      "import { calc } from './pricing';\nexport function renewPlan(x: number) {\n  return calc(x);\n}\n",
+    ],
+  ]);
+  const zeroHead = new Map(zeroBase);
+  zeroHead.set(
+    'pricing.ts',
+    `export function calc(x: number) {\n  // ${'p'.repeat(240)}\n  return x * 1.10;\n}\n`,
+  );
+  const zeroReport = analyze(zeroBase, zeroHead, { ...meta, task });
+  const primaryOnlySize = JSON.stringify(
+    planReview(zeroReport, task, { changedPaths: ['pricing.ts'] }).packets[0],
+  ).length;
+  const zeroCtxSel = {
+    changedPaths: ['pricing.ts'],
+    approvedContexts: makeApprovals(
+      zeroReport,
+      task,
+      { changedPaths: ['pricing.ts'] },
+      (c) => c.nodeId === 'billing.ts::renewPlan' && c.side === 'current',
+    ),
+  };
+  const zeroCtxPlan = planReview(zeroReport, task, zeroCtxSel, {
+    maxPacketChars: primaryOnlySize + 40,
+    maxPayloadBytes: primaryOnlySize + 200,
+    maxRequests: 1,
+  });
+  assert.equal(zeroCtxPlan.planStatus, 'ready');
+  assert.equal(zeroCtxPlan.limits.primaryRequests, 1);
+  assert.equal(zeroCtxPlan.limits.requiredRequests, 2);
+  assert.equal(zeroCtxPlan.packets.length, 1);
+  assert.equal(zeroCtxPlan.packets[0].context.length, 0);
+  assert.equal(zeroCtxPlan.summary.snippets.planned, 0);
+  assert.equal(zeroCtxPlan.summary.snippets.blocked, 1);
+  assert.deepEqual(zeroCtxPlan.summary.snippets.blockedByReason, { budget_exceeded: 1 });
+  assert.equal(zeroCtxPlan.packets[0].files[0].old.length, zeroReport.files[0].old.trimEnd().split('\n').length);
+  assert.equal(zeroCtxPlan.packets[0].files[0].current.length, zeroReport.files[0].current.trimEnd().split('\n').length);
+  assertSummaryInvariants(zeroCtxPlan);
+
+  // 3. B07 hard block: unsplittable oversized line in approved context MUST block (never trimmed away).
+  const hugeCtxBase = new Map([
+    ['pricing.ts', 'export function calc(x: number) { return x * 1.08; }\n'],
+    [
+      'hugeCaller.ts',
+      `import { calc } from './pricing';\nexport function callHuge(x: number) { return "${'z'.repeat(2500)}" ? calc(x) : 0; }\n`,
+    ],
+  ]);
+  const hugeCtxHead = new Map(hugeCtxBase);
+  hugeCtxHead.set('pricing.ts', 'export function calc(x: number) { return x * 1.10; }\n');
+  const hugeCtxReport = analyze(hugeCtxBase, hugeCtxHead, { ...meta, task });
+  const hugeCtxPlan = planReview(
+    hugeCtxReport,
+    task,
+    {
+      changedPaths: ['pricing.ts'],
+      approvedContexts: makeApprovals(
+        hugeCtxReport,
+        task,
+        { changedPaths: ['pricing.ts'] },
+        (c) => c.path === 'hugeCaller.ts' && c.side === 'current',
+      ),
+    },
+    { maxPacketChars: 1000, maxPayloadBytes: 1000, maxRequests: 5 },
+  );
+  assert.equal(hugeCtxPlan.planStatus, 'blocked');
+  assert.equal(hugeCtxPlan.blockedBeforeNetwork, true);
+  assert.equal(hugeCtxPlan.blockReason, 'packet_budget_exceeded');
+  assert.deepEqual(hugeCtxPlan.packets, []);
+  assert.equal(hugeCtxPlan.limits.primaryRequests, 1);
+
+  // 4. PlanId invalidation on budget change, B08.b trimming, and revoking planned or blocked snippet.
+  const revBlockedPlan = planReview(
+    mixedReport,
+    task,
+    {
+      ...mixedSel,
+      approvedContexts: [mixedSel.approvedContexts[0]],
+    },
+    onePktLimit,
+  );
+  assert.notEqual(mixedTrimmed.planId, mixedProbe.planId);
+  assert.notEqual(mixedTrimmed.planId, revBlockedPlan.planId);
+  const revPlannedPlan = planReview(
+    mixedReport,
+    task,
+    {
+      ...mixedSel,
+      approvedContexts: [mixedSel.approvedContexts[1]],
+    },
+    onePktLimit,
+  );
+  assert.notEqual(mixedTrimmed.planId, revPlannedPlan.planId);
 });
 
 test('B09 · zero network calls (fetch spy) and static isolation from providers/http', () => {
@@ -1619,16 +1931,24 @@ test('B05.a · outlier cohort ranking prioritizes distinct flow without task hin
     assert.ok(b.chars <= 1200);
     assert.ok(b.bytes <= 1200);
   }
+  // B08.b: primary fits (1 <= 2), auxiliary overflows -> keeps primary + longest priority prefix starting with outlierId.
   const exceededPlan = planReview(
     v99.report,
     v99.task,
     { changedPaths: ['pricing.ts'], approvedContexts: noHintApprovals },
     { maxRequests: 2 },
   );
-  assert.equal(exceededPlan.planStatus, 'blocked');
-  assert.equal(exceededPlan.blockedBeforeNetwork, true);
-  assert.equal(exceededPlan.blockReason, 'max_requests_exceeded');
-  assert.deepEqual(exceededPlan.packets, []);
+  assert.equal(exceededPlan.planStatus, 'ready');
+  assert.equal(exceededPlan.blockedBeforeNetwork, false);
+  assert.equal(exceededPlan.limits.primaryRequests, 1);
+  assert.ok(exceededPlan.limits.requiredRequests > 2);
+  assert.equal(exceededPlan.packets.length, 2);
+  const keptOutlierOrd = orderedFrom(exceededPlan);
+  assert.equal(keptOutlierOrd[0].nodeId, v99.outlierId);
+  assert.equal(keptOutlierOrd[0].part, 1);
+  assert.ok(exceededPlan.summary.snippets.blocked > 0);
+  assert.deepEqual(Object.keys(exceededPlan.summary.snippets.blockedByReason), ['budget_exceeded']);
+  assertSummaryInvariants(exceededPlan);
   const oversizedPlan = planReview(
     v99.report,
     v99.task,

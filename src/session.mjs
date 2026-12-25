@@ -78,6 +78,7 @@ const KNOWN_INTERNAL_ERROR_CODES = new Set([
   'incomplete_response',
   'payload_too_large',
   'packet_budget_exceeded',
+  'max_requests_exceeded',
   'transport_required',
   'invalid_json',
   'invalid_schema',

@@ -2034,3 +2034,99 @@ test('DF-509 allowlist · custom err.code holding excluded filename or symbol wi
     assert.equal(sanitizedV.ai.sentDisclosure[1].errorCode, vc);
   }
 });
+
+test('DF-513 B08.b · portable/importSession round-trip preserves partial-scope planId, manifest, and mixed entry', async () => {
+  const baseFiles = new Map([
+    ['pricing.ts', 'export function calc(x: number) { return x * 1.08; }\n'],
+    [
+      'caller.ts',
+      [
+        "import { calc } from './pricing';",
+        'export function run(x: number) {',
+        '  const a = calc(x);',
+        '  const b = a + 1;',
+        '  const c = b + 2;',
+        `  const pad = "${'p'.repeat(240)}";`,
+        '  return pad ? c : 0;',
+        '}',
+      ].join('\n'),
+    ],
+  ]);
+  const headFiles = new Map(baseFiles);
+  headFiles.set('pricing.ts', 'export function calc(x: number) { return x * 1.10; }\n');
+  const task = 'Kiểm tra round-trip B08.b.';
+  const report = analyze(baseFiles, headFiles, { ...meta, task });
+  const node = report.nodes.find((n) => n.id === 'caller.ts::run');
+  const tv = computeTaskVersion(task);
+  const { extractSpanSource } = await import('../src/context.mjs');
+  const span1 = { startLine: 2, endLine: 4, startCol: null, endCol: null, excerptMode: 'span_lines' };
+  const span2 = { startLine: 5, endLine: 8, startCol: null, endCol: null, excerptMode: 'span_lines' };
+  const ext1 = extractSpanSource(node, 'current', span1);
+  const ext2 = extractSpanSource(node, 'current', span2);
+  const selection = {
+    changedPaths: ['pricing.ts'],
+    requestedSpans: [
+      { nodeId: node.id, side: 'current', span: span1 },
+      { nodeId: node.id, side: 'current', span: span2 },
+    ],
+    approvedContexts: [
+      {
+        id: `${node.id}#current:L2-L4`,
+        nodeId: node.id,
+        path: node.path,
+        side: 'current',
+        span: ext1.span,
+        sourceVersion: meta.headSha,
+        contentHash: ext1.contentHash,
+        taskVersion: tv,
+      },
+      {
+        id: `${node.id}#current:L5-L8`,
+        nodeId: node.id,
+        path: node.path,
+        side: 'current',
+        span: ext2.span,
+        sourceVersion: meta.headSha,
+        contentHash: ext2.contentHash,
+        taskVersion: tv,
+      },
+    ],
+  };
+  const limits = { maxPacketChars: 900, maxPayloadBytes: 900, maxRequests: 1 };
+  const plan = planReview(report, task, selection, limits);
+  assert.equal(plan.planStatus, 'ready');
+  assert.equal(plan.limits.plannedRequests, 1);
+  assert.equal(plan.limits.requiredRequests, 2);
+  assert.equal(plan.summary.snippets.planned, 1);
+  assert.equal(plan.summary.snippets.blocked, 1);
+
+  const { runPlannedReview } = await import('../src/run-core.mjs');
+  const ai = await runPlannedReview({
+    report,
+    task,
+    selection,
+    limits,
+    expectedPlanId: plan.planId,
+    expectedExecutionKey: makeExecutionKey(plan.planId, 'openai', 'gpt-5.4-mini'),
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    transport: async (_p, _m, pkt) => makeReplyForPkt(pkt, { planId: plan.planId, part: pkt.part }),
+  });
+  assert.equal(ai.runStatus, 'completed');
+  assert.equal(ai.hasPartialScope, true);
+  assert.equal(ai.complete, false);
+
+  const { review, rows } = reviewed(report);
+  replaceAI(review, ai, report);
+  const exported = JSON.parse(JSON.stringify(portable(report, review, assess(report, rows, review), false)));
+  const imported = importSession(exported);
+  assert.equal(imported.mode, 'verified');
+  assert.equal(imported.review.confirm, false);
+  assert.equal(imported.review.ai.planId, plan.planId);
+  assert.equal(imported.review.ai.hasPartialScope, true);
+  assert.equal(imported.review.ai.complete, false);
+  assert.deepEqual(
+    imported.review.ai.manifest.items.map((i) => [i.id, i.planStatus, i.reason ?? null]),
+    plan.manifest.items.map((i) => [i.id, i.planStatus, i.reason ?? null]),
+  );
+});

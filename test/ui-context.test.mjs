@@ -1650,3 +1650,86 @@ test('DF-511 BB-3 · 4-tier flow status reasons, in-place revocation cache inval
     globalThis.fetch = originalFetch;
   }
 });
+
+test('DF-513 B08.a/b · UI narrowing banner without excluded leak, partial-scope trimmed banner, and confirmation invalidation', async () => {
+  const baseFiles = new Map([
+    ['pricing.ts', 'export function calc(x: number) { return x * 1.08; }\n'],
+    ['secrets/hidden.ts', `import { calc } from './pricing';\nexport function hidden(x: number) { return calc(x); }\n`],
+  ]);
+  const headFiles = new Map([
+    ['pricing.ts', 'export function calc(x: number) { return x * 1.10; }\n'],
+    ['secrets/hidden.ts', `import { calc } from './pricing';\nexport function hidden(x: number) { return calc(x) + 1; }\n`],
+  ]);
+  for (let i = 1; i <= 4; i++) {
+    const pad = 'x'.repeat(220);
+    baseFiles.set(`c${i}.ts`, `import { calc } from './pricing';\nexport function fn${i}(x: number) { const p = "${pad}"; return p ? calc(x) : ${i}; }\n`);
+    headFiles.set(`c${i}.ts`, `import { calc } from './pricing';\nexport function fn${i}(x: number) { const p = "${pad}"; return p ? calc(x) + ${i} : 0; }\n`);
+    // Unchanged caller files eligible as auxiliary context in B08.b.
+    const unchanged = `import { calc } from './pricing';\nexport function u${i}(x: number) { const p = "${pad}"; return p ? calc(x) : ${i}; }\n`;
+    baseFiles.set(`u${i}.ts`, unchanged);
+    headFiles.set(`u${i}.ts`, unchanged);
+  }
+  const task = 'Kiểm tra UI B08.a/b DF-513';
+  const report = analyze(baseFiles, headFiles, { ...meta, task });
+
+  // B08.a: primary files exceed maxRequests -> blocked banner + narrowing hint without excluded path leak.
+  const sA = createAiSessionState({
+    report,
+    task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: { maxPacketChars: 950, maxPayloadBytes: 950, maxRequests: 2 },
+  });
+  sA.toggleExcludedPath('secrets/hidden.ts', true);
+  sA.toggleChangedFile('pricing.ts', false);
+  assert.equal(sA.getState().plan.planStatus, 'blocked');
+  assert.equal(sA.getState().plan.blockReason, 'max_requests_exceeded');
+  const htmlA = renderPlanSummaryHtml(sA);
+  assert.match(htmlA, /Bị chặn trước mạng \(max_requests_exceeded\)/);
+  assert.match(htmlA, /chính 4/);
+  assert.match(htmlA, /Thay đổi chính cần 4 lượt/);
+  assert.match(htmlA, /c1\.ts/);
+  assert.doesNotMatch(htmlA, /secrets\/hidden\.ts/);
+
+  // B08.b: primary fits, approved auxiliary contexts overflow -> ready + partial-scope banner + confirmation invalidation.
+  const sB = createAiSessionState({
+    report,
+    task,
+    provider: 'openai',
+    model: 'gpt-5.4-mini',
+    limits: { maxPacketChars: 950, maxPayloadBytes: 950, maxRequests: 2 },
+  });
+  sB.toggleExcludedPath('secrets/hidden.ts', true);
+  sB.setAllChangedFiles(false);
+  sB.toggleChangedFile('pricing.ts', true);
+  for (const row of sB.getContextRows()) {
+    if (row.selectable && row.side === 'current' && /^u[1-4]\.ts$/.test(row.path)) {
+      sB.toggleContextSnippet(row.id, true);
+    }
+  }
+  const planB = sB.getState().plan;
+  assert.equal(planB.planStatus, 'ready');
+  assert.equal(planB.limits.primaryRequests, 1);
+  assert.ok(planB.limits.requiredRequests > 2);
+  assert.equal(planB.packets.length, 2);
+  const htmlB = renderPlanSummaryHtml(sB);
+  assert.match(htmlB, /Phạm vi một phần \(đã lược \d+ đoạn ngữ cảnh phụ · budget_exceeded\)/);
+  assert.match(htmlB, /Không tự gửi; cần xác nhận lại kế hoạch mới/);
+  assert.doesNotMatch(htmlB, /secrets\/hidden\.ts/);
+  assert.ok(sB.getContextRows().some((r) => r.planStatus === 'blocked' && r.reason === 'budget_exceeded'));
+
+  // Confirm -> change maxRequests -> old confirmation invalidated, 0 network calls.
+  assert.equal(sB.confirmCurrentPlan().ok, true);
+  assert.equal(sB.isConfirmed(), true);
+  sB.setLimits({ maxRequests: 3 });
+  assert.equal(sB.isConfirmed(), false);
+  let calls = 0;
+  const blockedRun = await sB.runApiReview({
+    transport: async () => {
+      calls++;
+      return '{}';
+    },
+  });
+  assert.equal(blockedRun.runStatus, 'blocked');
+  assert.equal(calls, 0);
+});
