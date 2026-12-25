@@ -2,7 +2,7 @@
 
 Khi AI tạo nhiều code trong một PR, hãy bắt đầu với điều người dùng cần và những hành vi cũ phải giữ. DiffFox giúp bạn tìm nơi cần đọc, đường gọi hàm và bằng chứng để viết nhận xét. Người review tự quyết định.
 
-[Kho mã GitHub](https://github.com/thuythihoa1970/diff-fox) · [Kết quả kiểm tra bản 0.4](docs/RELEASE-0.4.vi.md) · MIT
+[English](README.md) · [Kho mã GitHub](https://github.com/thuythihoa1970/diff-fox) · [Kiểm chứng v0.4](docs/RELEASE-0.4.vi.md) · [Đặc tả ngữ cảnh v0.5](docs/context-v1.md) · [Đóng góp](CONTRIBUTING.md) · [Bảo mật](SECURITY.md) · [Giấy phép MIT](LICENSE) · [Thông báo bên thứ ba](THIRD_PARTY_NOTICES.txt) · Node.js 20+ · TypeScript / JavaScript
 
 ## Thử trong 2 phút
 
@@ -21,6 +21,26 @@ Mở [bản chạy cục bộ](http://127.0.0.1:4173). PR mẫu thêm mã giảm
 4. Chọn **Tổng kết review**, chọn **Yêu cầu thay đổi**, kiểm tra bản Markdown rồi sao chép để tự đăng lên PR.
 
 Chạy `npm run demo:review` để xem thêm ca đủ bằng chứng, AI suy luận sai và mở lại vấn đề từ JSON. Toàn bộ xác nhận trong lệnh này được mô phỏng.
+
+### Bắt đầu từ bản sạch (không cần khóa AI thật)
+
+Từ checkout sạch với Node.js 20+, chạy lần lượt để kiểm chứng build, demo ngoại tuyến và bộ test:
+
+```sh
+npm ci
+npm run sample
+npm run build
+npm run demo:review
+node scripts/demo-v05.mjs
+npm test
+```
+
+Đầu ra kiểm chứng được:
+- `npm run sample` tạo lại `web/sample.json` từ dữ liệu mẫu tổng hợp trong `sample/` (`renewPlan`: `21.59` → `21.5892`).
+- `npm run build` sinh `dist/index.html`, `dist/analyzer.js`, `THIRD_PARTY_NOTICES.txt` và tệp HTML độc lập `release/DiffFox.html`.
+- `npm run demo:review` chạy 5 bước ngoại tuyến (`A05`, `A06`, `A04`, `A10`, `A15`), không dùng khóa thật và kết thúc bằng `Kết luận trong Markdown khớp với cùng trạng thái review ở cả 5 bước.`
+- `node scripts/demo-v05.mjs` chạy demo CLI/ngữ cảnh/quyền riêng tư v0.5 trên repo Git giả lập tạm và mock server nội bộ `127.0.0.1` (0 khóa thật; kiểm tra preview 0 gọi mạng, khóa model mã thoát `3`, lỗi từng phần mã thoát `5` + retry, thu hồi ngữ cảnh và khử `--exclude` sạch 0/7 canary) và kết thúc bằng `Hoàn tất demo v0.5 ngoại tuyến (0 gọi API AI thật).`
+- `npm test` chạy toàn bộ bộ test Node ngoại tuyến (0 gọi API AI thật).
 
 ## Dùng với dự án của bạn
 
@@ -44,7 +64,7 @@ node bin/difffox.mjs --repo ../project --base main --head HEAD \
 
 Mở báo cáo bằng trình duyệt. Mặc định CLI so sánh từ commit chung gần nhất đến HEAD. Dùng `--direct` để đối chiếu thẳng hai phiên bản đã chỉ định. Có thể chọn `--dir packages/shop` để giới hạn một phần repo. Các thay đổi chưa commit không được đọc.
 
-## Đối chiếu từng tiêu chí trong bản 0.4
+## Đối chiếu từng tiêu chí
 
 Mỗi dòng là một tiêu chí bắt buộc. Nên đặt mã cố định để CI liên kết đúng tiêu chí. Nếu không đặt mã, DiffFox đánh số theo thứ tự dòng từ `REQ-01`. Đổi nội dung task sẽ yêu cầu xác minh lại toàn bộ bằng chứng và phạm vi.
 
@@ -160,3 +180,15 @@ node bin/difffox.mjs --repo ../project --base main --head HEAD \
 ```
 
 CLI từ chối khi mã commit không khớp. Với test lỗi hoặc đang chờ, cần tạo lại báo cáo với kết quả mới. Nếu chưa tích hợp CI, reviewer có thể báo test lỗi hoặc xác nhận đã kiểm tra trong **Tổng kết review**. DiffFox không tự kết nối CI hay tự chạy code dự án. Hãy kiểm tra nguồn tệp kết quả. Khuyến nghị sử dụng quy tắc cục bộ và có thể bỏ sót lỗi nghiệp vụ.
+
+## Phát triển, bảo mật và giấy phép
+
+```sh
+npm run sample
+npm run build
+npm run demo:review
+node scripts/demo-v05.mjs
+npm test
+```
+
+`npm run sample` chỉ chạy dữ liệu mẫu tổng hợp thuộc sở hữu dự án trong `sample/`. Đầu ra bản web nằm ở `dist/` và bản HTML độc lập ở `release/DiffFox.html`. Xem [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [LICENSE](LICENSE) và [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
