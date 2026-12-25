@@ -57,22 +57,16 @@ const SIDE_LABELS = Object.freeze({
   current: 'Sau PR',
 });
 
-// Allow whitespace and comments across lines without nested quantifiers.
+// Allow whitespace and comments across lines, and match each string literal by its opening quote without nested quantifiers.
 const GAP = '(?:[ \\t\\r\\n]|/\\*[\\s\\S]*?\\*/|//[^\\r\\n]*\\r?\\n)';
-const FROM_SPEC_RE = new RegExp(`(\\bfrom${GAP}*)(['"])([^'"\\r\\n]+)\\2`, 'g');
-const SIDE_EFFECT_IMPORT_RE = new RegExp(`(\\bimport${GAP}*)(['"])([^'"\\r\\n]+)\\2`, 'g');
-const CALL_QUOTE_SPEC_RE = new RegExp(
-  `(\\b(?:require|import)${GAP}*\\(${GAP}*)(['"])([^'"\\r\\n]+)\\2`,
-  'g',
-);
-const CALL_BACKTICK_SPEC_RE = new RegExp(
-  '(\\b(?:require|import)' +
-    GAP +
-    '*\\(' +
-    GAP +
-    '*)(`)((?:[^`\\\\$\\r\\n]|\\\\[^\\r\\n]|\\$(?!\\{))+)(`)',
-  'g',
-);
+const SQ_LIT = "'((?:[^'\\\\\\r\\n]|\\\\[^\\r\\n])+)'";
+const DQ_LIT = '"((?:[^"\\\\\\r\\n]|\\\\[^\\r\\n])+)"';
+const BT_LIT = '`((?:[^`\\\\$\\r\\n]|\\\\[^\\r\\n]|\\$(?!\\{))+)`';
+const QUOTED_SPEC = `(?:${SQ_LIT}|${DQ_LIT})`;
+const CALL_SPEC = `(?:${SQ_LIT}|${DQ_LIT}|${BT_LIT})`;
+const FROM_SPEC_RE = new RegExp(`(\\bfrom${GAP}*)${QUOTED_SPEC}`, 'g');
+const SIDE_EFFECT_IMPORT_RE = new RegExp(`(\\bimport${GAP}*)${QUOTED_SPEC}`, 'g');
+const CALL_SPEC_RE = new RegExp(`(\\b(?:require|import)${GAP}*\\(${GAP}*)${CALL_SPEC}`, 'g');
 
 const indexCache = new WeakMap();
 
@@ -252,7 +246,9 @@ function matchesExcludedWithExtensions(candidatePath, hardExcludedPaths) {
 
 export function isModuleSpecifierExcluded(specifier, fromFilePath, hardExcludedPaths = []) {
   if (typeof specifier !== 'string' || !specifier.trim()) return false;
-  const spec = specifier.trim();
+  // Strip ?query / #hash suffixes when matching exclusion rules while preserving them on allowed imports.
+  const spec = specifier.trim().replace(/[?#][\s\S]*$/, '').trim();
+  if (!spec) return false;
   if (spec.startsWith('./') || spec.startsWith('../')) {
     const resolved = resolvePosixPath(fromFilePath, spec);
     if (!resolved) return false;
@@ -277,15 +273,24 @@ export function maskExcludedCode(code, filePath = '', hardExcludedPaths = []) {
       return code;
     }
   }
-  const replaceIfExcluded = (match, prefix, quote, spec) =>
-    isModuleSpecifierExcluded(spec, filePath, hardExcludedPaths)
+  const maskMatch = (match, prefix, quote, rawSpec) => {
+    const spec = rawSpec.replace(/\\(['"`\\])/g, '$1');
+    return isModuleSpecifierExcluded(spec, filePath, hardExcludedPaths)
       ? `${prefix}${quote}${MASKED_CODE_SPECIFIER}${quote}`
       : match;
+  };
+  const replaceQuoted = (match, prefix, sq, dq) =>
+    sq !== undefined ? maskMatch(match, prefix, "'", sq) : maskMatch(match, prefix, '"', dq);
+  const replaceCall = (match, prefix, sq, dq, bt) =>
+    sq !== undefined
+      ? maskMatch(match, prefix, "'", sq)
+      : dq !== undefined
+        ? maskMatch(match, prefix, '"', dq)
+        : maskMatch(match, prefix, '`', bt);
   return code
-    .replace(FROM_SPEC_RE, replaceIfExcluded)
-    .replace(SIDE_EFFECT_IMPORT_RE, replaceIfExcluded)
-    .replace(CALL_QUOTE_SPEC_RE, replaceIfExcluded)
-    .replace(CALL_BACKTICK_SPEC_RE, replaceIfExcluded);
+    .replace(FROM_SPEC_RE, replaceQuoted)
+    .replace(SIDE_EFFECT_IMPORT_RE, replaceQuoted)
+    .replace(CALL_SPEC_RE, replaceCall);
 }
 
 function formatLineRange(span) {

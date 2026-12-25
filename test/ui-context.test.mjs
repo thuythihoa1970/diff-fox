@@ -1569,6 +1569,46 @@ test('DF-511 BB-3 · 4-tier flow status reasons, in-place revocation cache inval
       `import'${MASKED_CODE_SPECIFIER}';`,
     );
 
+    // Query/hash suffixes on single-file exclusion plus allowed controls
+    const suffixSrc = [
+      "import { a } from './vault/canary.js?raw';",
+      "import { b } from './vault/canary.js#v1';",
+      "import './vault/canary.js?raw#v1';",
+      "const c = await import('./vault/canary.js?raw');",
+      'const d = await import(`./vault/canary.js#v1`);',
+      "import { ok1 } from './allowed.js?raw';",
+      "import { ok2 } from './allowed.js#v1';",
+    ].join('\n');
+    const maskedSuffix = maskExcludedCode(suffixSrc, 'caller.ts', ['vault/canary.js']);
+    assert.equal(maskedSuffix.split('\n').length, suffixSrc.split('\n').length);
+    assert.equal(maskedSuffix.includes('vault'), false);
+    assert.equal(maskedSuffix.includes('canary'), false);
+    assert.equal((maskedSuffix.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 5);
+    assert.equal(maskedSuffix.includes("import { ok1 } from './allowed.js?raw';"), true);
+    assert.equal(maskedSuffix.includes("import { ok2 } from './allowed.js#v1';"), true);
+    assert.equal(maskedSuffix.includes('vault/canary.js?raw'), false);
+    assert.equal(maskedSuffix.includes('vault/canary.js#v1'), false);
+
+    // Mixed inner quotes and escaped quotes matching opening quote delimiter
+    const quoteSrc = [
+      'import { o1 } from "./vault/owner\'s.js";',
+      'import "./vault/owner\'s.js?raw";',
+      'import { o2 } from \'./vault/say"hi".js\';',
+      "import { o3 } from './vault/owner\\'s.js';",
+      'import { ok3 } from "./allowed/owner\'s.js?raw";',
+      'import { ok4 } from \'./allowed/say"hi".js#v1\';',
+    ].join('\n');
+    const maskedQuoteDir = maskExcludedCode(quoteSrc, 'caller.ts', ['vault/']);
+    assert.equal(maskedQuoteDir.split('\n').length, quoteSrc.split('\n').length);
+    assert.equal(maskedQuoteDir.includes('vault'), false);
+    assert.equal((maskedQuoteDir.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 4);
+    assert.equal(maskedQuoteDir.includes('import { ok3 } from "./allowed/owner\'s.js?raw";'), true);
+    assert.equal(maskedQuoteDir.includes('import { ok4 } from \'./allowed/say"hi".js#v1\';'), true);
+    assert.equal(
+      maskExcludedImportsInLine('import { o1 } from "./vault/owner\'s.js";', 'caller.ts', ["vault/owner's.js"]),
+      `import { o1 } from "${MASKED_CODE_SPECIFIER}";`,
+    );
+
     // Unified row note masking (excluded impact row, excluded task row, and barrel-only allowed row)
     const noteCanary = 'DF511_ROW_NOTE_CANARY_42';
     const exclImpactRow = { key: `impact:secrets/vault.ts::${CANARIES.excludedPath}`, kind: 'impact', impact: { id: `secrets/vault.ts::${CANARIES.excludedPath}` }, ids: [] };

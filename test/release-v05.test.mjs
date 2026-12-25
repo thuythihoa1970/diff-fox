@@ -1263,6 +1263,24 @@ test('DF-511 / B15.b & B15.c · focus/scroll return anchor, flow exclusion reaso
   assert.equal((compactMasked.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 3);
   assert.equal(compactMasked.includes("import{keep}from'./allowed';"), true);
   assert.equal(compactMasked.includes("import'./allowed';"), true);
+  // Query/hash suffix on single-file exclusion and mixed inner quotes on folder exclusion
+  const suffixAndQuote = [
+    "import { c1 } from './vault/canary.js?raw';",
+    "import { c2 } from './vault/canary.js#v1';",
+    'import { o1 } from "./vault/owner\'s.js";',
+    "import { ok1 } from './allowed.js?raw';",
+    'import { ok2 } from "./allowed/owner\'s.js#v1";',
+  ].join('\n');
+  const maskedSingleFile = maskExcludedCode(suffixAndQuote, 'caller.ts', ['vault/canary.js']);
+  assert.equal(maskedSingleFile.split('\n').length, suffixAndQuote.split('\n').length);
+  assert.equal(maskedSingleFile.includes('canary.js'), false);
+  assert.equal(maskedSingleFile.includes("import { ok1 } from './allowed.js?raw';"), true);
+  const maskedDirQuotes = maskExcludedCode(suffixAndQuote, 'caller.ts', ['vault/']);
+  assert.equal(maskedDirQuotes.split('\n').length, suffixAndQuote.split('\n').length);
+  assert.equal(maskedDirQuotes.includes('vault'), false);
+  assert.equal((maskedDirQuotes.match(new RegExp(MASKED_CODE_SPECIFIER.replace(/[[\]]/g, '\\$&'), 'g')) || []).length, 3);
+  assert.equal(maskedDirQuotes.includes("import { ok1 } from './allowed.js?raw';"), true);
+  assert.equal(maskedDirQuotes.includes('import { ok2 } from "./allowed/owner\'s.js#v1";'), true);
 
   // Unified note masking for excluded flow rows leaves original note string untouched
   const rawExclNote = { note: `CANARY_${CANARIES.excludedPath}` };
