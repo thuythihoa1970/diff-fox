@@ -1376,3 +1376,191 @@ test('DF-511 / B15.b & B15.c · focus/scroll return anchor, flow exclusion reaso
   assert.equal(afterRevoke.getNodeStatus('pricing.ts::calculateTotal').sides.current.reason, 'outside_selection');
   assert.equal(afterRevoke.getNodeStatus('pricing.ts::calculateTotal').sides.current.revoked, true);
 });
+
+test('DF-514 · v0.5 doc/help wording and CLI --out HTML/JSON privacy regression', async (t) => {
+  // esbuild escapes non-ASCII chars as \uXXXX / \xXX inside the bundled JS string.
+  const decodeJsEscapes = (raw) =>
+    raw
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+
+  // 1. Verify legacy v0.4 wording is replaced in docs, source UI help(), and built dist/index.html.
+  const readmeVi = readFileSync('README.vi.md', 'utf8');
+  const readmeEn = readFileSync('README.md', 'utf8');
+  const webMain = readFileSync('web/main.js', 'utf8');
+  const distHtml = readFileSync('dist/index.html', 'utf8');
+  const distHtmlDecoded = decodeJsEscapes(distHtml);
+
+  assert.equal(
+    readmeVi.includes('tên một số hàm gọi liên quan, kể cả tên hàm ngoài các tệp đã chọn'),
+    false,
+    'README.vi.md still has legacy v0.4 wording',
+  );
+  assert.equal(
+    readmeVi.includes('duyệt tường minh (mặc định không tự gửi mã hay tên hàm ngoài các tệp đã chọn)'),
+    true,
+    'README.vi.md missing updated v0.5 wording',
+  );
+
+  assert.equal(
+    readmeEn.includes('sample of related caller names, including ones outside the selected files'),
+    false,
+    'README.md still has legacy v0.4 wording',
+  );
+  assert.equal(
+    readmeEn.includes('explicitly approve (no caller names or code outside the selected files are sent by default)'),
+    true,
+    'README.md missing updated v0.5 wording',
+  );
+
+  assert.equal(webMain.includes('cùng tên các hàm liên quan'), false, 'web/main.js still has legacy v0.4 help text');
+  assert.equal(
+    webMain.includes('chỉ những đoạn ngữ cảnh bạn duyệt tường minh'),
+    true,
+    'web/main.js missing updated v0.5 help text',
+  );
+
+  assert.equal(distHtmlDecoded.includes('cùng tên các hàm liên quan'), false, 'dist/index.html still has legacy v0.4 help text');
+  assert.equal(
+    distHtmlDecoded.includes('chỉ những đoạn ngữ cảnh bạn duyệt tường minh'),
+    true,
+    'dist/index.html missing updated v0.5 help text',
+  );
+
+  // 2. Verify CLI --out *.json AND --out *.html both redact excluded paths/canaries and embed clean model/help.
+  const exclBodyToken = 'EXCLUDED_SECRET_BODY_DF514';
+  const assertNoNonUnapprovedNameCanaries = (text, label) => {
+    for (const key of ['excludedPath', 'unapprovedCallerBody', 'privateNote', 'mockKey', 'headRule', 'pairingToken']) {
+      assert.equal(text.includes(CANARIES[key]), false, `${label} leaked canary ${key}`);
+    }
+    assert.equal(text.includes(exclBodyToken), false, `${label} leaked excluded body token`);
+  };
+  const { dir } = makeTempGitRepo(
+    t,
+    {
+      'pricing.ts':
+        'export function calculateTotal(x: number): number {\n  const taxed = x * 1.08;\n  return Math.round(taxed * 100) / 100;\n}\n',
+      'secrets/internal.ts':
+        `import { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = () => {\n  const secret = '${exclBodyToken}';\n  return secret ? calculateTotal(10) : 0;\n};\n`,
+      'unapproved.ts':
+        `import { calculateTotal } from './pricing';\nexport function ${CANARIES.unapprovedCallerName}(x: number) {\n  const s = '${CANARIES.unapprovedCallerBody}';\n  return s ? calculateTotal(x) : 0;\n}\n`,
+    },
+    {
+      'pricing.ts':
+        'export function calculateTotal(x: number): number {\n  const taxed = x * 1.08;\n  return taxed;\n}\n',
+      'secrets/internal.ts':
+        `import { calculateTotal } from '../pricing';\nexport const ${CANARIES.excludedPath} = () => {\n  const secret = '${exclBodyToken}_v2';\n  return secret ? calculateTotal(20) : 0;\n};\n`,
+      '.difffox-rules.json': JSON.stringify({ allowContext: [CANARIES.headRule], include: ['secrets/internal.ts'] }, null, 2),
+    },
+  );
+  const taskPath = join(dir, 'task.md');
+  writeFileSync(taskPath, 'Giữ làm tròn hai chữ số thập phân [calculateTotal].\n');
+  const baseArgs = [
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'HEAD',
+    '--task',
+    taskPath,
+    '--file',
+    'pricing.ts',
+    '--exclude',
+    'secrets/',
+    '--ai',
+    'openai',
+    '--model',
+    'gpt-5.4-mini',
+  ];
+
+  let fetchCalls = 0;
+  const ioPrev = memoryIo();
+  const prevCode = await runCli([...baseArgs, '--preview-ai', '--format', 'json'], {
+    cwd: dir,
+    stdout: ioPrev.stdout,
+    stderr: ioPrev.stderr,
+    env: noKeyEnv(),
+    fetcher: async () => {
+      fetchCalls++;
+      throw new Error('NO_FETCH');
+    },
+  });
+  assert.equal(prevCode, 0);
+  assert.equal(fetchCalls, 0);
+  const prevRaw = ioPrev.getOut();
+  assertNoNonUnapprovedNameCanaries(prevRaw, 'DF-514.preview');
+  const plan = JSON.parse(prevRaw);
+  assert.deepEqual(plan.selection.excludedPaths, ['secrets/']);
+  assert.equal(
+    plan.manifest.excluded.some((e) => e.path === 'secrets/internal.ts' && e.reason === 'excluded_path'),
+    true,
+  );
+  assert.equal(JSON.stringify(plan.packets).includes('secrets/'), false);
+  assert.equal(JSON.stringify(plan.packets).includes('internal.ts'), false);
+  assertNoCanaries(JSON.stringify(plan.packets), 'DF-514.preview.packets');
+
+  const mockFetcher = async (_url, init) => {
+    fetchCalls++;
+    assertNoCanaries(init.body, 'DF-514.wire');
+    assert.equal(init.body.includes(exclBodyToken), false, 'DF-514.wire leaked excluded body');
+    const pkt = JSON.parse(JSON.parse(init.body).input);
+    assert.deepEqual(pkt, plan.packets[pkt.part - 1]);
+    return mockOpenAiReply(plan.planId, pkt.part);
+  };
+
+  for (const ext of ['json', 'html']) {
+    const outPath = join(dir, `review.${ext}`);
+    const ioRun = memoryIo();
+    const code = await runCli(
+      [
+        ...baseArgs,
+        '--confirm-plan',
+        plan.planId,
+        '--confirm-execution',
+        plan.executionKey,
+        '--out',
+        outPath,
+      ],
+      {
+        cwd: dir,
+        stdout: ioRun.stdout,
+        stderr: ioRun.stderr,
+        env: noKeyEnv({ OPENAI_API_KEY: CANARIES.mockKey }),
+        fetcher: mockFetcher,
+      },
+    );
+    assert.equal(code, 4, `${ext}: expected exit 4 (omitted_scope)`);
+    assert.equal(existsSync(outPath), true, `${ext}: report written`);
+    assertNoCanaries(ioRun.getErr(), `DF-514.${ext}.stderr`);
+    const content = readFileSync(outPath, 'utf8');
+    // Unexcluded local repo files (like unapproved.ts) remain inspectable in report.nodes,
+    // while excluded paths, secrets, HEAD rules, and ALL 7 canaries in report.ai / wire stay strictly absent.
+    for (const key of ['excludedPath', 'privateNote', 'mockKey', 'headRule', 'pairingToken']) {
+      assert.equal(content.includes(CANARIES[key]), false, `DF-514.out.${ext} leaked canary ${key}`);
+    }
+    assert.equal(content.includes(exclBodyToken), false, `DF-514.out.${ext} leaked excluded body token`);
+    assert.equal(content.includes('secrets/'), false, `${ext}: leaked secrets/`);
+    assert.equal(content.includes('internal.ts'), false, `${ext}: leaked internal.ts`);
+
+    let modelObj;
+    if (ext === 'html') {
+      const decodedHtml = decodeJsEscapes(content);
+      assert.equal(decodedHtml.includes('chỉ những đoạn ngữ cảnh bạn duyệt tường minh'), true, 'html missing updated help() text');
+      assert.equal(decodedHtml.includes('cùng tên các hàm liên quan'), false, 'html still has legacy help() text');
+      const m = content.match(/<script id="model" type="application\/json">([\s\S]*?)<\/script>/);
+      assert.ok(m, 'html missing embedded model script');
+      modelObj = JSON.parse(m[1].replace(/\\u003c/g, '<'));
+    } else {
+      modelObj = JSON.parse(content);
+    }
+    assertNoNonUnapprovedNameCanaries(JSON.stringify(modelObj.ai ?? null), `DF-514.out.${ext}.ai`);
+    assert.equal(
+      JSON.stringify(modelObj.contextMeta ?? null).includes('secrets/'),
+      false,
+      `${ext}: contextMeta leaked secrets/`,
+    );
+    assert.equal(importSession(modelObj).review.importMeta.mode, 'readOnlyHistory');
+  }
+  assert.equal(fetchCalls, plan.packets.length * 2);
+});
