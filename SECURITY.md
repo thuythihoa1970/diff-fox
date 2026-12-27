@@ -15,7 +15,7 @@ DiffFox is a local-first pull request review tool designed with strict opt-in bo
 
 ## Supported Versions
 
-DiffFox is currently in pre-1.0 development (`package.json` version `0.4.0`; next planned release `0.5.0`, not yet tagged). Security fixes target the `main` development branch and the latest release on a best-effort basis, with no guaranteed response SLA.
+DiffFox is currently in pre-1.0 development (`package.json` version `0.5.0`, preparing for release and not yet tagged). Security fixes target the `main` development branch and the latest release on a best-effort basis, with no guaranteed response SLA.
 
 ## Reporting a Vulnerability (Private Channel)
 
@@ -23,15 +23,15 @@ DiffFox is currently in pre-1.0 development (`package.json` version `0.4.0`; nex
 
 Submit vulnerability reports privately via **GitHub Private Vulnerability Reporting** (`https://github.com/thuythihoa1970/diff-fox/security/advisories/new`, or **Security → Advisories → Report a vulnerability** in the repository). Reports are triaged on a **best-effort basis with no fixed response SLA**.
 
-> **Current status (not yet active)**: GitHub Private Vulnerability Reporting is currently **disabled** (`enabled: false`) in `thuythihoa1970/diff-fox` repository settings. The repository owner must enable it before accepting private submissions. While this channel is inactive, **do not post vulnerability details in public issues, pull requests, or discussions**.
+> **Current status (active)**: GitHub Private Vulnerability Reporting is **enabled** (`enabled: true`) in `thuythihoa1970/diff-fox` repository settings. Submit vulnerability reports privately through this channel and **do not post vulnerability details in public issues, pull requests, or discussions**.
 
-When reporting through the private channel (once enabled by the owner), please include:
+When reporting through the private channel, please include:
 
 - DiffFox version or commit SHA
 - Affected component or command (CLI, local server, viewer, session export/import, or build artifact)
 - Minimal **synthetic** reproduction steps — do not include real API keys, credentials, or private proprietary code
 
-*Lưu ý tiếng Việt*: Không mở Issue, PR hoặc thảo luận công khai cho lỗ hổng bảo mật. Kênh báo lỗi bảo mật riêng được chọn là **GitHub Private Vulnerability Reporting** (**Security → Advisories → Report a vulnerability**), xử lý theo tinh thần best-effort và chưa cam kết SLA cố định. **Trạng thái hiện tại: kênh này chưa được bật (`enabled: false`) và chưa hoạt động trên `thuythihoa1970/diff-fox`.** Chủ dự án cần bật tính năng này trong cài đặt repo trước khi tiếp nhận báo cáo; trong thời gian kênh chưa hoạt động, tuyệt đối không đăng chi tiết lỗ hổng công khai.
+*Lưu ý tiếng Việt*: Không mở Issue, PR hoặc thảo luận công khai cho lỗ hổng bảo mật. Kênh báo lỗi bảo mật riêng là **GitHub Private Vulnerability Reporting** (**Security → Advisories → Report a vulnerability**), xử lý theo tinh thần best-effort và chưa cam kết SLA cố định. **Trạng thái hiện tại: kênh này đã được bật (`enabled: true`) và đang hoạt động trên `thuythihoa1970/diff-fox` (`package.json` `0.5.0`, đang chuẩn bị phát hành, chưa gắn tag).** Vui lòng gửi báo cáo qua kênh riêng này và tuyệt đối không đăng chi tiết lỗ hổng công khai.
 
 ## Out of Scope
 
