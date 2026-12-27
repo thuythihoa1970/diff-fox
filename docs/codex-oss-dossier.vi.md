@@ -39,7 +39,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | Lịch sử commit & PR | `74` commits, `16` PR đã merge (3 định danh Git author thuộc cùng đội/maintainer) | [`7432aead`](https://github.com/thuythihoa1970/diff-fox/commit/7432aead7e54da278050c505c97ff2c631630fa0) | `2026-12-16`–`27` | Chủ sở hữu & maintainer (`thuythihoa1970`, `phanngoctuan1990`) | Bảo trì nội bộ | Thời gian hoạt động mới ~11 ngày; chưa có contributor bên ngoài. |
 | CI tự động | Node 20 / 22 / 24 đều xanh `3/3` | [run 52095683157](https://github.com/thuythihoa1970/diff-fox/actions/runs/52095683157) | `2026-12-27` | GitHub Actions | Bằng chứng kỹ thuật nội bộ | Chưa có CI trên macOS/Windows runner. |
-| Phát hành & artifact | Tag `v0.5.0`, `DiffFox.html`, `THIRD_PARTY_NOTICES.txt` | [Release v0.5.0](https://github.com/thuythihoa1970/diff-fox/releases/tag/v0.5.0) | `2026-12-27` | Maintainer (`phanngoctuan1990`) | Bảo trì nội bộ | Chưa publish lên npm registry; `SECURITY.md` còn dòng "chưa gắn tag". |
+| Phát hành & artifact | Asset phát hành duy nhất là [`DiffFox.html`](https://github.com/thuythihoa1970/diff-fox/releases/download/v0.5.0/DiffFox.html) trên [Release `v0.5.0`](https://github.com/thuythihoa1970/diff-fox/releases/tag/v0.5.0); tệp thông báo bản quyền [`THIRD_PARTY_NOTICES.txt`](https://github.com/thuythihoa1970/diff-fox/blob/v0.5.0/THIRD_PARTY_NOTICES.txt) nằm trong cây mã nguồn tại tag `v0.5.0` (không phải asset phát hành) | [Release v0.5.0](https://github.com/thuythihoa1970/diff-fox/releases/tag/v0.5.0), [`THIRD_PARTY_NOTICES.txt`](https://github.com/thuythihoa1970/diff-fox/blob/v0.5.0/THIRD_PARTY_NOTICES.txt) | `2026-12-27` | Maintainer (`phanngoctuan1990`) | Bảo trì nội bộ | Chưa publish lên npm registry; `SECURITY.md` còn dòng "chưa gắn tag". |
 | Tài liệu đóng góp & bảo mật | `README.md`, `README.vi.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` (MIT) | [`CONTRIBUTING.md`](https://github.com/thuythihoa1970/diff-fox/blob/7432aead7e54da278050c505c97ff2c631630fa0/CONTRIBUTING.md), [`SECURITY.md`](https://github.com/thuythihoa1970/diff-fox/blob/7432aead7e54da278050c505c97ff2c631630fa0/SECURITY.md) | `2026-12-25`–`27` | Maintainer | Hạ tầng OSS | UI hiện chỉ có tiếng Việt — rào cản lớn với reviewer không đọc tiếng Việt. |
 | Nghiệm thu hồi quy & báo cáo độc lập | `docs/RELEASE-0.4.vi.md`, `docs/RELEASE-0.5.vi.md`, PR #17/#19/#21/#23/#25/#27 | [`docs/RELEASE-0.5.vi.md`](https://github.com/thuythihoa1970/diff-fox/blob/7432aead7e54da278050c505c97ff2c631630fa0/docs/RELEASE-0.5.vi.md) | `2026-12-17`–`27` | Maintainer + review nội bộ | Bảo trì nội bộ | Chưa có buổi nghiệm thu với maintainer bên ngoài; chưa kiểm chứng với AI provider thật. |
 
@@ -72,6 +72,7 @@
 > cd diff-fox && git checkout v0.5.0
 > npm ci && npm run build && npm run demo:review && node scripts/demo-v05.mjs
 > ```
+> *Lưu ý về mạng:* `npm ci` mặc định **có thể kết nối mạng để tải gói từ npm registry** nếu máy chưa có cache cục bộ (chỉ bước cài ngoại tuyến hoàn toàn khi dùng `npm ci --offline` với cache sẵn có). Sau khi cài xong, các lệnh `npm run build`, `npm run demo:review`, `node scripts/demo-v05.mjs` và CLI DiffFox chạy ngoại tuyến 100%, không cần API key.
 >
 > **Lưu ý riêng tư:** Không cần dùng với repo kín của công ty. Vui lòng chỉ thử trên repo công khai/mã giả lập và **không gửi kèm mã kín, token, API key, đường dẫn cục bộ hay thông tin cá nhân** nếu bạn chọn góp ý tự nguyện.
 
@@ -83,7 +84,7 @@
 >
 > **Honest limitations:** The web UI and generated review text are currently **Vietnamese-only**; static analysis can miss runtime/dynamic dispatch and new-file logic, and can flag refactor noise; maintained on a **best-effort** basis with no SLA.
 >
-> **Offline quickstart (no API key):** `npm ci && npm run build && npm run demo:review && node scripts/demo-v05.mjs`.
+> **Quickstart (no API key):** `npm ci && npm run build && npm run demo:review && node scripts/demo-v05.mjs` (*note:* `npm ci` may access the npm registry over the network unless packages are already cached and run with `npm ci --offline`; after install, the build, demos, and DiffFox CLI run offline with 0 API keys).
 >
 > Please only test with public or synthetic repos, and do not share private source code, credentials, local paths, or personal data if you choose to send optional feedback.
 
