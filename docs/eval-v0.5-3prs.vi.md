@@ -37,8 +37,12 @@ Môi trường tái lập cục bộ: `Node.js v22.9.0`, chỉ cài gói ngoại
 | **Bỏ sót (`FN`)** | Thay đổi logic/rủi ro thực tế nằm **trong phạm vi phân tích tĩnh JS/TS** của tập đối chứng khóa trước (`GT-*-*`) nhưng không có `advice.item` nào gắn trực tiếp vào điểm đó (ví dụ: tệp mới hoàn toàn, hàm mới được thêm, hoặc thay đổi hằng số/tập dữ liệu). Các tệp ngoài phân tích tĩnh (`skipped`) và hành vi runtime được báo riêng ở mục giới hạn. |
 | **Chưa xác minh (`Unverified`)** | Không đủ bằng chứng tĩnh để kết luận đúng/sai mà không chạy mã PR. Không ép vào `TP` hay `FP`. |
 
-**Quy tắc ghép & chống suy diễn:**
+**Quy tắc ghép, tách 3 tầng bằng chứng & chống suy diễn:**
 - **Không** dùng CI xanh để tự kết luận một cảnh báo là đúng hay sai.
+- **Tách rõ 3 tầng bằng chứng (không gộp lẫn):**
+  1. **Đối chứng khóa trước (`GT-*-*`):** danh sách hạng mục mức mô-đun/tệp/khối thay đổi được khóa **trước** khi chạy DiffFox (mục `§4.2`, `§5.2`, `§6.2`).
+  2. **Chấm lại sau review (post-review rescoring):** khi vòng review chỉ ra lỗi phân loại ban đầu, tài liệu ghi rõ vết thay đổi từ bản đầu (`5c8d3c1f`) sang bản chỉnh (`86a7a991`) kèm lý do kỹ thuật thay vì trình bày như điểm số nguyên bản chưa sửa (xem lịch sử ở `§6.5`).
+  3. **Phân nhóm hậu nghiệm cho `FN` (`3/8`, `2/4`, `3/6`):** các số đếm này là **phân nhóm hậu nghiệm** được lập **sau khi xem kết quả** (không phải mẫu số khóa trước). Quy tắc nhóm: mỗi đơn vị là một hàm/nhóm hàm cùng trách nhiệm, một tệp thêm mới hoàn toàn, hoặc một hằng/tập dữ liệu trọng yếu thuộc phạm vi JS/TS của `GT-*-*`. Do độ mịn khác nhau giữa một tệp mới và một hàm đơn lẻ (ví dụ ở Ca 2, toàn bộ `web/flow-state.js` tính `1` đơn vị còn riêng `closeInspector` cũng tính `1` đơn vị), các phân số này **không** dùng để tính `Recall` hay so sánh tỷ lệ giữa các ca.
 - `Precision (advice.items) = TP / (TP + FP)` chỉ được tính khi `TP + FP > 0` và kèm đầy đủ số đếm, mẫu số và số lượng `Unverified` (ở cả 3 ca đều có `Unverified = 0`).
 - **`Recall` phát hiện lỗi ẩn (bug-finding recall):** Ghi rõ **`N/A`** cho cả 3 ca vì cả 3 là PR nội bộ đã merge với 0 review comment bên thứ ba nên không có tập lỗi ẩn độc lập hoàn chỉnh làm mẫu số.
 - **`Recall` của `impacts`:** Ghi rõ **`N/A`** vì chưa thực hiện quét độc lập toàn bộ đồ thị caller toàn kho cho từng ký hiệu đổi.
@@ -54,14 +58,16 @@ Môi trường tái lập cục bộ: `Node.js v22.9.0`, chỉ cài gói ngoại
 | Tệp phân tích (sản phẩm / test) | `3 / 3` | `3 / 2` | `5 / 6` |
 | Lỗi cú pháp / hợp đồng (`diagnostics` / `contracts`) | `0 / 0` | `0 / 0` | `0 / 0` |
 | Trạng thái khuyến nghị tĩnh (chưa có biên bản CI) | `Cần kiểm tra thêm` | `Cần kiểm tra thêm` | `Cần kiểm tra thêm` |
-| `advice.items` (`TP / FP / Unverified`, tổng) | `15 / 16 / 0` (`31`) | `23 / 12 / 0` (`35`) | `9 / 3 / 0` (`12`) |
-| `Precision` của `advice.items` (mẫu số `TP + FP`) | `15/31` (`48,4%`) | `23/35` (`65,7%`) | `9/12` (`75,0%`) |
-| `FN` theo đơn vị đối chứng tĩnh khóa trước (tách khỏi `skipped`) | `3/8` đơn vị | `2/4` đơn vị | `3/6` đơn vị |
+| `advice.items` (`TP / FP / Unverified`, tổng) | `15 / 16 / 0` (`31`) | `23 / 12 / 0` (`35`) | `9 / 3 / 0` (`12`) * |
+| `Precision` của `advice.items` (mẫu số `TP + FP`) | `15/31` (`48,4%`) | `23/35` (`65,7%`) | `9/12` (`75,0%`) * |
+| `FN` (phân nhóm hậu nghiệm từ `GT` gốc, tách khỏi `skipped`) | `3/8` đơn vị | `2/4` đơn vị | `3/6` đơn vị |
 | `Recall` phát hiện lỗi ẩn | `N/A` (thiếu đối chứng) | `N/A` (thiếu đối chứng) | `N/A` (thiếu đối chứng) |
 | `impacts` sản phẩm (`TP / FP / Unverified`) | `4 / 0 / 0` (`4`) | `0` (`N/A`) | `4 / 0 / 0` (`4`) |
 | `impacts` kiểm thử (`TP / FP / Unverified`) | `1 / 0 / 0` (`1`) | `0` (`N/A`) | `10 / 0 / 0` (`10`) |
 | `Recall` của `impacts` | `N/A` | `N/A` | `N/A` |
 | Lượt 2 `--preview-ai` (`required / max`, exit) | `48 / 5` (exit `3`) | `27 / 5` (exit `3`) | `102 / 5` (exit `3`) |
+
+*\*Ghi chú minh bạch:* Ở Ca 3 (PR #25), bản đầu [`5c8d3c1f`](https://github.com/thuythihoa1970/diff-fox/commit/5c8d3c1fd3a261c0fab6ca6f46a8e76c11b8f5f7) chấm `4 TP / 8 FP` (`4/12 = 33,3%`); sau vòng review, 7 cảnh báo `guard` tại `src/plan.mjs:1906` được đối chiếu lại ở [`86a7a991`](https://github.com/thuythihoa1970/diff-fox/commit/86a7a9910aa6709626507feaace8939f55d39e98) thành `9 TP / 3 FP` (`9/12 = 75,0%`, chi tiết tại `§6.5`). Các số `FN` `3/8`, `2/4`, `3/6` là **phân nhóm hậu nghiệm** lập sau khi xem kết quả (không phải mẫu số khóa trước) và **không** dùng để tính `Recall`.
 
 ---
 
@@ -147,9 +153,9 @@ node bin/difffox.mjs --repo . \
 | 30 | `guard` · `scripts/demo-v05.mjs:228` | `main` | `TP` | Thay đổi thật (bỏ vòng lặp kiểm từng mục để quét toàn bộ `exclRaw`), nhưng số dòng báo ở khai báo `main` (`228`) thay vì vùng sửa (`638`). |
 | 31 | `returns` · `src/session.mjs:1742` | `portable` | `TP` | Cảnh báo hợp lý (`tip`): hợp đồng trả về của `portable` đổi và có 2 luồng sản phẩm phụ thuộc. |
 
-- **Điểm bỏ sót tĩnh (`FN = 3/8` đơn vị đối chứng tĩnh JS/TS khóa trước, tách riêng khỏi `1` tệp `skipped` là `dist/index.html`):**
-  - **Không có `advice.item` trực tiếp (`3` đơn vị `FN`):** (1) `src/session.mjs::sanitizeContextMeta` (chỉ có `[27]` ở nơi gọi), (2) `src/session.mjs::sanitizeSafeErrorCode` / `formatSafeErrorByCode`, (3) nhóm token hash & scope mới (`redactPathToken`/`redactScopeRuleToken`/`redactNodeIdToken`/`buildSanitizedExportedScope`).
-  - **Đã có tín hiệu trực tiếp (`5` đơn vị):** `sanitizeAiForExport`, `sanitizeManifestForExport`, `sanitizeDisclosureList`, `portable`/`sanitizeReportForOutput`, `src/cli.mjs` (`writeReportOutput`/`runCli`).
+- **Điểm bỏ sót tĩnh (`FN = 3/8` — phân nhóm hậu nghiệm, ánh xạ về `GT-17-*` gốc, không phải mẫu số khóa trước; tách riêng khỏi `GT-17-3` `skipped` `dist/index.html`):**
+  - **Không có `advice.item` trực tiếp (`3` đơn vị `FN`, đều thuộc `GT-17-1` — `src/session.mjs`):** (1) `sanitizeContextMeta` (chỉ có `[27]` ở nơi gọi), (2) `sanitizeSafeErrorCode` / `formatSafeErrorByCode`, (3) nhóm token hash & scope mới (`redactPathToken`/`redactScopeRuleToken`/`redactNodeIdToken`/`buildSanitizedExportedScope`).
+  - **Đã có tín hiệu trực tiếp (`5` đơn vị):** `4` thuộc `GT-17-1` (`sanitizeAiForExport`, `sanitizeManifestForExport`, `sanitizeDisclosureList`, `portable`/`sanitizeReportForOutput`) + `1` thuộc `GT-17-2` (`src/cli.mjs`: `writeReportOutput`/`runCli`).
   - *Lưu ý:* `Recall` phát hiện lỗi ẩn vẫn là `N/A` (không có tập lỗi ẩn độc lập hoàn chỉnh).
 - **Đối chiếu `impacts` (`5/5` `TP` — tách rõ nút gốc chưa sửa vs tệp gốc):**
 
@@ -161,7 +167,7 @@ node bin/difffox.mjs --repo . \
 | 4 | Sản phẩm | `scripts/demo-v05.mjs::<module>` | **Tệp có sửa nút khác** (`main`) | `scripts/demo-v05.mjs::main` | `scripts/demo-v05.mjs::<module> → scripts/demo-v05.mjs::main` (`L661` → `L661`) | `TP` |
 | 5 | Kiểm thử | `test/cli.test.mjs::assertBlockedSendAndRetry` | **Tệp có sửa nút khác** | `src/cli.mjs::runCli` | `test/cli.test.mjs::assertBlockedSendAndRetry → src/cli.mjs::runCli` (`base L1585` → `HEAD L1589`) | `TP` |
 
-- **Tổng hợp số đếm Ca 1:** `advice.items`: `TP = 15`, `FP = 16`, `Unverified = 0`, mẫu số = `31` → `Precision = 15/31 (48,4%)`; `FN` trên đơn vị đối chứng tĩnh = `3/8`; `Recall` lỗi ẩn = `N/A`. `impacts`: `4/4` sản phẩm (`3` tệp chưa sửa + `1` tệp có sửa nút khác) + `1/1` test (`1` tệp có sửa nút khác) (`Recall = N/A`).
+- **Tổng hợp số đếm Ca 1:** `advice.items`: `TP = 15`, `FP = 16`, `Unverified = 0`, mẫu số = `31` → `Precision = 15/31 (48,4%)`; `FN` (phân nhóm hậu nghiệm) = `3/8`; `Recall` lỗi ẩn = `N/A`. `impacts`: `4/4` sản phẩm (`3` tệp chưa sửa + `1` tệp có sửa nút khác) + `1/1` test (`1` tệp có sửa nút khác) (`Recall = N/A`).
 
 ---
 
@@ -252,15 +258,16 @@ node bin/difffox.mjs --repo . \
 | 34 | `guard` · `web/main.js:743` | `search.update` | `TP` | Thêm nhánh `idx.isNodeExcluded(n)`. |
 | 35 | `guard` · `web/main.js:913` | `inspect` | `TP` | Thêm `wasClosed` lưu neo focus/scroll khi mở inspector từ danh sách (`BB-2`). |
 
-- **Điểm bỏ sót tĩnh (`FN = 2/4` đơn vị đối chứng tĩnh JS/TS khóa trước, tách riêng khỏi `2` tệp `skipped` là `dist/index.html`, `web/style.css`):**
+- **Điểm bỏ sót tĩnh (`FN = 2/4` — phân nhóm hậu nghiệm, ánh xạ về `GT-21-*` gốc, không phải mẫu số khóa trước; tách riêng khỏi `GT-21-4` `skipped` `dist/index.html`, `web/style.css`):**
   - **Không có `advice.item` trực tiếp (`2` đơn vị `FN`):**
-    1. **`web/flow-state.js` (+1.023 dòng thêm mới):** **0 tín hiệu** dù đây là phần phức tạp và rủi ro nhất của PR #21 (có 4 commit sửa lỗi regex che import/query/`#`/multiline). Nguyên nhân: bộ luật `src/advice.mjs` hiện chỉ so sánh `old` vs `current` trên nút `modified`/`removed`, nên tệp/hàm thêm mới không sinh cảnh báo.
-    2. **`web/main.js::closeInspector` (hàm mới):** **0 tín hiệu** trực tiếp (chỉ có `[25]` gián tiếp `refresh` 8→6).
-  - **Đã có tín hiệu trực tiếp (`2` đơn vị):** các hàm sửa đổi trong `web/main.js` (`inspect`, `rowButton`, `inspector`, `side`, `refresh`, `showFile`, `note`, `notes`, `fileList`, `help`, `diff`, `logic`, `citationHeader`, `search.update`) và `web/graph.js` (`card`, `drawEdge`).
+    1. **`web/flow-state.js` (+1.023 dòng thêm mới, ánh xạ `GT-21-3`):** **0 tín hiệu** dù đây là phần phức tạp và rủi ro nhất của PR #21 (có 4 commit sửa lỗi regex che import/query/`#`/multiline). Nguyên nhân: bộ luật `src/advice.mjs` hiện chỉ so sánh `old` vs `current` trên nút `modified`/`removed`, nên tệp/hàm thêm mới không sinh cảnh báo.
+    2. **`web/main.js::closeInspector` (hàm mới, ánh xạ `GT-21-1`):** **0 tín hiệu** trực tiếp (chỉ có `[25]` gián tiếp `refresh` 8→6).
+  - *Lưu ý độ mịn:* Cả tệp mới `web/flow-state.js` tính `1` đơn vị còn riêng hàm `closeInspector` cũng tính `1` đơn vị — chênh lệch độ mịn này là lý do không dùng `2/4` làm mẫu số khóa trước hay để tính `Recall`.
+  - **Đã có tín hiệu trực tiếp (`2` đơn vị):** các hàm sửa đổi trong `web/main.js` (ánh xạ `GT-21-1`: `inspect`, `rowButton`, `inspector`, `side`, `refresh`, `showFile`, `note`, `notes`, `fileList`, `help`, `diff`, `logic`, `citationHeader`, `search.update`) và các hàm sửa đổi trong `web/graph.js` (ánh xạ `GT-21-2`: `card`, `drawEdge`).
   - *Lưu ý:* `Recall` phát hiện lỗi ẩn vẫn là `N/A`.
 - **Ngoài phạm vi phân tích tĩnh:** `web/style.css`, `dist/index.html` (`skipped`), hành vi focus/scroll/responsive `375px`/grayscale thực tế trên trình duyệt.
 - **Đối chiếu `impacts` (`0`):** `web/main.js` là điểm vào trình duyệt (không tệp nào khác import); `web/graph.js::draw` chỉ được gọi bởi `web/main.js` vốn đã sửa trong cùng PR. Mẫu số `0` → `Precision`/`Recall` ghi `N/A`.
-- **Tổng hợp số đếm Ca 2:** `advice.items`: `TP = 23`, `FP = 12`, `Unverified = 0`, mẫu số = `35` → `Precision = 23/35 (65,7%)`; `FN` trên đơn vị đối chứng tĩnh = `2/4`; `Recall` lỗi ẩn = `N/A`.
+- **Tổng hợp số đếm Ca 2:** `advice.items`: `TP = 23`, `FP = 12`, `Unverified = 0`, mẫu số = `35` → `Precision = 23/35 (65,7%)`; `FN` (phân nhóm hậu nghiệm) = `2/4`; `Recall` lỗi ẩn = `N/A`.
 
 ---
 
@@ -313,10 +320,10 @@ node bin/difffox.mjs --repo . \
 
 ### 6.5. Đối chiếu từng `advice.item` (`12/12`)
 
-> **Phân tích riêng 7 cảnh báo `guard` trong `src/plan.mjs` (mục `1, 2, 4, 5, 6, 7, 8`):** Tất cả cùng bắt nguồn từ điều kiện bao ngoài `if (!blockedBeforeNetwork && builtPackets.length > 1)` → `if (!blockedBeforeNetwork && finalPackets.length > 1)` ([`src/plan.mjs#L1906`](https://github.com/thuythihoa1970/diff-fox/blob/9a99d9aa7d3d2c29044e2954afa53e3502aa6126/src/plan.mjs#L1906)), với `finalPackets = blockedBeforeNetwork ? [] : activePackResult.packets`:
+> **Phân tích riêng 7 cảnh báo `guard` trong `src/plan.mjs` (mục `1, 2, 4, 5, 6, 7, 8`) & lịch sử chấm lại sau review:** Tất cả cùng bắt nguồn từ điều kiện bao ngoài `if (!blockedBeforeNetwork && builtPackets.length > 1)` → `if (!blockedBeforeNetwork && finalPackets.length > 1)` ([`src/plan.mjs#L1906`](https://github.com/thuythihoa1970/diff-fox/blob/9a99d9aa7d3d2c29044e2954afa53e3502aa6126/src/plan.mjs#L1906)), với `finalPackets = blockedBeforeNetwork ? [] : activePackResult.packets`:
 > - **Khi đủ ngân sách (`requiredRequests <= maxRequests`):** `activePackResult === fullPackResult`, nên `finalPackets` **tương đương** `builtPackets` trước PR #25.
-> - **Khi phải lược ngữ cảnh phụ (`B08.b`: `primaryRequests <= maxRequests < requiredRequests`):** trước PR #25, `blockedBeforeNetwork === true` nên toàn bộ khối này **không chạy**; sau PR #25, `blockedBeforeNetwork === false` và `finalPackets` là tập gói **đã đóng gói lại sau khi lược `trimmedContextUnits`**, có thể khác số gói (ví dụ giảm về `1` gói thì không dựng `crossPacketDependencies`) và khác nội dung so với phương án đầy đủ (được kiểm tra ở `test/plan.test.mjs:90-93` rằng phần `c6.ts::*` bị lược vắng mặt khỏi `crossPacketDependencies`).
-> - Do đó **không** thể coi toàn bộ 7 cảnh báo chỉ là "đổi tên biến". Tách riêng theo tác động tại từng vị trí gọi: **5 mục lập chỉ mục gói/cạnh (`4, 5, 6, 7, 8`) → `TP`** (thay đổi hành vi thật ở nhánh B08.b, có hiệu ứng fan-out từ cùng nhánh cha `src/plan.mjs:1906`), và **2 mục gọi hàm chuẩn hóa chuỗi thuần (`1, 2`, `normalizePath`) → `FP`** (hàm tiện ích thuần, không quyết định logic lược).
+> - **Khi phải lược ngữ cảnh phụ (`B08.b`: `primaryRequests <= maxRequests < requiredRequests`):** trước PR #25, `blockedBeforeNetwork === true` nên toàn bộ khối này **không chạy**; sau PR #25, `blockedBeforeNetwork === false` và `finalPackets` là tập gói **đã đóng gói lại sau khi lược `trimmedContextUnits`**, có thể khác số gói (ví dụ giảm về `1` gói thì không dựng `crossPacketDependencies`) và khác nội dung so với phương án đầy đủ. Tại HEAD PR #25, [`test/plan.test.mjs#L919-L937`](https://github.com/thuythihoa1970/diff-fox/blob/9a99d9aa7d3d2c29044e2954afa53e3502aa6126/test/plan.test.mjs#L919-L937) xác nhận đoạn `c6.ts` phía `current` bị đánh dấu `blocked` (`reason: 'budget_exceeded'`, `packetParts: []`), ngân sách/số gói được đo lại khớp `finalPackets` (`5` gói), và **không có cạnh xuất phát (`fromNodeId`) từ `c6.ts::*`** trong `manifest.crossPacketDependencies` (*phạm vi hạn chế: test này không kiểm tra mọi cạnh đi tới `toNodeId` của `c6.ts`*).
+> - **Lịch sử chấm lại sau review:** Bản đầu [`5c8d3c1f`](https://github.com/thuythihoa1970/diff-fox/commit/5c8d3c1fd3a261c0fab6ca6f46a8e76c11b8f5f7) chấm **`4 TP / 8 FP` (`4/12 = 33,3%`)** do gộp cả 7 `guard` tại `src/plan.mjs:1906` thành `FP` ("đổi tên biến"). Sau vòng review, đã đối chiếu lại 2 trường hợp (đủ ngân sách vs lược `B08.b`) và chấm lại tại [`86a7a991`](https://github.com/thuythihoa1970/diff-fox/commit/86a7a9910aa6709626507feaace8939f55d39e98) theo tác động tại từng vị trí gọi: **5 mục lập chỉ mục gói/cạnh (`4, 5, 6, 7, 8`) → `TP`** (có hiệu ứng fan-out từ nhánh cha `src/plan.mjs:1906`), và **2 mục gọi hàm chuẩn hóa chuỗi thuần (`1, 2`, `normalizePath`) → `FP`** → **`9 TP / 3 FP` (`9/12 = 75,0%`)**.
 
 | # | Luật / Vị trí | Ký hiệu | Nhãn | Lý do đối chiếu diff tĩnh |
 | --- | --- | --- | --- | --- |
@@ -333,9 +340,9 @@ node bin/difffox.mjs --repo . \
 | 11 | `guard` · `src/cli.mjs:1077` | `runCli` | `TP` | Thêm nhánh `ai.blockReason === 'max_requests_exceeded' && ai.limits` in gợi ý thu hẹp trên `stderr`. |
 | 12 | `guard` · `web/ai.js:306` | `renderPlanSummaryHtml` | `TP` | Thêm nhánh hiển thị `primaryRequests` và banner B08.a/B08.b. |
 
-- **Điểm bỏ sót tĩnh (`FN = 3/6` đơn vị đối chứng tĩnh JS/TS khóa trước, tách riêng khỏi `2` tệp `skipped` là `dist/index.html`, `docs/context-v1.md`):**
-  - **Không có `advice.item` trực tiếp (`3` đơn vị `FN`):** (1) `src/cli.mjs::formatCliFlagArg` (hàm mới POSIX shell-quoting — trọng tâm commit vá cuối `9a99d9aa`), (2) `web/ai-state.js::BLOCK_REASON_LABELS` (cập nhật chuỗi hằng), (3) `src/session.mjs::KNOWN_INTERNAL_ERROR_CODES` (+1 dòng `'max_requests_exceeded'`; vẫn được bắt ở `impacts` bên dưới).
-  - **Đã có tín hiệu trực tiếp (`3` đơn vị):** `src/plan.mjs::planReview`, `src/cli.mjs` (`formatPreviewText`/`runCli`), `web/ai.js::renderPlanSummaryHtml`.
+- **Điểm bỏ sót tĩnh (`FN = 3/6` — phân nhóm hậu nghiệm, ánh xạ về `GT-25-*` gốc, không phải mẫu số khóa trước; tách riêng khỏi `GT-25-4` `skipped` `dist/index.html`, `docs/context-v1.md`):**
+  - **Không có `advice.item` trực tiếp (`3` đơn vị `FN`):** (1) hàm mới `src/cli.mjs::formatCliFlagArg` (POSIX shell-quoting — trọng tâm commit vá cuối `9a99d9aa`, ánh xạ `GT-25-2`), (2) `web/ai-state.js::BLOCK_REASON_LABELS` (cập nhật chuỗi hằng, ánh xạ `GT-25-3`), (3) `src/session.mjs::KNOWN_INTERNAL_ERROR_CODES` (+1 dòng `'max_requests_exceeded'`, ánh xạ `GT-25-3`; vẫn được bắt ở `impacts` bên dưới).
+  - **Đã có tín hiệu trực tiếp (`3` đơn vị):** `src/plan.mjs::planReview` (`→ GT-25-1`), `src/cli.mjs` (`formatPreviewText`/`runCli`, `→ GT-25-2`), `web/ai.js::renderPlanSummaryHtml` (`→ GT-25-3`).
   - *Lưu ý:* `Recall` phát hiện lỗi ẩn vẫn là `N/A`.
 - **Đối chiếu `impacts` (`14/14` `TP` — liệt kê đầy đủ từng đường gọi, tách rõ nút gốc chưa sửa vs tệp gốc):**
 
@@ -356,7 +363,7 @@ node bin/difffox.mjs --repo . \
 | 13 | Kiểm thử | `test/release-v05.test.mjs::runBlocked` | **Tệp có sửa nút khác** | `src/cli.mjs::runCli` | `runBlocked → src/cli.mjs::runCli` (`base L571` → `HEAD L616`) | `TP` |
 | 14 | Kiểm thử | `test/release-v05.test.mjs::previewTarget` | **Tệp có sửa nút khác** | `src/cli.mjs::runCli` | `previewTarget → src/cli.mjs::runCli` (`base L748` → `HEAD L793`) | `TP` |
 
-- **Tổng hợp số đếm Ca 3:** `advice.items`: `TP = 9`, `FP = 3`, `Unverified = 0`, mẫu số = `12` → `Precision = 9/12 (75,0%)` *(lưu ý hiệu ứng fan-out: `5/9` `TP` cùng bắt nguồn từ nhánh cha `src/plan.mjs:1906`)*; `FN` trên đơn vị đối chứng tĩnh = `3/6`; `Recall` lỗi ẩn = `N/A`. `impacts`: `4/4` sản phẩm (`4` tệp chưa sửa) + `10/10` test (`2` tệp chưa sửa + `8` tệp có sửa nút khác) (`Recall = N/A`).
+- **Tổng hợp số đếm Ca 3:** `advice.items`: `TP = 9`, `FP = 3`, `Unverified = 0`, mẫu số = `12` → `Precision = 9/12 (75,0%)` *(chấm lại sau review từ `4/12` ở `5c8d3c1f`, lưu ý hiệu ứng fan-out: `5/9` `TP` cùng bắt nguồn từ nhánh cha `src/plan.mjs:1906`)*; `FN` (phân nhóm hậu nghiệm) = `3/6`; `Recall` lỗi ẩn = `N/A`. `impacts`: `4/4` sản phẩm (`4` tệp chưa sửa) + `10/10` test (`2` tệp chưa sửa + `8` tệp có sửa nút khác) (`Recall = N/A`).
 
 ---
 
