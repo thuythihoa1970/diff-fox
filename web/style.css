@@ -3158,3 +3158,105 @@ main {
   padding-top: 6px;
   font-size: 0.78rem;
 }
+
+/* DF-605: Local Git bridge disclosure, bucket pills, and stale banner (grayscale-safe) */
+.lg-disclosure {
+  border: 1.5px solid #202336;
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #f6f7fb;
+  display: grid;
+  gap: 6px;
+  font-size: 0.82rem;
+}
+.lg-disclosure ul {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 3px;
+}
+.lg-setup-cmd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed #cfd5e3;
+}
+.lg-setup-cmd code {
+  background: #ffffff;
+  border: 1px solid #cfd5e3;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 0.78rem;
+}
+.lg-scope-fieldset {
+  border: 1px solid #d7dce8;
+  border-radius: 9px;
+  padding: 8px 10px;
+  margin: 0;
+}
+.lg-scope-fieldset legend {
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0 4px;
+}
+.lg-scope-radios {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.lg-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+.lg-buckets-line {
+  font-size: 0.8rem;
+  color: #2d354a;
+  background: #f6f7fb;
+  border: 1px solid #d7dce8;
+  border-radius: 8px;
+  padding: 6px 9px;
+}
+.lg-bucket-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.lg-bucket-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px dashed #8a93a6;
+  font-size: 0.73rem;
+  font-weight: 600;
+  color: #464f66;
+  background: #ffffff;
+}
+.lg-bucket-pill.is-in {
+  border: 1.5px solid #202336;
+  color: #202336;
+  background: #eef0f7;
+}
+.lg-bucket-pill.is-warn {
+  border: 1.5px solid #6d1925;
+  color: #6d1925;
+  background: #fff3f4;
+}
+.lg-stale-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  border: 2px solid #6d1925;
+  background: #fff3f4;
+  color: #6d1925;
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 0.81rem;
+}

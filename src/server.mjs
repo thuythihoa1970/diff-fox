@@ -5,13 +5,41 @@ import { generate, listModels } from './providers.mjs';
 import { providers, providerName, modelName } from './models.mjs';
 import { DEFAULT_LIMITS } from './plan.mjs';
 import { sanitizeOutgoingPacket } from './run-core.mjs';
+import {
+  LocalGitError,
+  checkLocalGitSnapshot,
+  createLocalRepoRegistry,
+  inspectLocalRepo,
+  loadLocalGitReview,
+} from './git-local.mjs';
+import { sanitizeReportForOutput } from './session.mjs';
+import { redactSecrets } from './shared.mjs';
+
+const LOCAL_GIT_ENDPOINTS = new Set([
+  '/api/local-git/status',
+  '/api/local-git/inspect',
+  '/api/local-git/load',
+  '/api/local-git/check',
+]);
+
+function safeErrText(msg, fallback = 'Yêu cầu không hợp lệ.') {
+  return redactSecrets(String(msg || fallback), { redactLocalPaths: true });
+}
 
 function equal(a, b) {
   const x = Buffer.from(a || ''),
     y = Buffer.from(b || '');
   return x.length === y.length && timingSafeEqual(x, y);
 }
-export function server({ env = process.env, pair, allowedOrigin, fetcher } = {}) {
+export function server({
+  env = process.env,
+  pair,
+  allowedOrigin,
+  fetcher,
+  repos = [],
+  localGitTestHooks = null,
+} = {}) {
+  const localRepoRegistry = createLocalRepoRegistry(repos);
   return createServer(async (req, res) => {
     const path = req.url;
     const port = req.socket.localPort;
@@ -32,11 +60,11 @@ export function server({ env = process.env, pair, allowedOrigin, fetcher } = {})
         },
         403,
       );
-    if (path === '/api/ai') {
+    const guardLoopbackPost = async () => {
       const own = origin === 'http://' + host;
       const paired = !!pair && !!allowedOrigin && origin === allowedOrigin;
-      if (!own && !paired)
-        return json(
+      if (!own && !paired) {
+        json(
           {
             error: 'Hãy mở DiffFox từ máy cục bộ hoặc ghép nối lại.',
             code: 'forbidden_origin',
@@ -46,6 +74,8 @@ export function server({ env = process.env, pair, allowedOrigin, fetcher } = {})
           },
           403,
         );
+        return null;
+      }
       if (paired) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
@@ -53,13 +83,16 @@ export function server({ env = process.env, pair, allowedOrigin, fetcher } = {})
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-DiffFox');
         res.setHeader('Access-Control-Allow-Private-Network', 'true');
       }
-      if (req.method === 'OPTIONS') return res.writeHead(204).end();
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204).end();
+        return null;
+      }
       if (
         req.method !== 'POST' ||
         !req.headers['content-type']?.startsWith('application/json') ||
         !equal(req.headers['x-difffox'], own ? 'local' : pair)
-      )
-        return json(
+      ) {
+        json(
           {
             error: 'Mã ghép nối không hợp lệ hoặc đã hết hạn.',
             code: 'invalid_pairing',
@@ -69,44 +102,133 @@ export function server({ env = process.env, pair, allowedOrigin, fetcher } = {})
           },
           403,
         );
+        return null;
+      }
       const controller = new AbortController();
       res.once('close', () => {
         if (!res.writableEnded) controller.abort();
       });
-      const opts = { env, fetcher, signal: controller.signal };
-      try {
-        const chunks = [];
-        let bytes = 0;
-        for await (const chunk of req) {
-          bytes += chunk.length;
-          if (bytes > 200000)
-            return json(
-              {
-                error: 'Gói review quá lớn.',
-                code: 'payload_too_large',
-                deliveryStatus: 'not_sent',
-                providerState: 'not_called',
-                providerCalled: false,
-              },
-              413,
-            );
-          chunks.push(chunk);
-        }
-        let input;
-        try {
-          input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        } catch {
-          return json(
+      const chunks = [];
+      let bytes = 0;
+      for await (const chunk of req) {
+        bytes += chunk.length;
+        if (bytes > 200000) {
+          json(
             {
-              error: 'JSON không hợp lệ.',
-              code: 'invalid_json',
+              error: 'Gói review quá lớn.',
+              code: 'payload_too_large',
               deliveryStatus: 'not_sent',
               providerState: 'not_called',
               providerCalled: false,
             },
-            400,
+            413,
           );
+          return null;
         }
+        chunks.push(chunk);
+      }
+      try {
+        const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        return { input, signal: controller.signal };
+      } catch {
+        json(
+          {
+            error: 'JSON không hợp lệ.',
+            code: 'invalid_json',
+            deliveryStatus: 'not_sent',
+            providerState: 'not_called',
+            providerCalled: false,
+          },
+          400,
+        );
+        return null;
+      }
+    };
+
+    if (LOCAL_GIT_ENDPOINTS.has(path)) {
+      const guarded = await guardLoopbackPost();
+      if (!guarded) return;
+      const { input, signal } = guarded;
+      try {
+        if (path === '/api/local-git/status') {
+          return json({
+            ok: true,
+            connected: true,
+            readOnly: true,
+            externalNetwork: false,
+            repos: localRepoRegistry.listPublic(),
+          });
+        }
+        const entry = localRepoRegistry.get(input?.repoId);
+        if (path === '/api/local-git/inspect') {
+          const info = await inspectLocalRepo(entry, {
+            dir: input?.dir || '',
+            signal,
+            testHooks: localGitTestHooks,
+          });
+          return json(info);
+        }
+        if (path === '/api/local-git/load') {
+          const rawModel = await loadLocalGitReview(entry, {
+            scopeMode: input?.scopeMode || 'commits',
+            baseRef: input?.baseRef || 'main',
+            headRef: input?.headRef || 'HEAD',
+            direct: Boolean(input?.direct),
+            dir: input?.dir || '',
+            includeUntracked: Boolean(input?.includeUntracked),
+            task: typeof input?.task === 'string' ? input.task : '',
+            signal,
+            testHooks: localGitTestHooks,
+          });
+          const cleanModel = sanitizeReportForOutput(rawModel);
+          return json({ model: cleanModel });
+        }
+        if (path === '/api/local-git/check') {
+          const result = await checkLocalGitSnapshot(entry, {
+            scopeMode: input?.scopeMode || 'commits',
+            baseRef: input?.baseRef || 'main',
+            headRef: input?.headRef || 'HEAD',
+            direct: Boolean(input?.direct),
+            dir: input?.dir || '',
+            includeUntracked: Boolean(input?.includeUntracked),
+            expectedFingerprint: input?.expectedFingerprint || '',
+            expectedParts: input?.expectedParts || {},
+            signal,
+            testHooks: localGitTestHooks,
+          });
+          return json(result);
+        }
+      } catch (err) {
+        if (res.destroyed || res.writableEnded) return;
+        if (err instanceof LocalGitError) {
+          const payload = {
+            error: safeErrText(err.message, err.code),
+            code: err.code,
+          };
+          if (err.details && typeof err.details === 'object') {
+            if (Array.isArray(err.details.changedParts)) payload.changedParts = err.details.changedParts;
+            if (err.details.buckets) payload.buckets = err.details.buckets;
+            if (err.details.scopeMode) payload.scopeMode = err.details.scopeMode;
+          }
+          return json(payload, err.status || 400);
+        }
+        return json(
+          {
+            error: safeErrText(err?.message, 'Local Git read error.'),
+            code: 'git_error',
+          },
+          400,
+        );
+      }
+      return;
+    }
+
+    if (path === '/api/ai') {
+      const guarded = await guardLoopbackPost();
+      if (!guarded) return;
+      const { input, signal } = guarded;
+      const opts = { env, fetcher, signal };
+      try {
         const id = providerName(input?.provider);
         if (input.action === 'status')
           return json({ ready: !providers[id].key || !!env[providers[id].key]?.trim() });

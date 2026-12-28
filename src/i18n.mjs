@@ -112,6 +112,7 @@ const EN = Object.freeze({
   'sourceTag.gitReport': '[GIT REPORT]',
   'sourceTag.localReport': '[LOCAL REPORT]',
   'sourceTag.githubPublic': '[PUBLIC GITHUB PR]',
+  'sourceTag.localGit': '[LOCAL GIT]',
 
   // Start screen / Switch source
   'start.headerBadge': '[LOCAL · READ-ONLY GITHUB ON CLICK · 0 TOKEN]',
@@ -198,13 +199,13 @@ const EN = Object.freeze({
   'src.folders.badge': '[ADVANCED v0.5]',
   'src.folders.title': 'Two local JS/TS folders',
   'src.folders.desc': 'Pick two matching root folders to analyze multiple JS/TS files when Worker is available.',
-  'src.git_local.badge': '[NOT INTEGRATED]',
-  'src.git_local.title': 'Read local Git repo directly in browser',
-  'src.git_local.desc': 'Opening .git directories or listing local commits directly in browser is not yet supported.',
+  'src.git_local.badge': '[LOCAL BRIDGE]',
+  'src.git_local.title': 'Local Git repository (read-only bridge)',
+  'src.git_local.desc': 'Review commits, staged, unstaged, or working tree from allowlisted --repo directories via 127.0.0.1.',
   'src.git_local.reasonSample':
-    'Direct local Git reading is [NOT INTEGRATED] because browsers cannot safely grant direct .git access. Use Git CLI to export review.html/review.json locally, open a public GitHub PR, or try [SAMPLE].',
+    'Connect to the read-only loopback bridge (npm start -- --repo <path>) to review local Git changes without copying code.',
   'src.git_local.reasonNoSample':
-    'Direct local Git reading is [NOT INTEGRATED] because browsers cannot safely grant direct .git access. Use Git CLI to export review.html/review.json locally or open a JSON report.',
+    'Connect to the read-only loopback bridge (npm start -- --repo <path>) to review local Git changes without copying code.',
   'src.workerNotice.badge': '[NO WORKER]',
   'src.workerNotice.title.github_pr': 'Public GitHub PR requires Web Worker',
   'src.workerNotice.title.paste': 'Paste code requires Web Worker',
@@ -213,6 +214,7 @@ const EN = Object.freeze({
     'Reduced HTML opened via file:// does not embed the local analyzer (Worker). Use JSON / CI results, read-only Git CLI, or open the full release/DiffFox.html.',
 
   // Source tabs
+  'tab.local_git': 'Local Git',
   'tab.github_pr': 'Public GitHub PR',
   'tab.json': 'JSON / CI',
   'tab.cli': 'Git CLI',
@@ -783,7 +785,7 @@ const EN = Object.freeze({
   'modal.helpStartTransparency': 'Data transparency',
   'modal.helpStartFootSample': 'Open [SAMPLE] with no token, paste a public GitHub PR URL, or use Git CLI / JSON reports.',
   'modal.helpStartFootCli': 'CLI-exported HTML does not embed the sample PR. Use JSON / CI reports or read-only Git CLI.',
-  'modal.helpStartLocked': 'Direct local Git reading remains [NOT INTEGRATED].',
+  'modal.helpStartLocked': 'Local Git review uses the explicit read-only 127.0.0.1 bridge (--repo).',
   'modal.helpTitle': 'How to read this report',
   'modal.help1Title': '1. Start from requirements',
   'modal.help1Text': 'Select a criterion to match with code, inspect conditions, and record notes. Confirm only after checking.',
@@ -861,6 +863,134 @@ const EN = Object.freeze({
   'md.outsidePending': 'Outside analysis · {files}',
   'md.diagnostics': 'Syntax errors · {count}',
   'md.footer': 'Static graph only aids tracing. DiffFox does not execute PR tests.',
+
+  // DF-605: Local Git bridge UI, scope strip, freshness, errors, and Markdown
+  'lg.disclosureTitle': 'Browser limits & read-only permissions (shown before access)',
+  'lg.disclosure1': 'Browsers cannot safely read .git directly. DiffFox connects only to the local 127.0.0.1 bridge.',
+  'lg.disclosure2': 'Reads ONLY repositories explicitly registered via --repo. Never browses arbitrary directories or exposes machine paths.',
+  'lg.disclosure3': 'Never modifies working tree or .git/index (--no-optional-locks), never executes repo hooks, filters, or code.',
+  'lg.disclosure4': '0 external network calls, 0 automatic AI calls, 0 GitHub writes.',
+  'lg.setupLabel': 'Start bridge (1 command):',
+  'lg.pairLabel': 'Session pairing code (from --pair file terminal output)',
+  'lg.pairPlaceholder': '36-char hex session code',
+  'lg.pairHint': 'Only needed when opened from file://. On http://127.0.0.1:4173 no pairing code is required.',
+  'lg.statusDisconnected': '[DISCONNECTED]',
+  'lg.statusConnected': '[CONNECTED · {count} allowed repo(s)]',
+  'lg.connectBtn': 'Connect Local Bridge',
+  'lg.connectingBtn': 'Connecting…',
+  'lg.refreshBtn': 'Refresh',
+  'lg.noReposHint': 'Connected, but no --repo paths were passed when starting the bridge. Restart with: npm start -- --repo <path>',
+  'lg.repoLabel': 'Repository (allowlist)',
+  'lg.scopeLabel': 'Comparison scope',
+  'lg.scope.commits': 'Commits (base..HEAD)',
+  'lg.scope.staged': 'Staged (HEAD → index)',
+  'lg.scope.unstaged': 'Unstaged (index → working)',
+  'lg.scope.working': 'Working tree (HEAD → working)',
+  'lg.baseRefLabel': 'Base ref',
+  'lg.headRefLabel': 'Head ref',
+  'lg.directCompare': 'Direct compare (no merge-base)',
+  'lg.dirLabel': 'Subdirectory filter (optional)',
+  'lg.dirPlaceholder': 'e.g. src/billing',
+  'lg.includeUntracked': 'Include untracked JS/TS files (Working mode only)',
+  'lg.loadBtn': 'Load Local Git',
+  'lg.loadingBtn': 'Reading snapshot T1→T2…',
+  'lg.reloadLatestBtn': 'Reload latest snapshot',
+  'lg.switchWorkingBtn': 'Switch to Working tree',
+  'lg.switchStagedBtn': 'View Staged',
+  'lg.switchUnstagedBtn': 'View Unstaged',
+  'lg.checkReloadBtn': 'Check & Reload',
+  'lg.checkingBtn': 'Checking…',
+  'lg.cancelCheckBtn': 'Cancel check',
+  'lg.bucketsSummary': 'Detected: {staged} staged · {unstaged} unstaged · {untracked} untracked{conflicts}',
+  'lg.bucketsConflicts': ' · {count} index conflict(s)',
+  'lg.bucketCommitted': 'Committed {count}',
+  'lg.bucketStaged': 'Staged {count}',
+  'lg.bucketUnstaged': 'Unstaged {count}',
+  'lg.bucketUntracked': 'Untracked {count}',
+  'lg.bucketConflicts': 'Conflicts {count}',
+  'lg.inScope': 'in',
+  'lg.outScope': 'out',
+  'lg.scopeBadgeVerified': '[VERIFIED SNAPSHOT]',
+  'lg.scopeBadgeIncomplete': '[INCOMPLETE SCOPE]',
+  'lg.scopeBadgeStale': '[SOURCE CHANGED · STALE]',
+  'lg.scopeBadgeOffline': '[UNVERIFIED · CHECK FAILED]',
+  'lg.scopeBadgeCancelled': '[UNVERIFIED · CHECK CANCELLED]',
+  'lg.scopeLine': '{total} changed · {analyzed} analyzed · {skipped} skipped · {unverified} unverified',
+  'lg.scopeLineMode': ' · {count} mode-only',
+  'lg.detailsSummary': 'View files, buckets & limits ({scope})',
+  'lg.shaRow': 'base {base} → HEAD {head}',
+  'lg.dirRow': 'dir: {dir}',
+  'lg.fileModeYes': 'core.fileMode: tracked (owner bit 0o100)',
+  'lg.fileModeNo': 'core.fileMode: not tracked',
+  'lg.rawByteWarn': 'Raw-byte comparison active (repo filters were NOT executed). Detected rules: {rules}. Result may differ from filtered git diff.',
+  'lg.revertedHint': 'Some files were staged then reverted to HEAD in working tree; inspect Staged and Unstaged separately.',
+  'lg.groupModeChanges': 'Mode-only changes ({count} · content unchanged)',
+  'lg.groupUnverified': 'Unverified ({count} — blocks ready)',
+  'lg.groupSkipped': 'Skipped ({count})',
+  'lg.groupAnalyzed': 'Analyzed ({count})',
+  'lg.modeUnchangedTag': '{oldMode} → {newMode} · content unchanged ({bucket})',
+  'lg.stagesTag': 'stages {stages}',
+  'lg.staleBannerTitle': 'Source changed or check unverified — old ready conclusion locked',
+  'lg.staleBannerDetail.source_changed': 'Repository changed after opening ({parts}). Notes are preserved; confirm reset to false.',
+  'lg.staleBannerDetail.unverified_offline': 'Could not reach the 127.0.0.1 bridge to verify source freshness. Notes are preserved; confirm reset to false.',
+  'lg.staleBannerDetail.unverified_cancelled': 'Freshness verification was cancelled. Notes are preserved; confirm reset to false.',
+  'lg.staleCheckStatus': 'Verifying local Git source before concluding…',
+  'lg.reason.file_too_large': 'exceeds 1 MiB per-file limit',
+  'lg.reason.symlink': 'symbolic link (not dereferenced)',
+  'lg.reason.symlink_outside_repo': 'symlink pointing outside repo (not read)',
+  'lg.reason.submodule': 'git submodule (not read)',
+  'lg.reason.missing_object': 'missing local Git object',
+  'lg.reason.read_error': 'cannot read file safely',
+  'lg.reason.invalid_path': 'unsafe or invalid path',
+  'lg.reason.index_conflict': 'unmerged index conflict (cannot analyze reliably)',
+  'lg.reason.staged_reverted_in_working': 'staged then reverted to HEAD in working tree (inspect Staged & Unstaged separately)',
+  'lg.reason.mode_unverifiable': 'executable mode cannot be verified while core.fileMode=true',
+  'lg.reason.content_conversion_unverified_raw_bytes': 'filter/working-tree-encoding rule detected; compared raw bytes without running repo filters',
+  'lg.reason.binary': 'binary file',
+  'lg.reason.non_source': 'outside JS/TS static analysis scope',
+  'lg.reason.ignored_dir': 'ignored directory',
+  'lg.err.repo_not_allowed': 'Repository is not in the explicit --repo allowlist.',
+  'lg.err.invalid_repo': 'Selected repository is invalid or inaccessible.',
+  'lg.err.not_repo_root_or_nested_subdir': 'Path is not a Git repository root (nested subdirectories of a parent repo are rejected).',
+  'lg.err.gitdir_symlink_not_allowed': 'Symlink .git directories are rejected before running Git.',
+  'lg.err.gitfile_unsupported': 'Gitfiles (.git file / linked worktrees / submodules) are unsupported for read-boundary safety.',
+  'lg.err.commondir_unsupported': '.git/commondir is unsupported for read-boundary safety.',
+  'lg.err.alternates_unsupported': '.git/objects/info/alternates is unsupported for read-boundary safety.',
+  'lg.err.git_metadata_symlink_not_allowed': 'Symlink found inside .git metadata (rejected before running Git).',
+  'lg.err.git_metadata_scan_limit': '.git metadata exceeded safe scan limits.',
+  'lg.err.bare_repo_unsupported': 'Bare repositories are unsupported.',
+  'lg.err.unsafe_repo_config_include': '.git/config [include]/[includeIf] is rejected for read-boundary safety.',
+  'lg.err.unsafe_repo_config': 'Unsafe or unreadable .git/config rejected.',
+  'lg.err.invalid_ref': 'Invalid ref name.',
+  'lg.err.invalid_dir': 'Invalid repository-relative subdirectory filter.',
+  'lg.err.invalid_scope': 'Unsupported Local Git scope mode.',
+  'lg.err.missing_ref': 'Requested ref was not found in this repository.',
+  'lg.err.no_diff': 'No supported changes found in the selected scope.',
+  'lg.err.source_changed': 'Repository changed during read snapshot (T1 → T2). Partial result discarded; reload latest snapshot.',
+  'lg.err.budget_exceeded': 'Diff exceeds 3,500 files or 20 MiB per side. Narrow down using a subdirectory.',
+  'lg.err.missing_object': 'Missing local Git object (partial/shallow clone).',
+  'lg.err.aborted': 'Local Git operation was cancelled. Active session kept unchanged.',
+  'lg.err.bridge_offline': 'Could not connect to local bridge on 127.0.0.1. Run npm start -- --repo <path>.',
+  'lg.err.pairing_required': 'Pairing code required when opening from file://. Run bridge with --pair file.',
+  'lg.err.invalid_pairing': 'Pairing code is invalid or expired.',
+  'lg.err.external_network_blocked': 'Blocked non-loopback URL. Local Git bridge only talks to 127.0.0.1.',
+  'lg.err.git_error': 'Local Git read command failed.',
+  'lg.noDiffTitle': 'No changes in selected scope',
+  'lg.driftTitle': 'Source changed while reading (no data mixed)',
+  'advice.pending.localGitIncomplete': 'Local Git scope is incomplete or unverified ({reasons}). Cannot approve merge even if out-of-scope files are marked viewed.',
+  'advice.pending.localGitStale': 'Local Git source changed since loading ({parts}). Re-verify or reload latest snapshot before approving.',
+  'advice.pending.localGitOffline': 'Could not verify Local Git freshness (bridge disconnected). Reconnect and re-verify before approving.',
+  'advice.pending.localGitCancelled': 'Local Git freshness verification was cancelled. Re-verify before approving.',
+  'md.localGitTitle': 'Local Git Scope & Snapshot',
+  'md.localGitRepo': 'Repository',
+  'md.localGitScope': 'Scope mode',
+  'md.localGitBuckets': 'Buckets',
+  'md.localGitModeChanges': 'Mode-only changes (content unchanged)',
+  'md.localGitUnverified': 'Unverified items (blocks approval)',
+  'md.localGitSkipped': 'Skipped items',
+  'md.localGitRawBytes': 'RAW-BYTE COMPARISON',
+  'md.localGitIncompleteWarn': 'INCOMPLETE SCOPE: unverified local Git items block merge approval.',
+  'md.localGitStaleWarn': 'SOURCE CHANGED / UNVERIFIED: previous ready conclusion is invalidated ({status}).',
 });
 
 const VI = Object.freeze({
@@ -904,6 +1034,7 @@ const VI = Object.freeze({
   'sourceTag.gitReport': '[BÁO CÁO GIT]',
   'sourceTag.localReport': '[BÁO CÁO CỤC BỘ]',
   'sourceTag.githubPublic': '[PR GITHUB CÔNG KHAI]',
+  'sourceTag.localGit': '[GIT CỤC BỘ]',
 
   'start.headerBadge': '[CỤC BỘ · CHỈ ĐỌC GITHUB KHI BẤM TẢI · 0 TOKEN]',
   'start.helpTitle': 'Hướng dẫn và phạm vi phân tích',
@@ -986,13 +1117,13 @@ const VI = Object.freeze({
   'src.folders.badge': '[NÂNG CAO v0.5]',
   'src.folders.title': 'Hai thư mục JS/TS cục bộ',
   'src.folders.desc': 'Chọn hai thư mục gốc tương ứng để phân tích tĩnh nhiều tệp khi môi trường hỗ trợ Worker.',
-  'src.git_local.badge': '[CHƯA TÍCH HỢP]',
-  'src.git_local.title': 'Đọc kho Git local trực tiếp từ trình duyệt',
-  'src.git_local.desc': 'Chưa hỗ trợ mở thư mục .git hoặc liệt kê commit trực tiếp trong trình duyệt.',
+  'src.git_local.badge': '[CẦU NỐI CỤC BỘ]',
+  'src.git_local.title': 'Kho Git cục bộ (cầu nối chỉ đọc)',
+  'src.git_local.desc': 'Review commits, staged, unstaged hoặc working tree từ danh sách --repo qua 127.0.0.1.',
   'src.git_local.reasonSample':
-    'Tính năng đọc Git local trực tiếp đang ở trạng thái [CHƯA TÍCH HỢP] vì trình duyệt không cấp quyền đọc .git an toàn. Hãy chạy lệnh Git CLI để xuất review.html/review.json cục bộ, mở PR GitHub công khai hoặc thử PR mẫu [MẪU].',
+    'Kết nối tới cầu nối chỉ đọc 127.0.0.1 (npm start -- --repo <path>) để review Git cục bộ không cần sao chép mã.',
   'src.git_local.reasonNoSample':
-    'Tính năng đọc Git local trực tiếp đang ở trạng thái [CHƯA TÍCH HỢP] vì trình duyệt không cấp quyền đọc .git an toàn. Hãy chạy lệnh Git CLI để xuất review.html/review.json cục bộ hoặc mở báo cáo JSON.',
+    'Kết nối tới cầu nối chỉ đọc 127.0.0.1 (npm start -- --repo <path>) để review Git cục bộ không cần sao chép mã.',
   'src.workerNotice.badge': '[THIẾU WORKER]',
   'src.workerNotice.title.github_pr': 'PR GitHub công khai cần Web Worker',
   'src.workerNotice.title.paste': 'Dán code cần Web Worker',
@@ -1000,6 +1131,7 @@ const VI = Object.freeze({
   'src.workerNotice.msg':
     'Bản báo cáo HTML rút gọn mở qua file:// không nhúng bộ phân tích cục bộ (Worker). Hãy dùng thẻ JSON / kết quả CI, lệnh Git CLI chỉ đọc commit, hoặc mở bản đầy đủ release/DiffFox.html.',
 
+  'tab.local_git': 'Git cục bộ',
   'tab.github_pr': 'PR GitHub công khai',
   'tab.json': 'JSON / CI',
   'tab.cli': 'Git CLI',
@@ -1558,7 +1690,7 @@ const VI = Object.freeze({
   'modal.helpStartTransparency': 'Minh bạch dữ liệu',
   'modal.helpStartFootSample': 'Mở PR mẫu [MẪU] không cần token, dán URL PR GitHub công khai, hoặc dùng Git CLI / báo cáo JSON.',
   'modal.helpStartFootCli': 'Bản HTML do CLI xuất không nhúng PR mẫu. Hãy dùng báo cáo JSON / kết quả CI hoặc lệnh Git CLI chỉ đọc commit.',
-  'modal.helpStartLocked': 'Nguồn đọc Git local trực tiếp hiện ở trạng thái [CHƯA TÍCH HỢP].',
+  'modal.helpStartLocked': 'Review Git cục bộ dùng cầu nối chỉ đọc 127.0.0.1 tường minh (--repo).',
   'modal.helpTitle': 'Cách đọc báo cáo',
   'modal.help1Title': '1. Bắt đầu từ yêu cầu',
   'modal.help1Text': 'Chọn một tiêu chí để đối chiếu với mã, xem điều kiện và thêm ghi chú. Chỉ xác nhận sau khi kiểm tra. Bấm vào hàm để xem các nơi sử dụng.',
@@ -1634,6 +1766,133 @@ const VI = Object.freeze({
   'md.outsidePending': 'Ngoài phân tích · {files}',
   'md.diagnostics': 'Lỗi cú pháp · {count}',
   'md.footer': 'Đồ thị tĩnh chỉ hỗ trợ truy vết. DiffFox không chạy kiểm thử của PR.',
+
+  'lg.disclosureTitle': 'Giới hạn trình duyệt & quyền chỉ đọc (hiển thị trước khi truy cập)',
+  'lg.disclosure1': 'Trình duyệt không thể đọc .git trực tiếp an toàn. DiffFox chỉ kết nối tới cầu nối cục bộ 127.0.0.1.',
+  'lg.disclosure2': 'Chỉ đọc repo được khai báo tường minh qua --repo. Không duyệt thư mục tùy ý và không lộ đường dẫn máy.',
+  'lg.disclosure3': 'Không sửa working tree hay .git/index (--no-optional-locks), không chạy hook, bộ lọc hay mã nguồn repo.',
+  'lg.disclosure4': '0 gọi mạng ngoài máy, 0 gọi AI tự động, 0 ghi lên GitHub.',
+  'lg.setupLabel': 'Khởi chạy cầu nối (1 lệnh):',
+  'lg.pairLabel': 'Mã ghép nối phiên (từ terminal --pair file)',
+  'lg.pairPlaceholder': 'Mã phiên 36 ký tự hex',
+  'lg.pairHint': 'Chỉ cần khi mở từ file://. Trên http://127.0.0.1:4173 không cần nhập mã ghép nối.',
+  'lg.statusDisconnected': '[CHƯA KẾT NỐI]',
+  'lg.statusConnected': '[ĐÃ KẾT NỐI · {count} repo được phép]',
+  'lg.connectBtn': 'Kết nối cầu nối cục bộ',
+  'lg.connectingBtn': 'Đang kết nối…',
+  'lg.refreshBtn': 'Làm mới',
+  'lg.noReposHint': 'Đã kết nối nhưng chưa truyền --repo nào khi chạy server. Khởi chạy lại với: npm start -- --repo <path>',
+  'lg.repoLabel': 'Kho mã (allowlist)',
+  'lg.scopeLabel': 'Phạm vi so sánh',
+  'lg.scope.commits': 'Commits (base..HEAD)',
+  'lg.scope.staged': 'Staged (HEAD → index)',
+  'lg.scope.unstaged': 'Unstaged (index → working)',
+  'lg.scope.working': 'Working tree (HEAD → working)',
+  'lg.baseRefLabel': 'Base ref',
+  'lg.headRefLabel': 'Head ref',
+  'lg.directCompare': 'So sánh trực tiếp (không dùng merge-base)',
+  'lg.dirLabel': 'Lọc thư mục con (tùy chọn)',
+  'lg.dirPlaceholder': 'vd: src/billing',
+  'lg.includeUntracked': 'Gồm tệp JS/TS untracked (chỉ chế độ Working)',
+  'lg.loadBtn': 'Tải Git cục bộ',
+  'lg.loadingBtn': 'Đang đọc ảnh chụp T1→T2…',
+  'lg.reloadLatestBtn': 'Tải lại bản chụp mới nhất',
+  'lg.switchWorkingBtn': 'Chuyển sang Working tree',
+  'lg.switchStagedBtn': 'Xem Staged',
+  'lg.switchUnstagedBtn': 'Xem Unstaged',
+  'lg.checkReloadBtn': 'Kiểm tra & Tải lại',
+  'lg.checkingBtn': 'Đang kiểm tra…',
+  'lg.cancelCheckBtn': 'Hủy kiểm tra',
+  'lg.bucketsSummary': 'Phát hiện: {staged} staged · {unstaged} unstaged · {untracked} untracked{conflicts}',
+  'lg.bucketsConflicts': ' · {count} xung đột index',
+  'lg.bucketCommitted': 'Committed {count}',
+  'lg.bucketStaged': 'Staged {count}',
+  'lg.bucketUnstaged': 'Unstaged {count}',
+  'lg.bucketUntracked': 'Untracked {count}',
+  'lg.bucketConflicts': 'Xung đột {count}',
+  'lg.inScope': 'trong phạm vi',
+  'lg.outScope': 'ngoài phạm vi',
+  'lg.scopeBadgeVerified': '[BẢN CHỤP ĐÃ XÁC MINH]',
+  'lg.scopeBadgeIncomplete': '[THIẾU PHẠM VI]',
+  'lg.scopeBadgeStale': '[NGUỒN ĐÃ ĐỔI · CŨ]',
+  'lg.scopeBadgeOffline': '[CHƯA XÁC MINH · MẤT KẾT NỐI]',
+  'lg.scopeBadgeCancelled': '[CHƯA XÁC MINH · ĐÃ HỦY]',
+  'lg.scopeLine': '{total} thay đổi · {analyzed} đã phân tích · {skipped} bỏ qua · {unverified} chưa xác minh',
+  'lg.scopeLineMode': ' · {count} chỉ đổi quyền',
+  'lg.detailsSummary': 'Xem tệp, bucket & giới hạn ({scope})',
+  'lg.shaRow': 'base {base} → HEAD {head}',
+  'lg.dirRow': 'thư mục: {dir}',
+  'lg.fileModeYes': 'core.fileMode: đang theo dõi (bit owner 0o100)',
+  'lg.fileModeNo': 'core.fileMode: không theo dõi',
+  'lg.rawByteWarn': 'Đang so sánh byte thô (KHÔNG chạy bộ lọc của repo). Quy tắc phát hiện: {rules}. Kết quả có thể khác git diff đã qua bộ lọc.',
+  'lg.revertedHint': 'Có tệp đã stage rồi sửa ngược về HEAD trong working tree; hãy xem riêng Staged và Unstaged.',
+  'lg.groupModeChanges': 'Chỉ đổi quyền thực thi ({count} · giữ nguyên nội dung)',
+  'lg.groupUnverified': 'Chưa xác minh ({count} — khóa ready)',
+  'lg.groupSkipped': 'Bỏ qua ({count})',
+  'lg.groupAnalyzed': 'Đã phân tích ({count})',
+  'lg.modeUnchangedTag': '{oldMode} → {newMode} · giữ nguyên nội dung ({bucket})',
+  'lg.stagesTag': 'stage {stages}',
+  'lg.staleBannerTitle': 'Nguồn đã đổi hoặc kiểm tra chưa xác minh — đã khóa kết luận ready cũ',
+  'lg.staleBannerDetail.source_changed': 'Repo đã thay đổi sau khi mở ({parts}). Đã giữ ghi chú; confirm đặt lại về false.',
+  'lg.staleBannerDetail.unverified_offline': 'Không kết nối được cầu nối 127.0.0.1 để kiểm tra lại nguồn. Đã giữ ghi chú; confirm đặt lại về false.',
+  'lg.staleBannerDetail.unverified_cancelled': 'Đã hủy kiểm tra độ mới nguồn. Đã giữ ghi chú; confirm đặt lại về false.',
+  'lg.staleCheckStatus': 'Đang tự động kiểm tra nguồn Git cục bộ trước khi kết luận…',
+  'lg.reason.file_too_large': 'vượt giới hạn 1 MiB mỗi tệp',
+  'lg.reason.symlink': 'liên kết mềm symlink (không theo đích)',
+  'lg.reason.symlink_outside_repo': 'symlink trỏ ra ngoài repo (không đọc)',
+  'lg.reason.submodule': 'git submodule (không đọc)',
+  'lg.reason.missing_object': 'thiếu đối tượng Git cục bộ',
+  'lg.reason.read_error': 'không thể đọc tệp an toàn',
+  'lg.reason.invalid_path': 'đường dẫn không an toàn hoặc không hợp lệ',
+  'lg.reason.index_conflict': 'xung đột trong index (chưa thể phân tích tin cậy)',
+  'lg.reason.staged_reverted_in_working': 'đã stage rồi sửa ngược về HEAD trong working tree (xem riêng Staged & Unstaged)',
+  'lg.reason.mode_unverifiable': 'không xác minh được quyền thực thi khi core.fileMode=true',
+  'lg.reason.content_conversion_unverified_raw_bytes': 'có quy tắc filter/working-tree-encoding; chỉ so byte thô, không chạy bộ lọc repo',
+  'lg.reason.binary': 'tệp nhị phân',
+  'lg.reason.non_source': 'ngoài phạm vi phân tích tĩnh JS/TS',
+  'lg.reason.ignored_dir': 'thư mục bị bỏ qua',
+  'lg.err.repo_not_allowed': 'Kho mã không nằm trong danh sách --repo được cấp quyền.',
+  'lg.err.invalid_repo': 'Kho mã không hợp lệ hoặc không thể truy cập.',
+  'lg.err.not_repo_root_or_nested_subdir': 'Không phải thư mục gốc repo Git (từ chối thư mục con của repo cha).',
+  'lg.err.gitdir_symlink_not_allowed': 'Từ chối .git là symlink trước khi chạy Git.',
+  'lg.err.gitfile_unsupported': 'Không hỗ trợ gitfile (tệp .git / linked worktree / submodule) để bảo vệ ranh giới đọc.',
+  'lg.err.commondir_unsupported': 'Không hỗ trợ .git/commondir để bảo vệ ranh giới đọc.',
+  'lg.err.alternates_unsupported': 'Không hỗ trợ .git/objects/info/alternates để bảo vệ ranh giới đọc.',
+  'lg.err.git_metadata_symlink_not_allowed': 'Phát hiện symlink lồng trong metadata .git (từ chối trước khi chạy Git).',
+  'lg.err.git_metadata_scan_limit': 'Metadata .git vượt giới hạn duyệt an toàn.',
+  'lg.err.bare_repo_unsupported': 'Không hỗ trợ bare repository.',
+  'lg.err.unsafe_repo_config_include': 'Từ chối .git/config có [include]/[includeIf] để bảo vệ ranh giới đọc.',
+  'lg.err.unsafe_repo_config': 'Từ chối .git/config không an toàn hoặc không đọc được.',
+  'lg.err.invalid_ref': 'Tên ref không hợp lệ.',
+  'lg.err.invalid_dir': 'Bộ lọc thư mục con không hợp lệ.',
+  'lg.err.invalid_scope': 'Chế độ phạm vi Git cục bộ không được hỗ trợ.',
+  'lg.err.missing_ref': 'Không tìm thấy ref được yêu cầu trong repo.',
+  'lg.err.no_diff': 'Không có thay đổi hỗ trợ trong phạm vi đã chọn.',
+  'lg.err.source_changed': 'Nguồn thay đổi trong lúc đọc (T1 → T2). Đã hủy kết quả tạm; hãy tải lại bản chụp mới nhất.',
+  'lg.err.budget_exceeded': 'Diff vượt 3.500 tệp hoặc 20 MiB mỗi phía. Hãy thu hẹp bằng thư mục con.',
+  'lg.err.missing_object': 'Thiếu đối tượng Git cục bộ (partial/shallow clone).',
+  'lg.err.aborted': 'Đã hủy thao tác Git cục bộ. Giữ nguyên phiên đang mở.',
+  'lg.err.bridge_offline': 'Không kết nối được cầu nối cục bộ 127.0.0.1. Chạy npm start -- --repo <path>.',
+  'lg.err.pairing_required': 'Cần mã ghép nối khi mở từ file://. Chạy cầu nối với --pair file.',
+  'lg.err.invalid_pairing': 'Mã ghép nối không hợp lệ hoặc đã hết hạn.',
+  'lg.err.external_network_blocked': 'Đã chặn URL ngoài loopback. Cầu nối Git cục bộ chỉ gọi 127.0.0.1.',
+  'lg.err.git_error': 'Lệnh đọc Git cục bộ thất bại.',
+  'lg.noDiffTitle': 'Không có thay đổi trong phạm vi đã chọn',
+  'lg.driftTitle': 'Nguồn đã đổi trong lúc đọc (không trộn dữ liệu)',
+  'advice.pending.localGitIncomplete': 'Phạm vi Git cục bộ chưa đầy đủ hoặc chưa xác minh ({reasons}). Khóa đồng ý merge dù đã đánh dấu xem tệp ngoài phạm vi.',
+  'advice.pending.localGitStale': 'Nguồn Git cục bộ đã thay đổi sau khi mở ({parts}). Cần kiểm tra lại hoặc tải lại bản mới nhất trước khi duyệt.',
+  'advice.pending.localGitOffline': 'Không thể kiểm tra độ mới của nguồn Git cục bộ (mất kết nối cầu nối). Hãy kết nối lại trước khi duyệt.',
+  'advice.pending.localGitCancelled': 'Đã hủy kiểm tra độ mới của nguồn Git cục bộ. Hãy kiểm tra lại trước khi duyệt.',
+  'md.localGitTitle': 'Phạm vi & Bản chụp Git cục bộ',
+  'md.localGitRepo': 'Kho mã',
+  'md.localGitScope': 'Chế độ phạm vi',
+  'md.localGitBuckets': 'Các bucket',
+  'md.localGitModeChanges': 'Thay đổi chỉ đổi quyền thực thi (giữ nguyên nội dung)',
+  'md.localGitUnverified': 'Mục chưa xác minh (khóa duyệt merge)',
+  'md.localGitSkipped': 'Mục bị bỏ qua',
+  'md.localGitRawBytes': 'SO SÁNH BYTE THÔ',
+  'md.localGitIncompleteWarn': 'THIẾU PHẠM VI: có mục Git cục bộ chưa xác minh; đã khóa đồng ý merge.',
+  'md.localGitStaleWarn': 'NGUỒN ĐÃ ĐỔI / CHƯA XÁC MINH: kết luận ready cũ đã mất hiệu lực ({status}).',
 });
 
 export const DICTS = Object.freeze({ en: EN, vi: VI });
@@ -1683,4 +1942,54 @@ export function formatGitHubScopeLine(github, lang = DEFAULT_LOCALE) {
     line += t(lang, 'ghScope.extraPart', { count: github.extraFileCount });
   }
   return line;
+}
+
+export function isLocalGitScopeIncomplete(model) {
+  const lg = model?.metadata?.localGit;
+  if (!lg) return false;
+  return Boolean(
+    lg.incompleteScope === true ||
+      (Array.isArray(lg.coverage?.unverified) && lg.coverage.unverified.length > 0) ||
+      (Array.isArray(lg.incompleteReasons) && lg.incompleteReasons.length > 0),
+  );
+}
+
+export function getLocalGitFreshness(model, review = null) {
+  const fromReview = review?.localGitFreshness;
+  if (fromReview && typeof fromReview === 'object' && typeof fromReview.status === 'string') {
+    return fromReview;
+  }
+  const fromModel = model?.metadata?.localGit?.exportedFreshness;
+  if (fromModel && typeof fromModel === 'object' && typeof fromModel.status === 'string') {
+    return fromModel;
+  }
+  return null;
+}
+
+export function isLocalGitFreshnessBlocked(model, review = null) {
+  const f = getLocalGitFreshness(model, review);
+  if (!f) return false;
+  return f.status !== 'verified';
+}
+
+export function formatLocalGitScopeLine(lg, lang = DEFAULT_LOCALE) {
+  if (!lg) return '';
+  const analyzed = lg.coverage?.analyzed?.length ?? 0;
+  const skipped = lg.coverage?.skipped?.length ?? 0;
+  const unverified = lg.coverage?.unverified?.length ?? 0;
+  const modeCount = lg.modeChanges?.length ?? 0;
+  const total = analyzed + skipped + unverified + modeCount;
+  let line = t(lang, 'lg.scopeLine', { total, analyzed, skipped, unverified });
+  if (modeCount > 0) {
+    line += t(lang, 'lg.scopeLineMode', { count: modeCount });
+  }
+  return line;
+}
+
+export function formatLocalGitError(err, lang = DEFAULT_LOCALE) {
+  const code = typeof err === 'string' ? err : err?.code || 'git_error';
+  const key = `lg.err.${code}`;
+  const dict = getDict(lang);
+  if (dict[key] || EN[key]) return t(lang, key);
+  return t(lang, 'lg.err.git_error');
 }

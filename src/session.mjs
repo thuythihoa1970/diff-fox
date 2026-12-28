@@ -1810,6 +1810,46 @@ function sanitizeModelCore(
         gh.ci = redactDeep(gh.ci, redactOpts);
       }
     }
+    if (isPlainObject(target.metadata.localGit)) {
+      const lg = target.metadata.localGit;
+      if (isPlainObject(lg.coverage)) {
+        for (const groupKey of ['analyzed', 'skipped', 'unverified']) {
+          if (!Array.isArray(lg.coverage[groupKey])) continue;
+          for (const entry of lg.coverage[groupKey]) {
+            if (!isPlainObject(entry)) continue;
+            if (typeof entry.path === 'string' && isPathInRevokedScope(entry.path, effectiveScope)) {
+              entry.path = redactPathToken(entry.path);
+              redactions.push({ kind: 'local_git_coverage', reason: 'revoked_scope' });
+            }
+            if (
+              typeof entry.previousPath === 'string' &&
+              isPathInRevokedScope(entry.previousPath, effectiveScope)
+            ) {
+              entry.previousPath = redactPathToken(entry.previousPath);
+              redactions.push({ kind: 'local_git_coverage', reason: 'revoked_scope' });
+            }
+          }
+        }
+      }
+      if (Array.isArray(lg.modeChanges)) {
+        for (const mc of lg.modeChanges) {
+          if (!isPlainObject(mc)) continue;
+          if (typeof mc.path === 'string' && isPathInRevokedScope(mc.path, effectiveScope)) {
+            mc.path = redactPathToken(mc.path);
+            redactions.push({ kind: 'local_git_coverage', reason: 'revoked_scope' });
+          }
+        }
+      }
+      if (isPlainObject(lg.rawByteComparison) && Array.isArray(lg.rawByteComparison.affectedPaths)) {
+        lg.rawByteComparison.affectedPaths = lg.rawByteComparison.affectedPaths.map((p) => {
+          if (typeof p === 'string' && isPathInRevokedScope(p, effectiveScope)) {
+            redactions.push({ kind: 'local_git_coverage', reason: 'revoked_scope' });
+            return redactPathToken(p);
+          }
+          return p;
+        });
+      }
+    }
   }
 
   // 6. Strip path/line on evidence scenarios pointing inside revoked scope.
@@ -1866,6 +1906,23 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
     redactions,
     { includeSpans: true, priorTokens },
   );
+
+  // DF-605: persist non-verified localGit freshness status in both metadata and session decisions.
+  const exportedLocalGitFreshness = (() => {
+    const f = review?.localGitFreshness;
+    if (!f || typeof f !== 'object' || !['verified', 'source_changed', 'unverified_offline', 'unverified_cancelled'].includes(f.status)) {
+      return null;
+    }
+    return {
+      status: f.status,
+      ...(typeof f.reason === 'string' ? { reason: redactSecrets(f.reason, redactOpts) } : {}),
+      ...(Array.isArray(f.changedParts) ? { changedParts: f.changedParts.filter((x) => typeof x === 'string') } : {}),
+      ...(typeof f.checkedAt === 'string' ? { checkedAt: f.checkedAt } : {}),
+    };
+  })();
+  if (isPlainObject(cloned.metadata?.localGit) && exportedLocalGitFreshness && exportedLocalGitFreshness.status !== 'verified') {
+    cloned.metadata.localGit.exportedFreshness = exportedLocalGitFreshness;
+  }
 
   // 6. Sanitize AI block with allowlist & secret redaction.
   const sanitizedAi = sanitizeAiForExport(review.ai, effectiveScope, {
@@ -2213,6 +2270,7 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
         ...(withNotes && Object.keys(exportedConflictNoteScopes).length > 0
           ? { conflictNoteScopes: exportedConflictNoteScopes }
           : {}),
+        ...(exportedLocalGitFreshness ? { localGitFreshness: exportedLocalGitFreshness } : {}),
       },
     },
   };
@@ -2555,6 +2613,15 @@ function validateSessionBlock(rawSession, model) {
         ))
     ) {
       throw new SessionImportError('invalid_decisions', 'session.decisions.conflictNoteScopes không hợp lệ.');
+    }
+    if (
+      decisions.localGitFreshness !== undefined &&
+      (!isPlainObject(decisions.localGitFreshness) ||
+        !['verified', 'source_changed', 'unverified_offline', 'unverified_cancelled'].includes(
+          decisions.localGitFreshness.status,
+        ))
+    ) {
+      throw new SessionImportError('invalid_decisions', 'session.decisions.localGitFreshness không hợp lệ.');
     }
   }
   return rawSession;
@@ -3396,6 +3463,26 @@ export function importSession(rawOrObject, opts = {}) {
   }
 
   const decisions = sessionBlock?.decisions || {};
+  const importedLocalGitFreshness = (() => {
+    const rawF = decisions.localGitFreshness || model.metadata?.localGit?.exportedFreshness || null;
+    if (
+      isPlainObject(rawF) &&
+      ['verified', 'source_changed', 'unverified_offline', 'unverified_cancelled'].includes(rawF.status)
+    ) {
+      return {
+        status: rawF.status,
+        ...(typeof rawF.reason === 'string' ? { reason: rawF.reason } : {}),
+        ...(Array.isArray(rawF.changedParts) ? { changedParts: rawF.changedParts.filter((x) => typeof x === 'string') } : {}),
+        ...(typeof rawF.checkedAt === 'string' ? { checkedAt: rawF.checkedAt } : {}),
+      };
+    }
+    return null;
+  })();
+  if (importedLocalGitFreshness && importedLocalGitFreshness.status !== 'verified') {
+    verificationLimits.push(
+      `Bản xuất Git cục bộ có trạng thái chưa xác minh (${importedLocalGitFreshness.status}); đã khóa duyệt merge.`,
+    );
+  }
   const restoredOpen = restoreIssues(model.openIssues);
   const findings = {};
   for (const [k, v] of Object.entries(decisions.findings || {})) {
@@ -3479,6 +3566,7 @@ export function importSession(rawOrObject, opts = {}) {
     conflictDecisions,
     conflictNotes,
     conflictNoteScopes,
+    ...(importedLocalGitFreshness ? { localGitFreshness: importedLocalGitFreshness } : {}),
     evidence: model.evidence || null,
     proofs: {},
     testsFailed: Boolean(decisions.testsFailed),
@@ -3513,6 +3601,28 @@ export function importSession(rawOrObject, opts = {}) {
 export function sessionKeys(input) {
   const fullTag = fingerprint(JSON.stringify(input));
   const m = input?.metadata || {};
+  const isLocalGit = m.localGit?.provider === 'local_git' || m.scope === 'local_git';
+  if (isLocalGit) {
+    const lg = m.localGit || {};
+    const localIdentity = {
+      scope: 'local_git',
+      repoId: lg.repoId || m.repo || '',
+      dir: lg.dir || m.dir || '',
+      scopeMode: lg.scopeMode || '',
+      includeUntracked: Boolean(lg.includeUntracked),
+      direct: Boolean(lg.direct),
+      baseSha: lg.baseSha || m.baseSha || '',
+      headSha: lg.headSha || m.headSha || '',
+      snapshotFingerprint: lg.snapshotFingerprint || '',
+      files: (input.files || []).map((f) => f?.path || ''),
+      nodes: (input.nodes || []).map((n) => [n?.id || '', n?.state || '']),
+    };
+    const localTag = fingerprint(JSON.stringify(localIdentity));
+    return {
+      active: 'difffox:v2:localgit:' + localTag,
+      legacy: ['difffox:v2:' + fullTag, 'difffox:v1:' + fullTag],
+    };
+  }
   const isGithubPublic = m.github?.provider === 'github_public' || m.scope === 'github_public';
   if (isGithubPublic) {
     const stableIdentity = {
@@ -3555,6 +3665,15 @@ export function localReview(input, defaults, store, keys = sessionKeys(input)) {
   if (!isPlainObject(result.conflictDecisions)) result.conflictDecisions = {};
   if (!isPlainObject(result.conflictNotes)) result.conflictNotes = {};
   if (!isPlainObject(result.conflictNoteScopes)) result.conflictNoteScopes = {};
+  if (
+    result.localGitFreshness &&
+    (!isPlainObject(result.localGitFreshness) ||
+      !['verified', 'source_changed', 'unverified_offline', 'unverified_cancelled'].includes(
+        result.localGitFreshness.status,
+      ))
+  ) {
+    result.localGitFreshness = null;
+  }
   if (defaults.revokedScope || saved.revokedScope) {
     mergeRevokedScope(result, defaults.revokedScope);
   }

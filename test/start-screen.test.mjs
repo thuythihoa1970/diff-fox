@@ -133,24 +133,16 @@ test('AC-1: demo opens on start screen, 1 action to sample, alert to pricing.ts:
   assert.equal(verdict.status, 'changes');
 });
 
-test('AC-2: distinguishes available vs [NOT INTEGRATED] sources with zero token collection or passive network calls', () => {
+test('AC-2: distinguishes available sources with zero token collection or passive network calls', () => {
   const ready = SOURCE_CATALOG.filter((s) => s.available);
   const locked = SOURCE_CATALOG.filter((s) => !s.available);
   assert.deepEqual(
     ready.map((s) => s.id),
-    ['github_pr', 'sample', 'json', 'cli', 'paste', 'folders'],
+    ['git_local', 'github_pr', 'sample', 'json', 'cli', 'paste', 'folders'],
   );
-  assert.deepEqual(
-    locked.map((s) => s.id),
-    ['git_local'],
-  );
-  assert.ok(locked.every((s) => s.badge === '[NOT INTEGRATED]'));
+  assert.deepEqual(locked, []);
   assert.ok(CLI_COMMAND_SNIPPET.includes('node bin/difffox.mjs'));
-
-  const flow = createStartFlowController({ initialModel: sample, lang: 'vi' });
-  const gitState = flow.inspectUnavailableSource('git_local');
-  assert.equal(gitState.unavailableNotice.badge, '[CHƯA TÍCH HỢP]');
-  assert.equal(gitState.unavailableNotice.fallbackTab, 'cli');
+  assert.equal(ready.find((s) => s.id === 'git_local')?.badge, '[LOCAL BRIDGE]');
 
   // Static checks on source and built bundles.
   const startJs = readFileSync('web/start-state.js', 'utf8');
@@ -585,15 +577,15 @@ test('AC-4/AC-5 review fixes: per-source draft isolation, clear on load/cancel, 
 test('AC-5 review fixes: CLI HTML omits sample source and keydown prioritizes dialog then Esc on start', () => {
   assert.deepEqual(
     getAvailableSources({ hasSample: false, smallReport: true }).map((s) => s.id),
-    ['json', 'cli'],
+    ['git_local', 'json', 'cli'],
   );
   assert.deepEqual(
     getAvailableSources({ hasSample: false, smallReport: false }).map((s) => s.id),
-    ['github_pr', 'json', 'cli', 'paste', 'folders'],
+    ['git_local', 'github_pr', 'json', 'cli', 'paste', 'folders'],
   );
   assert.deepEqual(
     getAvailableSources({ hasSample: true, smallReport: false }).map((s) => s.id),
-    ['github_pr', 'sample', 'json', 'cli', 'paste', 'folders'],
+    ['git_local', 'github_pr', 'sample', 'json', 'cli', 'paste', 'folders'],
   );
 
   const cliModel = makeProjectReport({
@@ -606,11 +598,6 @@ test('AC-5 review fixes: CLI HTML omits sample source and keydown prioritizes di
   const cliFlow = createStartFlowController({ initialModel: cliModel, smallReport: true, lang: 'vi' });
   assert.equal(cliFlow.getState().hasSample, false);
   assert.equal(cliFlow.openSampleImmediately().committed, false);
-
-  // Unavailable source notice on CLI HTML (hasSample: false) must not suggest sample PR.
-  const cliGit = cliFlow.inspectUnavailableSource('git_local');
-  assert.equal(/PR mẫu|\[MẪU\]/.test(cliGit.unavailableNotice.message), false);
-  assert.match(cliGit.unavailableNotice.message, /Git CLI/);
 
   // Empty JSON & empty report errors on CLI HTML (hasSample: false) must not suggest sample PR.
   assert.throws(
