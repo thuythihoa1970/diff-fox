@@ -1048,6 +1048,7 @@ test('Review Round 3: revoked conflict notes stay omitted across Markdown EN/VI 
   legacyReview.revokedScope = fileRevokedScope;
   const legacyDecision = recordConflictDecision(model0, secretConflict, 'follow_source', canaryLegacyDecided, { chosenRef: 'org-a/app#70' });
   delete legacyDecision.location;
+  delete legacyDecision.locations;
   delete legacyDecision.matchedNodeIds;
   legacyReview.conflictDecisions = { [secretConflict.key]: legacyDecision };
   legacyReview.conflictNotes = { [secretConflict.key]: canaryLegacyDraft };
@@ -1072,4 +1073,266 @@ test('Review Round 3: revoked conflict notes stay omitted across Markdown EN/VI 
   const impLegacy = importSession(expLegacy);
   assert.equal(JSON.stringify(impLegacy.review).includes(canaryLegacyDecided), false, 'Legacy decided canary leaked after re-import');
   assert.equal(JSON.stringify(impLegacy.review).includes(canaryLegacyDraft), false, 'Legacy draft canary leaked after re-import');
+});
+
+test('Review Round 4 (2a): editing draft notes or re-deciding on same conflict key across A -> B -> C preserves revoked prior scope and keeps unrelated B note', async () => {
+  const mem = new Map();
+  const store = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+  const escMd = (s) => s.replace(/_/g, '\\_');
+
+  const prBody = 'Closes #80\n- Set timeout to 60s\n- Enable publicBetaFlag = true';
+  const makeThreeFileFetcher = (issueBody) =>
+    makeMockFetcher((url) => {
+      if (url.endsWith('/repos/org-a/app/pulls/502')) {
+        return jsonResponse({
+          title: 'Timeout and flag policy',
+          body: prBody,
+          changed_files: 3,
+          base: { sha: BASE_TIP_SHA, ref: 'main', repo: { full_name: 'org-a/app', owner: { login: 'org-a' } } },
+          head: { sha: HEAD_SHA, ref: 'feat/timeout', repo: { full_name: 'org-a/app', owner: { login: 'org-a' } } },
+        });
+      }
+      if (url.includes('/compare/')) return jsonResponse({ merge_base_commit: { sha: MERGE_BASE_SHA }, behind_by: 0 });
+      if (url.includes('/pulls/502/files')) {
+        return jsonResponse([
+          { filename: 'src/secret-a.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@' },
+          { filename: 'src/public-b.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@' },
+          { filename: 'src/public-c.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@' },
+        ]);
+      }
+      if (url.endsWith('/src/secret-a.ts')) {
+        return rawResponse(
+          url.includes(`/${MERGE_BASE_SHA}/`)
+            ? 'export const secretAlpha = 1;\n'
+            : 'export const secretAlpha = 2;\n',
+        );
+      }
+      if (url.endsWith('/src/public-b.ts')) {
+        return rawResponse(
+          url.includes(`/${MERGE_BASE_SHA}/`)
+            ? 'export const publicBetaFlag = false;\n'
+            : 'export const publicBetaFlag = true;\n',
+        );
+      }
+      if (url.endsWith('/src/public-c.ts')) {
+        return rawResponse(
+          url.includes(`/${MERGE_BASE_SHA}/`)
+            ? 'export const publicGamma = 1;\n'
+            : 'export const publicGamma = 2;\n',
+        );
+      }
+      if (url.endsWith('/issues/80')) {
+        return jsonResponse({ title: 'Timeout policy', body: issueBody, state: 'open' });
+      }
+      if (url.includes('/check-runs')) {
+        return jsonResponse({
+          total_count: 1,
+          check_runs: [{ id: 1, name: 'unit', head_sha: HEAD_SHA, status: 'completed', conclusion: 'success', app: { id: 15368, slug: 'github-actions' }, check_suite: { id: 1 } }],
+        });
+      }
+      if (url.includes('/status?')) {
+        return jsonResponse({ sha: HEAD_SHA, repository: { full_name: 'org-a/app' }, total_count: 0, statuses: [] });
+      }
+      throw new Error('Unexpected URL: ' + url);
+    });
+
+  const { model: modelA } = await loadPublicGitHubPr('https://github.com/org-a/app/pull/502', {
+    fetcher: makeThreeFileFetcher('- timeout must be 15s for secret-a.ts\n- publicBetaFlag default must stay false for public-b.ts'),
+  });
+  const { model: modelB } = await loadPublicGitHubPr('https://github.com/org-a/app/pull/502', {
+    fetcher: makeThreeFileFetcher('- timeout must be 30s for public-b.ts\n- publicBetaFlag default must stay false for public-b.ts'),
+  });
+  const { model: modelC } = await loadPublicGitHubPr('https://github.com/org-a/app/pull/502', {
+    fetcher: makeThreeFileFetcher('- timeout must be 45s for public-c.ts\n- publicBetaFlag default must stay false for public-b.ts'),
+  });
+
+  const getPair = (m) => ({
+    shared: m.metadata.github.context.conflicts.find((c) => c.subject === 'timeout'),
+    pubOnly: m.metadata.github.context.conflicts.find((c) => c.subject === 'publicbetaflag'),
+  });
+  const pairA = getPair(modelA);
+  const pairB = getPair(modelB);
+  const pairC = getPair(modelC);
+  assert.ok(pairA.shared && pairB.shared && pairC.shared);
+  assert.ok(pairA.pubOnly && pairB.pubOnly && pairC.pubOnly);
+  assert.equal(pairA.shared.key, pairB.shared.key);
+  assert.equal(pairB.shared.key, pairC.shared.key);
+  assert.equal(pairA.shared.location, 'src/secret-a.ts:1');
+  assert.equal(pairB.shared.location, 'src/public-b.ts:1');
+  assert.equal(pairC.shared.location, 'src/public-c.ts:1');
+  assert.equal(pairA.pubOnly.location, 'src/public-b.ts:1');
+  assert.equal(pairB.pubOnly.location, 'src/public-b.ts:1');
+  assert.equal(pairC.pubOnly.location, 'src/public-b.ts:1');
+
+  const ckShared = pairA.shared.key;
+  const ckPub = pairA.pubOnly.key;
+  const keys = sessionKeys(modelA);
+  assert.equal(sessionKeys(modelB).active, keys.active);
+  assert.equal(sessionKeys(modelC).active, keys.active);
+
+  const revokedA = { excludedPaths: ['src/secret-a.ts'], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] };
+  const canaryDraft = 'CANARY_R4_2A_DRAFT';
+  const canaryDecided = 'CANARY_R4_2A_DECIDED';
+  const canaryPublicB = 'CANARY_R4_PUBLIC_B_KEEP';
+  const canaryUnverifiedDraft = 'CANARY_R4_UNVERIFIED_DRAFT';
+  const canaryUnverifiedDecided = 'CANARY_R4_UNVERIFIED_DECIDED';
+
+  // (1) 2a Draft note edited across A -> B -> C keeps union [A, B, C] and hides canary while keeping unrelated B draft note.
+  const revDraft0 = makeReadyReview(modelA).review;
+  revDraft0.conflictNoteScopes = {};
+  revDraft0.revokedScope = revokedA;
+  recordConflictNote(revDraft0, pairA.shared, canaryDraft);
+  recordConflictNote(revDraft0, pairA.pubOnly, canaryPublicB);
+  store.setItem(keys.active, JSON.stringify(revDraft0));
+
+  const revDraftB = localReview(modelB, { notes: [], conflictDecisions: {}, conflictNotes: {}, conflictNoteScopes: {} }, store, keys);
+  recordConflictNote(revDraftB, pairB.shared, `${canaryDraft} edit B`);
+  store.setItem(keys.active, JSON.stringify(revDraftB));
+
+  const revDraftC = localReview(modelC, { notes: [], conflictDecisions: {}, conflictNotes: {}, conflictNoteScopes: {} }, store, keys);
+  recordConflictNote(revDraftC, pairC.shared, `${canaryDraft} edit C`);
+  assert.deepEqual(revDraftC.conflictNoteScopes[ckShared].locations, [
+    'src/secret-a.ts:1',
+    'src/public-b.ts:1',
+    'src/public-c.ts:1',
+  ]);
+  assert.equal(revDraftC.conflictNotes[ckShared], `${canaryDraft} edit C`);
+
+  const rowsC = checklist(modelC, modelC.metadata.task || '');
+  const mdDraftEn = markdown(modelC, rowsC, { ...revDraftC, shareNotes: true }, 'comment', '', findings(modelC, { lang: 'en' }), { lang: 'en' });
+  const mdDraftVi = markdown(modelC, rowsC, { ...revDraftC, shareNotes: true }, 'comment', '', findings(modelC, { lang: 'vi' }), { lang: 'vi' });
+  assert.equal(mdDraftEn.includes(escMd(canaryDraft)), false, '2a draft canary leaked in EN Markdown after A->B->C edits');
+  assert.equal(mdDraftVi.includes(escMd(canaryDraft)), false, '2a draft canary leaked in VI Markdown after A->B->C edits');
+  assert.equal(mdDraftEn.includes(escMd(canaryPublicB)), true, 'Unrelated B draft note missing in EN Markdown');
+  assert.equal(mdDraftVi.includes(escMd(canaryPublicB)), true, 'Unrelated B draft note missing in VI Markdown');
+
+  const expDraftC = portable(modelC, revDraftC, assess(modelC, rowsC, revDraftC), true);
+  assert.equal(JSON.stringify(expDraftC).includes(canaryDraft), false, '2a draft canary leaked in JSON export');
+  assert.equal(JSON.stringify(expDraftC).includes(canaryPublicB), true, 'Unrelated B draft note missing in JSON export');
+  const impDraftC = importSession(expDraftC);
+  assert.equal(JSON.stringify(impDraftC.review).includes(canaryDraft), false, '2a draft canary leaked after re-import');
+  assert.equal(impDraftC.review.conflictNotes[ckPub], canaryPublicB);
+
+  // (2) 2a Re-decided conflict inheriting note across A -> B -> C preserves [A, B, C] on both decision & draft scope.
+  const applyReDecide = (m, rev, conflict, chosenRef, note) => {
+    rev.conflictDecisions ??= {};
+    rev.conflictNotes ??= {};
+    rev.conflictNoteScopes ??= {};
+    const prevDecision = rev.conflictDecisions[conflict.key] || null;
+    const prevDraftScope = rev.conflictNoteScopes[conflict.key] || null;
+    const hasPriorNote = Boolean(
+      (typeof rev.conflictNotes[conflict.key] === 'string' && rev.conflictNotes[conflict.key].trim()) ||
+        (typeof prevDecision?.note === 'string' && prevDecision.note.trim()),
+    );
+    const saved = recordConflictDecision(m, conflict, 'follow_source', note, {
+      chosenRef,
+      priorScopes: [prevDecision, prevDraftScope],
+      inheritedNote: hasPriorNote,
+    });
+    rev.conflictDecisions[conflict.key] = saved;
+    rev.conflictNotes[conflict.key] = note;
+    rev.conflictNoteScopes[conflict.key] = captureConflictScope(saved);
+  };
+
+  const revDec0 = makeReadyReview(modelA).review;
+  revDec0.conflictNoteScopes = {};
+  revDec0.revokedScope = revokedA;
+  applyReDecide(modelA, revDec0, pairA.shared, 'org-a/app#80', canaryDecided);
+  applyReDecide(modelA, revDec0, pairA.pubOnly, 'org-a/app#80', canaryPublicB);
+  store.setItem(keys.active, JSON.stringify(revDec0));
+
+  const revDecB = localReview(modelB, { notes: [], conflictDecisions: {}, conflictNotes: {}, conflictNoteScopes: {} }, store, keys);
+  applyReDecide(modelB, revDecB, pairB.shared, 'pr:org-a/app#502', revDecB.conflictNotes[ckShared]);
+  store.setItem(keys.active, JSON.stringify(revDecB));
+
+  const revDecC = localReview(modelC, { notes: [], conflictDecisions: {}, conflictNotes: {}, conflictNoteScopes: {} }, store, keys);
+  applyReDecide(modelC, revDecC, pairC.shared, 'org-a/app#80', revDecC.conflictNotes[ckShared]);
+  assert.deepEqual(revDecC.conflictDecisions[ckShared].locations, [
+    'src/secret-a.ts:1',
+    'src/public-b.ts:1',
+    'src/public-c.ts:1',
+  ]);
+  assert.deepEqual(revDecC.conflictNoteScopes[ckShared].locations, [
+    'src/secret-a.ts:1',
+    'src/public-b.ts:1',
+    'src/public-c.ts:1',
+  ]);
+  assert.equal(revDecC.conflictDecisions[ckShared].note, canaryDecided);
+
+  const mdDecEn = markdown(modelC, rowsC, { ...revDecC, shareNotes: true }, 'approve', '', findings(modelC, { lang: 'en' }), { lang: 'en' });
+  const mdDecVi = markdown(modelC, rowsC, { ...revDecC, shareNotes: true }, 'approve', '', findings(modelC, { lang: 'vi' }), { lang: 'vi' });
+  assert.equal(mdDecEn.includes(escMd(canaryDecided)), false, '2a re-decided canary leaked in EN Markdown after A->B->C');
+  assert.equal(mdDecVi.includes(escMd(canaryDecided)), false, '2a re-decided canary leaked in VI Markdown after A->B->C');
+  assert.equal(mdDecEn.includes(escMd(canaryPublicB)), true, 'Unrelated B decided note missing in EN Markdown');
+  assert.equal(mdDecVi.includes(escMd(canaryPublicB)), true, 'Unrelated B decided note missing in VI Markdown');
+
+  const expDecC = portable(modelC, revDecC, assess(modelC, rowsC, revDecC), true);
+  assert.equal(JSON.stringify(expDecC).includes(canaryDecided), false, '2a re-decided canary leaked in JSON export');
+  assert.equal(JSON.stringify(expDecC.session.decisions.conflictDecisions[ckShared]).includes('src/secret-a.ts'), false, 'Revoked path A leaked in exported decision');
+  assert.equal(JSON.stringify(expDecC).includes(canaryPublicB), true, 'Unrelated B decided note missing in JSON export');
+  const impDecC = importSession(expDecC);
+  assert.equal(JSON.stringify(impDecC.review).includes(canaryDecided), false, '2a re-decided canary leaked after re-import');
+  assert.equal(impDecC.review.conflictDecisions[ckPub].note, canaryPublicB);
+  assert.equal(impDecC.review.conflictNotes[ckPub], canaryPublicB);
+
+  // (3) 2a Unverified prior scope (legacy draft & decision without scope fields reloaded onto B while A is revoked).
+  const rowsB = checklist(modelB, modelB.metadata.task || '');
+  const legacyDraftRev = makeReadyReview(modelB).review;
+  legacyDraftRev.revokedScope = revokedA;
+  legacyDraftRev.conflictNotes = { [ckShared]: canaryUnverifiedDraft };
+  legacyDraftRev.conflictNoteScopes = {};
+  recordConflictNote(legacyDraftRev, pairB.pubOnly, canaryPublicB);
+
+  const mdLegDraftBefore = markdown(modelB, rowsB, { ...legacyDraftRev, shareNotes: true }, 'comment', '', findings(modelB, { lang: 'en' }), { lang: 'en' });
+  const expLegDraftBefore = portable(modelB, legacyDraftRev, assess(modelB, rowsB, legacyDraftRev), true);
+  assert.equal(mdLegDraftBefore.includes(escMd(canaryUnverifiedDraft)), false);
+  assert.equal(JSON.stringify(expLegDraftBefore).includes(canaryUnverifiedDraft), false);
+  assert.equal(JSON.stringify(expLegDraftBefore).includes(canaryPublicB), true);
+
+  recordConflictNote(legacyDraftRev, pairB.shared, `${canaryUnverifiedDraft} edited on B`);
+  assert.equal(legacyDraftRev.conflictNoteScopes[ckShared].unverifiedPriorScope, true);
+  assert.equal(legacyDraftRev.conflictNotes[ckShared], `${canaryUnverifiedDraft} edited on B`);
+  const mdLegDraftEn = markdown(modelB, rowsB, { ...legacyDraftRev, shareNotes: true }, 'comment', '', findings(modelB, { lang: 'en' }), { lang: 'en' });
+  const mdLegDraftVi = markdown(modelB, rowsB, { ...legacyDraftRev, shareNotes: true }, 'comment', '', findings(modelB, { lang: 'vi' }), { lang: 'vi' });
+  assert.equal(mdLegDraftEn.includes(escMd(canaryUnverifiedDraft)), false);
+  assert.equal(mdLegDraftVi.includes(escMd(canaryUnverifiedDraft)), false);
+  assert.equal(mdLegDraftEn.includes(escMd(canaryPublicB)), true);
+  const expLegDraftAfter = portable(modelB, legacyDraftRev, assess(modelB, rowsB, legacyDraftRev), true);
+  assert.equal(JSON.stringify(expLegDraftAfter).includes(canaryUnverifiedDraft), false);
+  assert.equal(JSON.stringify(importSession(expLegDraftAfter).review).includes(canaryUnverifiedDraft), false);
+
+  const legacyDecRev = makeReadyReview(modelB).review;
+  legacyDecRev.revokedScope = revokedA;
+  const legacyDec = recordConflictDecision(modelA, pairA.shared, 'follow_source', canaryUnverifiedDecided, { chosenRef: 'org-a/app#80' });
+  delete legacyDec.location;
+  delete legacyDec.locations;
+  delete legacyDec.matchedNodeIds;
+  legacyDecRev.conflictDecisions = { [ckShared]: legacyDec };
+  legacyDecRev.conflictNotes = { [ckShared]: canaryUnverifiedDecided };
+  legacyDecRev.conflictNoteScopes = {};
+  applyReDecide(modelB, legacyDecRev, pairB.pubOnly, 'org-a/app#80', canaryPublicB);
+
+  const mdLegDecBefore = markdown(modelB, rowsB, { ...legacyDecRev, shareNotes: true }, 'approve', '', findings(modelB, { lang: 'en' }), { lang: 'en' });
+  const expLegDecBefore = portable(modelB, legacyDecRev, assess(modelB, rowsB, legacyDecRev), true);
+  assert.equal(mdLegDecBefore.includes(escMd(canaryUnverifiedDecided)), false);
+  assert.equal(JSON.stringify(expLegDecBefore).includes(canaryUnverifiedDecided), false);
+
+  applyReDecide(modelB, legacyDecRev, pairB.shared, 'pr:org-a/app#502', canaryUnverifiedDecided);
+  assert.equal(legacyDecRev.conflictDecisions[ckShared].unverifiedPriorScope, true);
+  assert.equal(legacyDecRev.conflictNoteScopes[ckShared].unverifiedPriorScope, true);
+  assert.equal(legacyDecRev.conflictDecisions[ckShared].note, canaryUnverifiedDecided);
+
+  const mdLegDecEn = markdown(modelB, rowsB, { ...legacyDecRev, shareNotes: true }, 'approve', '', findings(modelB, { lang: 'en' }), { lang: 'en' });
+  const mdLegDecVi = markdown(modelB, rowsB, { ...legacyDecRev, shareNotes: true }, 'approve', '', findings(modelB, { lang: 'vi' }), { lang: 'vi' });
+  assert.equal(mdLegDecEn.includes(escMd(canaryUnverifiedDecided)), false);
+  assert.equal(mdLegDecVi.includes(escMd(canaryUnverifiedDecided)), false);
+  assert.equal(mdLegDecEn.includes(escMd(canaryPublicB)), true);
+  assert.equal(mdLegDecVi.includes(escMd(canaryPublicB)), true);
+  const expLegDecAfter = portable(modelB, legacyDecRev, assess(modelB, rowsB, legacyDecRev), true);
+  assert.equal(JSON.stringify(expLegDecAfter).includes(canaryUnverifiedDecided), false);
+  assert.equal(JSON.stringify(expLegDecAfter).includes(canaryPublicB), true);
+  assert.equal(JSON.stringify(importSession(expLegDecAfter).review).includes(canaryUnverifiedDecided), false);
 });

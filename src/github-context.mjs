@@ -1338,12 +1338,86 @@ function resolveChosenSideForDecision(decision, chosenRef, left, right) {
   return { ok: false, reason: 'invalid_decision' };
 }
 
+export function hasConflictScope(record) {
+  if (!record || typeof record !== 'object') return false;
+  if (typeof record.location === 'string' && record.location.trim()) return true;
+  if (
+    Array.isArray(record.locations) &&
+    record.locations.some((loc) => typeof loc === 'string' && loc.trim())
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(record.matchedNodeIds) &&
+    record.matchedNodeIds.some((id) => typeof id === 'string' && id.trim())
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasTrackedConflictScope(record) {
+  return Boolean(
+    hasConflictScope(record) ||
+      (record && typeof record === 'object' && Array.isArray(record.locations)),
+  );
+}
+
 export function captureConflictScope(conflict) {
+  const locations = [];
+  const seenLocs = new Set();
+  const pushLoc = (raw) => {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed || seenLocs.has(trimmed)) return;
+    seenLocs.add(trimmed);
+    locations.push(trimmed);
+  };
+  pushLoc(conflict?.location);
+  if (Array.isArray(conflict?.locations)) {
+    for (const loc of conflict.locations) pushLoc(loc);
+  }
+  const matchedNodeIds = Array.isArray(conflict?.matchedNodeIds)
+    ? [...new Set(conflict.matchedNodeIds.filter((id) => typeof id === 'string' && id.trim()))]
+    : [];
   return {
-    location: typeof conflict?.location === 'string' ? conflict.location : '',
-    matchedNodeIds: Array.isArray(conflict?.matchedNodeIds)
-      ? [...new Set(conflict.matchedNodeIds.filter((id) => typeof id === 'string' && id.trim()))]
-      : [],
+    location: locations[0] || '',
+    locations,
+    matchedNodeIds,
+    ...(conflict?.unverifiedPriorScope === true ? { unverifiedPriorScope: true } : {}),
+  };
+}
+
+export function mergeConflictScopes(...records) {
+  const locations = [];
+  const seenLocs = new Set();
+  const matchedNodeIds = [];
+  const seenNodes = new Set();
+  let unverifiedPriorScope = false;
+
+  for (const record of records) {
+    if (!record || typeof record !== 'object') continue;
+    if (record.unverifiedPriorScope === true) unverifiedPriorScope = true;
+    const captured = captureConflictScope(record);
+    for (const loc of captured.locations) {
+      if (!seenLocs.has(loc)) {
+        seenLocs.add(loc);
+        locations.push(loc);
+      }
+    }
+    for (const nid of captured.matchedNodeIds) {
+      if (!seenNodes.has(nid)) {
+        seenNodes.add(nid);
+        matchedNodeIds.push(nid);
+      }
+    }
+  }
+
+  return {
+    location: locations[0] || '',
+    locations,
+    matchedNodeIds,
+    ...(unverifiedPriorScope ? { unverifiedPriorScope: true } : {}),
   };
 }
 
@@ -1351,27 +1425,72 @@ export function recordConflictNote(review, conflict, noteText, fallbackKey = '')
   const key = conflict?.key || fallbackKey;
   if (!review || !key) return '';
   const value = String(noteText ?? '');
+  const prevDraftScope =
+    review.conflictNoteScopes && typeof review.conflictNoteScopes === 'object'
+      ? review.conflictNoteScopes[key] || null
+      : null;
+  const prevDecision =
+    review.conflictDecisions && typeof review.conflictDecisions === 'object'
+      ? review.conflictDecisions[key] || null
+      : null;
+  const prevNote =
+    (typeof review.conflictNotes?.[key] === 'string' && review.conflictNotes[key].trim()
+      ? review.conflictNotes[key]
+      : '') ||
+    (typeof prevDecision?.note === 'string' ? prevDecision.note : '');
+  const inheritedUnverified =
+    Boolean(prevNote.trim()) &&
+    !hasTrackedConflictScope(prevDraftScope) &&
+    !hasTrackedConflictScope(prevDecision);
+
   review.conflictNotes ??= {};
   review.conflictNotes[key] = value;
+
   if (conflict) {
-    const scope = captureConflictScope(conflict);
+    const merged = mergeConflictScopes(
+      prevDraftScope,
+      prevDecision,
+      conflict,
+      inheritedUnverified ? { unverifiedPriorScope: true } : null,
+    );
     review.conflictNoteScopes ??= {};
-    review.conflictNoteScopes[key] = scope;
-    if (review.conflictDecisions?.[key]) {
-      const saved = review.conflictDecisions[key];
-      saved.note = value;
-      if (!saved.location && scope.location) saved.location = scope.location;
-      if ((!Array.isArray(saved.matchedNodeIds) || saved.matchedNodeIds.length === 0) && scope.matchedNodeIds.length > 0) {
-        saved.matchedNodeIds = [...scope.matchedNodeIds];
+    review.conflictNoteScopes[key] = merged;
+    if (prevDecision) {
+      prevDecision.note = value;
+      prevDecision.location = merged.location;
+      prevDecision.locations = [...merged.locations];
+      prevDecision.matchedNodeIds = [...merged.matchedNodeIds];
+      if (merged.unverifiedPriorScope) {
+        prevDecision.unverifiedPriorScope = true;
       }
     }
-  } else if (review.conflictDecisions?.[key]) {
-    review.conflictDecisions[key].note = value;
+  } else {
+    if (inheritedUnverified) {
+      review.conflictNoteScopes ??= {};
+      review.conflictNoteScopes[key] = {
+        location: '',
+        locations: [],
+        matchedNodeIds: [],
+        unverifiedPriorScope: true,
+      };
+    }
+    if (prevDecision) {
+      prevDecision.note = value;
+      if (inheritedUnverified) {
+        prevDecision.unverifiedPriorScope = true;
+      }
+    }
   }
   return value;
 }
 
-export function recordConflictDecision(model, conflict, decision, note = '', { chosenRef = null } = {}) {
+export function recordConflictDecision(
+  model,
+  conflict,
+  decision,
+  note = '',
+  { chosenRef = null, priorScopes = [], inheritedNote = false } = {},
+) {
   if (!VALID_CONFLICT_DECISIONS.includes(decision)) {
     throw new Error(`Invalid conflict decision: ${decision}`);
   }
@@ -1401,7 +1520,22 @@ export function recordConflictDecision(model, conflict, decision, note = '', { c
     throw new Error(`Invalid conflict decision source (${check.reason})`);
   }
   const chosenSide = check.chosenSide;
-  const scope = captureConflictScope(conflict);
+  const newBinding = buildConflictDecisionBinding(model, conflict.subject, left, right);
+  const priors = (Array.isArray(priorScopes) ? priorScopes : []).filter(
+    (p) => p && typeof p === 'object',
+  );
+  const hadTrackedPrior = priors.some((p) => hasTrackedConflictScope(p));
+  const bindingChangedWithoutScope =
+    priors.some((p) => p.binding && p.binding !== newBinding) &&
+    !priors.some((p) => hasConflictScope(p));
+  const unverifiedPriorScope = Boolean(
+    inheritedNote && (!hadTrackedPrior || bindingChangedWithoutScope),
+  );
+  const mergedScope = mergeConflictScopes(
+    ...priors,
+    conflict,
+    unverifiedPriorScope ? { unverifiedPriorScope: true } : null,
+  );
   return {
     key: conflict.key,
     id: conflict.id,
@@ -1412,11 +1546,13 @@ export function recordConflictDecision(model, conflict, decision, note = '', { c
     chosenRef: chosenSide?.ref ?? null,
     chosenDisplayRef: chosenSide ? formatConflictSourceLabel(chosenSide) : '',
     note: String(note ?? ''),
-    location: scope.location,
-    matchedNodeIds: scope.matchedNodeIds,
+    location: mergedScope.location,
+    locations: mergedScope.locations,
+    matchedNodeIds: mergedScope.matchedNodeIds,
+    ...(mergedScope.unverifiedPriorScope ? { unverifiedPriorScope: true } : {}),
     left,
     right,
-    binding: buildConflictDecisionBinding(model, conflict.subject, left, right),
+    binding: newBinding,
     date: new Date().toISOString(),
   };
 }

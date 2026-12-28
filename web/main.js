@@ -2108,13 +2108,18 @@ document.addEventListener('click', async (e) => {
       review.conflictDecisions ??= {};
       review.conflictNotes ??= {};
       review.conflictNoteScopes ??= {};
-      const existingNote = review.conflictNotes[ck] ?? review.conflictDecisions[ck]?.note ?? '';
+      const prevDecision = review.conflictDecisions[ck] || null;
+      const prevDraftScope = review.conflictNoteScopes[ck] || null;
+      const existingNote = review.conflictNotes[ck] ?? prevDecision?.note ?? '';
       try {
-        review.conflictDecisions[ck] = recordConflictDecision(model, conflict, val, existingNote, {
+        const saved = recordConflictDecision(model, conflict, val, existingNote, {
           chosenRef: b.dataset.chosenRef || null,
+          priorScopes: [prevDecision, prevDraftScope],
+          inheritedNote: Boolean(String(existingNote).trim()),
         });
+        review.conflictDecisions[ck] = saved;
         review.conflictNotes[ck] = existingNote;
-        review.conflictNoteScopes[ck] = captureConflictScope(conflict);
+        review.conflictNoteScopes[ck] = captureConflictScope(saved);
       } catch (err) {
         message(err?.message || 'Invalid conflict decision');
         break;

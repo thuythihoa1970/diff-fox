@@ -587,6 +587,12 @@ function hasConcreteConflictScope(record) {
   if (!isPlainObject(record)) return false;
   if (typeof record.location === 'string' && record.location.trim()) return true;
   if (
+    Array.isArray(record.locations) &&
+    record.locations.some((loc) => typeof loc === 'string' && loc.trim())
+  ) {
+    return true;
+  }
+  if (
     Array.isArray(record.matchedNodeIds) &&
     record.matchedNodeIds.some((id) => typeof id === 'string' && id.trim())
   ) {
@@ -595,10 +601,53 @@ function hasConcreteConflictScope(record) {
   return false;
 }
 
+function hasTrackedConflictScopeRecord(record) {
+  return Boolean(
+    hasConcreteConflictScope(record) ||
+      (isPlainObject(record) && Array.isArray(record.locations)),
+  );
+}
+
+function sanitizeExportedConflictScope(rawScope) {
+  const locations = [];
+  const seenLocs = new Set();
+  const pushLoc = (raw) => {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed || seenLocs.has(trimmed)) return;
+    seenLocs.add(trimmed);
+    locations.push(trimmed);
+  };
+  pushLoc(rawScope?.location);
+  if (Array.isArray(rawScope?.locations)) {
+    for (const loc of rawScope.locations) pushLoc(loc);
+  }
+  const matchedNodeIds = Array.isArray(rawScope?.matchedNodeIds)
+    ? [...new Set(rawScope.matchedNodeIds.filter((id) => typeof id === 'string' && id.trim()))]
+    : [];
+  return {
+    location: locations[0] || '',
+    locations,
+    matchedNodeIds,
+    ...(rawScope?.unverifiedPriorScope === true ? { unverifiedPriorScope: true } : {}),
+  };
+}
+
 function isConflictScopeRecordRevoked(record, scope, lookup) {
   if (!isPlainObject(record)) return false;
+  if (record.unverifiedPriorScope === true) return true;
+  const candidateLocations = [];
   if (typeof record.location === 'string' && record.location.trim()) {
-    const loc = record.location.trim();
+    candidateLocations.push(record.location.trim());
+  }
+  if (Array.isArray(record.locations)) {
+    for (const rawLoc of record.locations) {
+      if (typeof rawLoc === 'string' && rawLoc.trim()) {
+        candidateLocations.push(rawLoc.trim());
+      }
+    }
+  }
+  for (const loc of candidateLocations) {
     if (loc === '[REDACTED]') return true;
     if (isLocationInRevokedScope(loc, scope)) return true;
   }
@@ -659,6 +708,20 @@ export function isConflictInRevokedScope(ck, model, review, effectiveScope = nul
     isConflictScopeRecordRevoked(activeConflict, scope, lookup) ||
     isConflictScopeRecordRevoked(savedDecision, scope, lookup) ||
     isConflictScopeRecordRevoked(savedDraftScope, scope, lookup)
+  ) {
+    return true;
+  }
+
+  const hasSavedNote = Boolean(
+    (typeof savedDecision?.note === 'string' && savedDecision.note.trim()) ||
+      (typeof review?.conflictNotes?.[ck] === 'string' && review.conflictNotes[ck].trim()),
+  );
+  // Fail-closed: if an existing note has no tracked scope (e.g. legacy 2a note whose quote shifted to a new file)
+  // while any revocation is active, keep the note local only.
+  if (
+    hasSavedNote &&
+    !hasTrackedConflictScopeRecord(savedDecision) &&
+    !hasTrackedConflictScopeRecord(savedDraftScope)
   ) {
     return true;
   }
@@ -2031,8 +2094,14 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
         ...(!inRevokedScope && typeof cv.location === 'string' && cv.location.trim()
           ? { location: cv.location }
           : {}),
+        ...(!inRevokedScope && Array.isArray(cv.locations)
+          ? { locations: sanitizeExportedConflictScope(cv).locations }
+          : {}),
         ...(!inRevokedScope && Array.isArray(cv.matchedNodeIds) && cv.matchedNodeIds.length > 0
           ? { matchedNodeIds: cv.matchedNodeIds.filter((id) => typeof id === 'string' && id.trim()) }
+          : {}),
+        ...(!inRevokedScope && cv.unverifiedPriorScope === true
+          ? { unverifiedPriorScope: true }
           : {}),
         left: isPlainObject(cv.left) ? redactDeep(cv.left, redactOpts) : undefined,
         right: isPlainObject(cv.right) ? redactDeep(cv.right, redactOpts) : undefined,
@@ -2061,13 +2130,13 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
       }
       exportedConflictNotes[ck] = redactSecrets(noteText, redactOpts);
       const rawScope = review.conflictNoteScopes?.[ck];
-      if (isPlainObject(rawScope) && hasConcreteConflictScope(rawScope)) {
-        exportedConflictNoteScopes[ck] = {
-          location: typeof rawScope.location === 'string' ? rawScope.location : '',
-          matchedNodeIds: Array.isArray(rawScope.matchedNodeIds)
-            ? rawScope.matchedNodeIds.filter((id) => typeof id === 'string' && id.trim())
-            : [],
-        };
+      if (
+        isPlainObject(rawScope) &&
+        (hasConcreteConflictScope(rawScope) ||
+          Array.isArray(rawScope.locations) ||
+          rawScope.unverifiedPriorScope === true)
+      ) {
+        exportedConflictNoteScopes[ck] = sanitizeExportedConflictScope(rawScope);
       }
     }
   }
@@ -2478,8 +2547,11 @@ function validateSessionBlock(rawSession, model) {
           (v) =>
             !isPlainObject(v) ||
             (v.location !== undefined && typeof v.location !== 'string') ||
+            (v.locations !== undefined &&
+              (!Array.isArray(v.locations) || v.locations.some((loc) => typeof loc !== 'string'))) ||
             (v.matchedNodeIds !== undefined &&
-              (!Array.isArray(v.matchedNodeIds) || v.matchedNodeIds.some((id) => typeof id !== 'string'))),
+              (!Array.isArray(v.matchedNodeIds) || v.matchedNodeIds.some((id) => typeof id !== 'string'))) ||
+            (v.unverifiedPriorScope !== undefined && typeof v.unverifiedPriorScope !== 'boolean'),
         ))
     ) {
       throw new SessionImportError('invalid_decisions', 'session.decisions.conflictNoteScopes không hợp lệ.');
@@ -3387,13 +3459,15 @@ export function importSession(rawOrObject, opts = {}) {
   const conflictNoteScopes = {};
   if (isPlainObject(decisions.conflictNoteScopes)) {
     for (const [ck, rawScope] of Object.entries(decisions.conflictNoteScopes)) {
-      if (!isPlainObject(rawScope) || !hasConcreteConflictScope(rawScope)) continue;
-      conflictNoteScopes[ck] = {
-        location: typeof rawScope.location === 'string' ? rawScope.location : '',
-        matchedNodeIds: Array.isArray(rawScope.matchedNodeIds)
-          ? rawScope.matchedNodeIds.filter((id) => typeof id === 'string' && id.trim())
-          : [],
-      };
+      if (
+        !isPlainObject(rawScope) ||
+        (!hasConcreteConflictScope(rawScope) &&
+          !Array.isArray(rawScope.locations) &&
+          rawScope.unverifiedPriorScope !== true)
+      ) {
+        continue;
+      }
+      conflictNoteScopes[ck] = sanitizeExportedConflictScope(rawScope);
     }
   }
 
