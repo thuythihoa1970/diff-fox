@@ -218,25 +218,86 @@ function headerGet(response, name) {
   return null;
 }
 
-async function detectRateLimit(response) {
+function cancelBodyQuietly(response) {
+  try {
+    const res = response?.body?.cancel?.();
+    if (res && typeof res.catch === 'function') res.catch(() => {});
+  } catch {
+    // Ignore cancellation errors on already-closed or minimal mock streams.
+  }
+}
+
+function makeAbortErr() {
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function raceWithSignal(promise, signal, onAbort) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    try {
+      onAbort?.();
+    } catch {
+      // Ignore cleanup errors.
+    }
+    if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+    return Promise.reject(makeAbortErr());
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const handleAbort = () => {
+      if (settled) return;
+      settled = true;
+      try {
+        onAbort?.();
+      } catch {
+        // Ignore cleanup errors.
+      }
+      reject(makeAbortErr());
+    };
+    signal.addEventListener('abort', handleAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => {
+        signal.removeEventListener('abort', handleAbort);
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', handleAbort);
+        if (settled) return;
+        settled = true;
+        reject(err);
+      },
+    );
+  });
+}
+
+async function detectRateLimit(response, req) {
   if (response.status !== 403 && response.status !== 429) return null;
   const remaining = headerGet(response, 'x-ratelimit-remaining');
   const resetAt = headerGet(response, 'x-ratelimit-reset');
   if (response.status === 429 || remaining === '0') {
+    cancelBodyQuietly(response);
     return { status: response.status, resetAt: resetAt || null };
   }
   try {
-    const text = await response.clone().text();
+    const cloned = response.clone();
+    const text = await raceWithSignal(cloned.text(), req?.signal, () => cancelBodyQuietly(cloned));
     if (/rate limit/i.test(text)) {
+      cancelBodyQuietly(response);
       return { status: response.status, resetAt: resetAt || null };
     }
-  } catch {
-    // Ignore clone/body read errors.
+  } catch (err) {
+    if (req?.signal?.aborted || isAbortError(err)) throw err;
+    // Ignore clone/body read errors on minimal mocks.
   }
   return null;
 }
 
-async function safeGet(fetcher, url, { isApi = false, signal, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+// Keep timeout timer and caller AbortSignal listener alive through headers AND full body read.
+async function withRequest(fetcher, url, { isApi = false, signal, timeoutMs = DEFAULT_TIMEOUT_MS } = {}, handler) {
   if (signal?.aborted) throw new GitHubPrError('aborted');
   const req = createRequestSignal(signal, timeoutMs);
   const init = {
@@ -248,17 +309,30 @@ async function safeGet(fetcher, url, { isApi = false, signal, timeoutMs = DEFAUL
   };
   let response;
   try {
-    response = await fetcher(url, init);
+    response = await raceWithSignal(fetcher(url, init), req.signal);
+    if (signal?.aborted) {
+      cancelBodyQuietly(response);
+      throw new GitHubPrError('aborted');
+    }
+    if (req.didTimeout()) {
+      cancelBodyQuietly(response);
+      throw new GitHubPrError('timeout');
+    }
+    return await handler(response, req);
   } catch (err) {
+    cancelBodyQuietly(response);
     if (signal?.aborted) throw new GitHubPrError('aborted');
     if (req.didTimeout()) throw new GitHubPrError('timeout');
+    if (err instanceof GitHubPrError) throw err;
     if (isAbortError(err)) throw new GitHubPrError('aborted');
     throw new GitHubPrError('network_error', { reason: err?.message || '' });
   } finally {
     req.cleanup();
   }
-  if (signal?.aborted) throw new GitHubPrError('aborted');
-  return response;
+}
+
+async function readJsonWithSignal(response, req) {
+  return raceWithSignal(response.json(), req.signal, () => cancelBodyQuietly(response));
 }
 
 function parseNextLink(linkHeader) {
@@ -320,53 +394,29 @@ function normalizePrMetadata(pr) {
 
 async function fetchPrJson(parsed, { fetcher, signal, timeoutMs, isReverify = false }) {
   const url = `https://api.github.com/repos/${parsed.fullRepo}/pulls/${parsed.prNumber}`;
-  let response;
   try {
-    response = await safeGet(fetcher, url, { isApi: true, signal, timeoutMs });
+    return await withRequest(fetcher, url, { isApi: true, signal, timeoutMs }, async (response, req) => {
+      const limited = await detectRateLimit(response, req);
+      if (limited) throw new GitHubPrError('rate_limited', limited);
+      if (response.status === 404 || response.status === 403) {
+        cancelBodyQuietly(response);
+        throw new GitHubPrError('not_found_or_private', { status: response.status });
+      }
+      if (!response.ok) {
+        cancelBodyQuietly(response);
+        throw new GitHubPrError('http_error', { status: response.status });
+      }
+      let data;
+      try {
+        data = await readJsonWithSignal(response, req);
+      } catch (err) {
+        if (signal?.aborted || req.didTimeout() || isAbortError(err)) throw err;
+        throw new GitHubPrError('invalid_metadata');
+      }
+      return normalizePrMetadata(data);
+    });
   } catch (err) {
     if (err.code === 'aborted') throw err;
-    if (isReverify) {
-      throw new GitHubPrError('reverify_failed', { causeCode: err.code, causeDetails: err.details });
-    }
-    throw err;
-  }
-  const limited = await detectRateLimit(response);
-  if (limited) {
-    if (isReverify) {
-      throw new GitHubPrError('reverify_failed', { causeCode: 'rate_limited', causeDetails: limited });
-    }
-    throw new GitHubPrError('rate_limited', limited);
-  }
-  if (response.status === 404 || response.status === 403) {
-    if (isReverify) {
-      throw new GitHubPrError('reverify_failed', {
-        causeCode: 'not_found_or_private',
-        causeDetails: { status: response.status },
-      });
-    }
-    throw new GitHubPrError('not_found_or_private', { status: response.status });
-  }
-  if (!response.ok) {
-    if (isReverify) {
-      throw new GitHubPrError('reverify_failed', {
-        causeCode: 'http_error',
-        causeDetails: { status: response.status },
-      });
-    }
-    throw new GitHubPrError('http_error', { status: response.status });
-  }
-  let data;
-  try {
-    data = await response.json();
-  } catch {
-    if (isReverify) {
-      throw new GitHubPrError('reverify_failed', { causeCode: 'invalid_metadata' });
-    }
-    throw new GitHubPrError('invalid_metadata');
-  }
-  try {
-    return normalizePrMetadata(data);
-  } catch (err) {
     if (isReverify) {
       throw new GitHubPrError('reverify_failed', { causeCode: err.code, causeDetails: err.details });
     }
@@ -381,29 +431,38 @@ async function resolveMergeBase(parsed, snapshot0, { fetcher, signal, timeoutMs 
   }
   for (let i = 0; i < candidates.length; i++) {
     const url = `https://api.github.com/repos/${parsed.fullRepo}/compare/${candidates[i]}`;
-    const response = await safeGet(fetcher, url, { isApi: true, signal, timeoutMs });
-    const limited = await detectRateLimit(response);
-    if (limited) throw new GitHubPrError('rate_limited', limited);
-    if (response.status === 404 && i + 1 < candidates.length) continue;
-    if (!response.ok) throw new GitHubPrError('merge_base_unavailable', { status: response.status });
-    let data;
-    try {
-      data = await response.json();
-    } catch {
-      throw new GitHubPrError('merge_base_unavailable');
-    }
-    const mergeBaseSha =
-      typeof data?.merge_base_commit?.sha === 'string' ? data.merge_base_commit.sha.trim().toLowerCase() : '';
-    if (!SHA40_RE.test(mergeBaseSha)) {
-      throw new GitHubPrError('merge_base_unavailable');
-    }
-    const behindBy = Number.isInteger(data?.behind_by) && data.behind_by >= 0 ? data.behind_by : 0;
-    return {
-      mergeBaseSha,
-      baseTipSha: snapshot0.baseSha,
-      baseAdvanced: mergeBaseSha !== snapshot0.baseSha,
-      behindBy,
-    };
+    const result = await withRequest(fetcher, url, { isApi: true, signal, timeoutMs }, async (response, req) => {
+      const limited = await detectRateLimit(response, req);
+      if (limited) throw new GitHubPrError('rate_limited', limited);
+      if (response.status === 404 && i + 1 < candidates.length) {
+        cancelBodyQuietly(response);
+        return null;
+      }
+      if (!response.ok) {
+        cancelBodyQuietly(response);
+        throw new GitHubPrError('merge_base_unavailable', { status: response.status });
+      }
+      let data;
+      try {
+        data = await readJsonWithSignal(response, req);
+      } catch (err) {
+        if (signal?.aborted || req.didTimeout() || isAbortError(err)) throw err;
+        throw new GitHubPrError('merge_base_unavailable');
+      }
+      const mergeBaseSha =
+        typeof data?.merge_base_commit?.sha === 'string' ? data.merge_base_commit.sha.trim().toLowerCase() : '';
+      if (!SHA40_RE.test(mergeBaseSha)) {
+        throw new GitHubPrError('merge_base_unavailable');
+      }
+      const behindBy = Number.isInteger(data?.behind_by) && data.behind_by >= 0 ? data.behind_by : 0;
+      return {
+        mergeBaseSha,
+        baseTipSha: snapshot0.baseSha,
+        baseAdvanced: mergeBaseSha !== snapshot0.baseSha,
+        behindBy,
+      };
+    });
+    if (result) return result;
   }
   throw new GitHubPrError('merge_base_unavailable');
 }
@@ -418,18 +477,24 @@ async function fetchPaginatedFiles(parsed, expectedChangedFiles, { fetcher, sign
 
   while (nextUrl && pages < MAX_PR_FILES_PAGES) {
     pages += 1;
-    const response = await safeGet(fetcher, nextUrl, { isApi: true, signal, timeoutMs });
-    const limited = await detectRateLimit(response);
-    if (limited) throw new GitHubPrError('rate_limited', limited);
-    if (!response.ok) throw new GitHubPrError('http_error', { status: response.status });
-    let rows;
-    try {
-      rows = await response.json();
-    } catch {
-      throw new GitHubPrError('invalid_metadata');
-    }
-    if (!Array.isArray(rows)) throw new GitHubPrError('invalid_metadata');
-    for (const row of rows) {
+    const pageInfo = await withRequest(fetcher, nextUrl, { isApi: true, signal, timeoutMs }, async (response, req) => {
+      const limited = await detectRateLimit(response, req);
+      if (limited) throw new GitHubPrError('rate_limited', limited);
+      if (!response.ok) {
+        cancelBodyQuietly(response);
+        throw new GitHubPrError('http_error', { status: response.status });
+      }
+      let rows;
+      try {
+        rows = await readJsonWithSignal(response, req);
+      } catch (err) {
+        if (signal?.aborted || req.didTimeout() || isAbortError(err)) throw err;
+        throw new GitHubPrError('invalid_metadata');
+      }
+      if (!Array.isArray(rows)) throw new GitHubPrError('invalid_metadata');
+      return { rows, linkHeader: headerGet(response, 'link') };
+    });
+    for (const row of pageInfo.rows) {
       rawRowCount += 1;
       const rawName = typeof row?.filename === 'string' ? row.filename : '';
       const normName = normalizeRelativePath(rawName);
@@ -440,7 +505,7 @@ async function fetchPaginatedFiles(parsed, expectedChangedFiles, { fetcher, sign
       }
     }
     onProgress?.({ stage: 'files', loaded: uniqueByPath.size, expected: expectedChangedFiles, pages });
-    const candidateNext = parseNextLink(headerGet(response, 'link'));
+    const candidateNext = parseNextLink(pageInfo.linkHeader);
     if (candidateNext && pages >= MAX_PR_FILES_PAGES) {
       hitApiFileCap = true;
     }
@@ -474,27 +539,84 @@ async function fetchPaginatedFiles(parsed, expectedChangedFiles, { fetcher, sign
 
 async function fetchRawFile(repoFullName, sha, path, { fetcher, signal, timeoutMs }) {
   const url = `https://raw.githubusercontent.com/${repoFullName}/${sha}/${encodeRepoPath(path)}`;
-  const response = await safeGet(fetcher, url, { isApi: false, signal, timeoutMs });
-  if (!response.ok) {
-    return { ok: false, status: response.status };
-  }
-  const declaredLen = Number(headerGet(response, 'content-length'));
-  if (Number.isFinite(declaredLen) && declaredLen > MAX_FILE_BYTES) {
-    return { ok: false, tooLarge: true, size: declaredLen };
-  }
-  let buf;
-  try {
-    buf = await response.arrayBuffer();
-  } catch (err) {
-    if (signal?.aborted) throw new GitHubPrError('aborted');
-    return { ok: false, status: 0 };
-  }
-  if (signal?.aborted) throw new GitHubPrError('aborted');
-  if (buf.byteLength > MAX_FILE_BYTES) {
-    return { ok: false, tooLarge: true, size: buf.byteLength };
-  }
-  const decoded = decodeUtf8OrBinary(buf);
-  return { ok: true, size: buf.byteLength, binary: decoded.binary, text: decoded.text };
+  return withRequest(fetcher, url, { isApi: false, signal, timeoutMs }, async (response, req) => {
+    if (!response.ok) {
+      cancelBodyQuietly(response);
+      return { ok: false, status: response.status };
+    }
+    const declaredLen = Number(headerGet(response, 'content-length'));
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_FILE_BYTES) {
+      cancelBodyQuietly(response);
+      return { ok: false, tooLarge: true, size: declaredLen };
+    }
+    let buf;
+    if (response.body && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let totalBytes = 0;
+      const cancelReader = () => {
+        try {
+          const p = reader.cancel();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch {
+          // Ignore stream cancel errors.
+        }
+      };
+      try {
+        while (true) {
+          let step;
+          try {
+            step = await raceWithSignal(reader.read(), req.signal, cancelReader);
+          } catch (err) {
+            if (signal?.aborted || req.didTimeout() || isAbortError(err)) throw err;
+            return { ok: false, status: 0 };
+          }
+          if (step.done) break;
+          const value = step.value;
+          if (!value || !value.byteLength) continue;
+          const chunk =
+            value instanceof Uint8Array
+              ? value
+              : new Uint8Array(value.buffer || value, value.byteOffset || 0, value.byteLength);
+          totalBytes += chunk.byteLength;
+          if (totalBytes > MAX_FILE_BYTES) {
+            try {
+              await reader.cancel();
+            } catch {
+              // Ignore stream cancel errors.
+            }
+            return { ok: false, tooLarge: true, size: totalBytes };
+          }
+          chunks.push(chunk);
+        }
+      } finally {
+        try {
+          reader.releaseLock?.();
+        } catch {
+          // Ignore lock release errors.
+        }
+      }
+      const combined = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        combined.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      buf = combined.buffer;
+    } else {
+      try {
+        buf = await raceWithSignal(response.arrayBuffer(), req.signal, () => cancelBodyQuietly(response));
+      } catch (err) {
+        if (signal?.aborted || req.didTimeout() || isAbortError(err)) throw err;
+        return { ok: false, status: 0 };
+      }
+      if (buf.byteLength > MAX_FILE_BYTES) {
+        return { ok: false, tooLarge: true, size: buf.byteLength };
+      }
+    }
+    const decoded = decodeUtf8OrBinary(buf);
+    return { ok: true, size: buf.byteLength, binary: decoded.binary, text: decoded.text };
+  });
 }
 
 export function buildGitHubIncompleteReasons(github) {

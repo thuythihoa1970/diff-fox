@@ -8,11 +8,14 @@ import { formatGitHubPrError, formatGitHubScopeLine } from '../src/github-pr.mjs
 import {
   DEFAULT_LOCALE,
   LOCALE_STORAGE_KEY,
+  formatLocationLabel,
   loadLocale,
   normalizeLocale,
+  safeGetStorage,
   saveLocale,
   t,
 } from '../src/i18n.mjs';
+import { draw, getViewport, setViewport } from '../web/graph.js';
 import { checklist, markdown } from '../src/review.mjs';
 import { sessionKeys } from '../src/session.mjs';
 import {
@@ -205,6 +208,125 @@ test('AC-8: graph viewport preservation and zero-network language switch wiring'
   assert.equal(body.includes('fetch('), false, 'switchLanguage must make zero network calls');
   assert.equal(body.includes('loadPublicGitHubPr'), false, 'switchLanguage must not reload PR');
   assert.equal(body.includes('terminateWorker'), false, 'switchLanguage must not kill Worker');
+});
+
+test('AC-8: throwing localStorage getter (SecurityError) falls back to EN on startup and switches in memory', () => {
+  const host = {};
+  Object.defineProperty(host, 'localStorage', {
+    configurable: true,
+    get() {
+      const err = new Error('Storage access blocked');
+      err.name = 'SecurityError';
+      throw err;
+    },
+  });
+
+  // Startup read never throws and defaults to EN.
+  assert.equal(safeGetStorage(host), null);
+  assert.equal(loadLocale(host), 'en');
+  assert.equal(loadLocale(() => host.localStorage), 'en');
+
+  // Switching EN <-> VI in memory still returns normalized locale without throwing.
+  assert.equal(saveLocale('vi', host), 'vi');
+  assert.equal(saveLocale('en', () => host.localStorage), 'en');
+
+  const flow = createStartFlowController({ initialModel: null, lang: loadLocale(() => host.localStorage) });
+  assert.equal(flow.getState().lang, 'en');
+  assert.equal(flow.setLocale(saveLocale('vi', () => host.localStorage)).lang, 'vi');
+  assert.equal(flow.setLocale(saveLocale('en', () => host.localStorage)).lang, 'en');
+});
+
+test('AC-8: removed-line tooltip is localized while canonical note location stays intact', () => {
+  assert.equal(formatLocationLabel('pricing.ts:6 (trước PR)', 'en'), 'pricing.ts:6 (before PR)');
+  assert.equal(formatLocationLabel('pricing.ts:6 (trước PR)', 'vi'), 'pricing.ts:6 (trước PR)');
+  assert.equal(formatLocationLabel('pricing.ts:10', 'en'), 'pricing.ts:10');
+
+  // Canonical location stays in data-loc while tooltip displays localized suffix.
+  const mainJs = readFileSync('web/main.js', 'utf8');
+  assert.match(mainJs, /const location = path \+ ':' \+ lineNo \+ \(oldSide \? ' \(trước PR\)' : ''\);/);
+  assert.match(mainJs, /const displayLocation = formatLocationLabel\(location, currentLang\);/);
+  assert.match(mainJs, /data-loc="\$\{h\(location\)\}" title="\$\{h\(L\('review\.addNoteAt', \{ location: displayLocation \}\)\)\}"/);
+
+  // Markdown also localizes removed-line labels in EN while preserving canonical VI note lookup.
+  const model = analyze(
+    new Map([['pricing.ts', 'export function removedFn() { return 1; }\n']]),
+    new Map([['pricing.ts', 'export const kept = 2;\n']]),
+    { repo: 'org/app', pr: '10', base: 'main', head: 'feat', baseSha: MERGE_BASE_SHA, headSha: HEAD_SHA, title: 'Drop old fn' },
+  );
+  const rows = checklist(model, 'Check [removedFn]');
+  const review = {
+    task: 'Check [removedFn]',
+    viewed: [],
+    results: {},
+    findings: {},
+    notes: [{ location: 'pricing.ts:1 (trước PR)', text: 'Keep note linked' }],
+    proofs: {},
+    shareNotes: true,
+  };
+  const mdEn = markdown(model, rows, review, 'comment', '', findings(model, { lang: 'en' }), { lang: 'en' });
+  const mdVi = markdown(model, rows, review, 'comment', '', findings(model, { lang: 'vi' }), { lang: 'vi' });
+  assert.match(mdEn, /pricing\.ts:1 \(before PR\)/);
+  assert.equal(mdEn.includes('(trước PR)'), false);
+  assert.match(mdVi, /pricing\.ts:1 \(trước PR\)/);
+  assert.match(mdEn, /Keep note linked/);
+  assert.match(mdVi, /Keep note linked/);
+});
+
+test('AC-8: real graph draw() preserves viewport (x, y, k) and switches EN<->VI DOM labels with zero fetch calls', () => {
+  const elements = {
+    '#stage': { innerHTML: '', clientWidth: 960, clientHeight: 540 },
+    '#scope': { textContent: '' },
+    '#percent': { textContent: '' },
+    '#plane': { style: { transform: '' } },
+  };
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.document = { querySelector: (sel) => elements[sel] || null };
+  globalThis.fetch = () => {
+    fetchCalls += 1;
+    throw new Error('Unexpected fetch during locale switch');
+  };
+
+  try {
+    const model = analyze(
+      new Map([['src/calc.ts', 'export function price(x: number) { return x; }\nexport function helper() { return 1; }\n']]),
+      new Map([['src/calc.ts', 'export function price(x: number) { return x + helper(); }\nexport function helper() { return 1; }\n']]),
+      { repo: 'org/app', pr: '19', base: 'main', head: 'feat', baseSha: MERGE_BASE_SHA, headSha: HEAD_SHA, title: 'Calc update' },
+    );
+    draw(model, 'both', '', [], null, { lang: 'en' });
+    assert.match(elements['#stage'].innerHTML, /Modified/);
+    assert.match(elements['#stage'].innerHTML, /Unchanged/);
+    assert.match(elements['#stage'].innerHTML, /price/);
+
+    // Simulate pan/zoom viewport chosen by reviewer before switching locale.
+    const targetVp = { x: 142.5, y: -38.25, k: 1.45 };
+    assert.equal(setViewport(targetVp), true);
+    const savedTransform = elements['#plane'].style.transform;
+    const savedPercent = elements['#percent'].textContent;
+    assert.deepEqual(getViewport(), targetVp);
+
+    // Switch EN -> VI passing captured viewport.
+    draw(model, 'both', '', [], null, { lang: 'vi', viewport: getViewport() });
+    assert.deepEqual(getViewport(), targetVp);
+    assert.equal(elements['#plane'].style.transform, savedTransform);
+    assert.equal(elements['#percent'].textContent, savedPercent);
+    assert.match(elements['#stage'].innerHTML, /Đã sửa/);
+    assert.match(elements['#stage'].innerHTML, /Không đổi/);
+    assert.match(elements['#stage'].innerHTML, /price/);
+
+    // Switch VI -> EN passing captured viewport.
+    draw(model, 'both', '', [], null, { lang: 'en', viewport: getViewport() });
+    assert.deepEqual(getViewport(), targetVp);
+    assert.equal(elements['#plane'].style.transform, savedTransform);
+    assert.equal(elements['#percent'].textContent, savedPercent);
+    assert.match(elements['#stage'].innerHTML, /Modified/);
+    assert.match(elements['#stage'].innerHTML, /Unchanged/);
+    assert.equal(fetchCalls, 0);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
 });
 
 test('AC-5: core advice and markdown default to VI when lang is omitted for v0.5 backward compatibility', () => {

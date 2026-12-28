@@ -27,7 +27,7 @@ import {
   loadPublicGitHubPr,
   parseGitHubPrUrl,
 } from '../src/github-pr.mjs';
-import { loadLocale, saveLocale, t } from '../src/i18n.mjs';
+import { formatLocationLabel, loadLocale, safeGetStorage, saveLocale, t } from '../src/i18n.mjs';
 import { esc as h, $, ico, btn, ib, basename, getStates, logo } from './ui.js';
 import { draw, bindStage, fit, zoom, getViewport } from './graph.js';
 import { checklist, locationOf, markdown } from '../src/review.mjs';
@@ -56,7 +56,7 @@ import {
   validateIncomingJsonPayload,
 } from './start-state.js';
 
-let currentLang = loadLocale(localStorage);
+let currentLang = loadLocale(safeGetStorage);
 document.documentElement.lang = currentLang;
 
 let showAllCases = false,
@@ -99,7 +99,7 @@ const flowIndex = () => buildFlowContextIndex(model, review);
 const safeNodeName = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? L('common.masked') : n.name);
 const safeNodePath = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? L('common.maskedPath') : n.path);
 const safeLocation = (n, idx = flowIndex()) =>
-  !n ? '' : idx.isNodeExcluded(n) ? L('common.maskedPath') : locationOf(n);
+  !n ? '' : idx.isNodeExcluded(n) ? L('common.maskedPath') : formatLocationLabel(locationOf(n), currentLang);
 const safeRowText = (r, idx = flowIndex()) =>
   r?.kind === 'impact' && idx.isNodeExcluded(r.impact?.id) ? L('common.masked') : r?.text || '';
 const redactedBox = (msg = L('review.redactedDefault')) =>
@@ -125,7 +125,9 @@ function message(text) {
 }
 function save() {
   try {
-    localStorage.setItem(key, JSON.stringify(review));
+    const store = safeGetStorage();
+    if (!store) throw new Error('storage_blocked');
+    store.setItem(key, JSON.stringify(review));
   } catch {
     if (!temporary) message(L('toast.storageBlocked'));
     temporary = true;
@@ -174,11 +176,16 @@ function load(input, fixture = input === initial && !!initial.metadata.demo, { t
   const keys = sessionKeys(nextModel);
   let nextReview = imported.review;
   let nextTemp = false;
-  try {
-    nextReview = localReview(nextModel, nextReview, localStorage, keys);
-  } catch {
-    message(L('toast.localReadError'));
+  const store = safeGetStorage();
+  if (!store) {
     nextTemp = true;
+  } else {
+    try {
+      nextReview = localReview(nextModel, nextReview, store, keys);
+    } catch {
+      message(L('toast.localReadError'));
+      nextTemp = true;
+    }
   }
   if (fixture) nextReview.importMeta = null;
   nextReview.fixture = fixture;
@@ -610,7 +617,7 @@ function cancelSwitchSource() {
 }
 
 function switchLanguage(nextLang) {
-  const normalized = saveLocale(nextLang, localStorage);
+  const normalized = saveLocale(nextLang, safeGetStorage);
   if (normalized === currentLang) return;
   currentLang = normalized;
   document.documentElement.lang = currentLang;
@@ -924,7 +931,8 @@ function notes() {
   const idx = flowIndex();
   const inline = review.notes.map((n, i) => {
     const excluded = idx.isLocationExcluded(n.location);
-    return `<article><div class="row"><b>${h(excluded ? L('common.maskedPath') : n.location)}</b><div class="grow"></div>
+    const displayLoc = excluded ? L('common.maskedPath') : formatLocationLabel(n.location, currentLang);
+    return `<article><div class="row"><b>${h(displayLoc)}</b><div class="grow"></div>
     ${excluded ? '' : ib('edit-note', L('review.editNote'), 'Pencil', at(i))}${ib('remove-note', L('review.deleteNote'), 'Trash2', at(i))}</div><p>${h(excluded ? L('common.maskedNote') : n.text)}</p></article>`;
   });
   const feedback = rows
@@ -978,7 +986,8 @@ function sourceLines(
       const oldSide = c.removed || (highlighted && citation.side === 'old');
       const lineNo = oldSide ? old : current;
       const location = path + ':' + lineNo + (oldSide ? ' (trước PR)' : '');
-      text += `<button class="line ${highlighted ? 'cited ' : ''}${c.added ? 'ins' : c.removed ? 'del' : ''}" data-action="line" data-loc="${h(location)}" title="${h(L('review.addNoteAt', { location }))}"><i>${old ?? ''}</i><i>${current ?? ''}</i><em>${c.added ? '+' : c.removed ? '−' : ' '}</em><code>${h(lines[i]) || ' '}</code></button>`;
+      const displayLocation = formatLocationLabel(location, currentLang);
+      text += `<button class="line ${highlighted ? 'cited ' : ''}${c.added ? 'ins' : c.removed ? 'del' : ''}" data-action="line" data-loc="${h(location)}" title="${h(L('review.addNoteAt', { location: displayLocation }))}"><i>${old ?? ''}</i><i>${current ?? ''}</i><em>${c.added ? '+' : c.removed ? '−' : ' '}</em><code>${h(lines[i]) || ' '}</code></button>`;
     }
   }
   return text;
@@ -987,7 +996,7 @@ function citationHeader(f) {
   if (!f) return '';
   const idx = flowIndex();
   const masked = idx.isPathExcluded(f.file || f.path) || idx.isLocationExcluded(f.location);
-  const loc = masked ? L('common.maskedPath') : f.location;
+  const loc = masked ? L('common.maskedPath') : formatLocationLabel(f.location, currentLang);
   const quote = masked ? L('common.maskedQuote') : f.quote;
   if (f.evidence)
     return `<div class="ai-citation"><b>${h(f.title)}</b><code>${h(loc)} · ${h(quote)}</code></div>`;
@@ -1609,7 +1618,7 @@ function note(location = L('modal.generalNote'), i = -1) {
   noteDraft = { location, i };
   modal(
     h(L('modal.noteTitle')),
-    `<p>${h(excluded ? L('common.maskedPath') : location)}</p>${
+    `<p>${h(excluded ? L('common.maskedPath') : formatLocationLabel(location, currentLang))}</p>${
       excluded
         ? `<textarea rows="5" id="note" readonly disabled aria-label="${h(L('common.maskedNote'))}" placeholder="${h(MASKED_NOTE)}">${h(existing ? MASKED_NOTE : '')}</textarea>`
         : `<textarea rows="5" id="note" aria-label="${h(L('modal.noteTitle'))}">${h(existing)}</textarea>`

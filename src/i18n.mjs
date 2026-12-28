@@ -8,7 +8,35 @@ export function normalizeLocale(raw) {
   return raw === 'vi' ? 'vi' : 'en';
 }
 
-export function loadLocale(storage) {
+export function safeGetStorage(host = globalThis) {
+  try {
+    return host?.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveStorage(source) {
+  if (source === undefined) return safeGetStorage();
+  if (source === null) return null;
+  if (typeof source === 'function') {
+    try {
+      return source() ?? null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof source === 'object' && ('getItem' in source || 'setItem' in source)) {
+    return source;
+  }
+  if (typeof source === 'object' && 'localStorage' in source) {
+    return safeGetStorage(source);
+  }
+  return null;
+}
+
+export function loadLocale(source) {
+  const storage = resolveStorage(source);
   if (!storage || typeof storage.getItem !== 'function') return DEFAULT_LOCALE;
   try {
     return normalizeLocale(storage.getItem(LOCALE_STORAGE_KEY));
@@ -17,8 +45,9 @@ export function loadLocale(storage) {
   }
 }
 
-export function saveLocale(locale, storage) {
+export function saveLocale(locale, source) {
   const normalized = normalizeLocale(locale);
+  const storage = resolveStorage(source);
   if (storage && typeof storage.setItem === 'function') {
     try {
       storage.setItem(LOCALE_STORAGE_KEY, normalized);
@@ -27,6 +56,15 @@ export function saveLocale(locale, storage) {
     }
   }
   return normalized;
+}
+
+// Localize display text for canonical "path:line (trước PR)" locations without mutating stored keys.
+export function formatLocationLabel(location, lang = DEFAULT_LOCALE) {
+  if (typeof location !== 'string' || !location) return '';
+  if (location.endsWith(' (trước PR)')) {
+    return location.slice(0, -' (trước PR)'.length) + t(lang, 'common.beforePrSuffix');
+  }
+  return location;
 }
 
 const EN = Object.freeze({

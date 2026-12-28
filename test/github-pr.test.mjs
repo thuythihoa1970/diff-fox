@@ -575,3 +575,217 @@ test('AC-4: handles 404/private, rate limit with reset time, network error, time
   assert.equal(localReview(modelA, { task: '', notes: [] }, store, keysA).notes[0].text, 'Note from org-a #42');
   assert.equal(localReview(modelB, { task: '', notes: [] }, store, keysB).notes[0].text, 'Note from org-b #42');
 });
+
+test('AC-4 review fix: T5 headers followed by hung body times out and keeps active session intact', async () => {
+  const sample = JSON.parse(readFileSync('web/sample.json', 'utf8'));
+  const flow = createStartFlowController({ initialModel: sample });
+  flow.openSampleImmediately();
+  assert.equal(flow.getState().activeModel, sample);
+
+  const tok = flow.beginLoad('github_pr', 'org-a/app #88');
+  let prHits = 0;
+  let bodyCancelled = false;
+  const fetcher = makeMockFetcher((url) => {
+    if (url.endsWith('/pulls/88')) {
+      prHits += 1;
+      if (prHits === 1) return jsonResponse(makePrPayload());
+      // Return 200 headers immediately, then hang body read indefinitely.
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        body: {
+          cancel() {
+            bodyCancelled = true;
+            return Promise.resolve();
+          },
+        },
+        json() {
+          return new Promise(() => {});
+        },
+      };
+    }
+    if (url.includes('/compare/')) return jsonResponse({ merge_base_commit: { sha: MERGE_BASE_SHA } });
+    if (url.includes('/files')) return jsonResponse([{ filename: 'a.ts', status: 'modified', patch: '@@' }]);
+    return rawResponse('export const a = 1;\n');
+  });
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    () => loadPublicGitHubPr('https://github.com/org-a/app/pull/88', { fetcher, timeoutMs: 40 }),
+    (err) => {
+      if (!(err instanceof GitHubPrError)) return false;
+      flow.failLoad(tok, formatGitHubPrError(err, 'en'), 'gh_' + err.code, err.details);
+      return err.code === 'reverify_failed' && err.details?.causeCode === 'timeout';
+    },
+  );
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed < 1000, `Expected fast timeout instead of hang, took ${elapsed}ms`);
+  assert.equal(bodyCancelled, true, 'Hung response body should be cancelled on timeout');
+  assert.equal(flow.getState().activeModel, sample, 'Active session must remain untouched on T5 timeout');
+});
+
+test('AC-4 review fix: abort mid-body in T5 and mid-stream in T3 cancels reader cleanly', async () => {
+  // 1. Abort while T5 response.json() is hanging after headers arrived.
+  const t5Abort = new AbortController();
+  let prHits = 0;
+  let t5BodyCancelled = false;
+  let t5BodyStarted;
+  const t5BodyReady = new Promise((resolve) => {
+    t5BodyStarted = resolve;
+  });
+  const t5Fetcher = makeMockFetcher((url) => {
+    if (url.endsWith('/pulls/91')) {
+      prHits += 1;
+      if (prHits === 1) return jsonResponse(makePrPayload());
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        body: {
+          cancel() {
+            t5BodyCancelled = true;
+            return Promise.resolve();
+          },
+        },
+        json() {
+          t5BodyStarted();
+          return new Promise(() => {});
+        },
+      };
+    }
+    if (url.includes('/compare/')) return jsonResponse({ merge_base_commit: { sha: MERGE_BASE_SHA } });
+    if (url.includes('/files')) return jsonResponse([{ filename: 'a.ts', status: 'modified', patch: '@@' }]);
+    return rawResponse('export const a = 1;\n');
+  });
+
+  const t5Promise = loadPublicGitHubPr('https://github.com/org-a/app/pull/91', {
+    fetcher: t5Fetcher,
+    signal: t5Abort.signal,
+    timeoutMs: 5000,
+  });
+  await t5BodyReady;
+  t5Abort.abort();
+  await assert.rejects(
+    () => t5Promise,
+    (err) => err instanceof GitHubPrError && err.code === 'aborted',
+  );
+  assert.equal(t5BodyCancelled, true);
+
+  // 2. Abort mid-stream while reading T3 raw source body.
+  const t3Abort = new AbortController();
+  let t3Cancelled = false;
+  let t3ReadStarted;
+  const t3ReadReady = new Promise((resolve) => {
+    t3ReadStarted = resolve;
+  });
+  const t3Fetcher = makeMockFetcher((url) => {
+    if (url.endsWith('/pulls/92')) return jsonResponse(makePrPayload());
+    if (url.includes('/compare/')) return jsonResponse({ merge_base_commit: { sha: MERGE_BASE_SHA } });
+    if (url.includes('/files')) return jsonResponse([{ filename: 'a.ts', status: 'modified', patch: '@@' }]);
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      body: {
+        getReader() {
+          let first = true;
+          return {
+            read() {
+              if (first) {
+                first = false;
+                return Promise.resolve({ done: false, value: new TextEncoder().encode('export const a = ') });
+              }
+              t3ReadStarted();
+              return new Promise(() => {});
+            },
+            cancel() {
+              t3Cancelled = true;
+              return Promise.resolve();
+            },
+            releaseLock() {},
+          };
+        },
+      },
+    };
+  });
+
+  const t3Promise = loadPublicGitHubPr('https://github.com/org-a/app/pull/92', {
+    fetcher: t3Fetcher,
+    signal: t3Abort.signal,
+    timeoutMs: 5000,
+  });
+  await t3ReadReady;
+  t3Abort.abort();
+  await assert.rejects(
+    () => t3Promise,
+    (err) => err instanceof GitHubPrError && err.code === 'aborted',
+  );
+  assert.equal(t3Cancelled, true, 'Raw stream reader must be cancelled on abort');
+});
+
+test('AC-4 review fix: streamed raw file without Content-Length stops immediately past 1 MiB and blocks ready', async () => {
+  let chunksRead = 0;
+  let streamCancelled = false;
+  const chunkSize = 100 * 1024; // 100 KiB per chunk × 20 = ~2 MiB total
+  const fetcher = makeMockFetcher((url) => {
+    if (url.endsWith('/pulls/93')) return jsonResponse(makePrPayload({ changedFiles: 2 }));
+    if (url.includes('/compare/')) return jsonResponse({ merge_base_commit: { sha: MERGE_BASE_SHA } });
+    if (url.includes('/files')) {
+      return jsonResponse([
+        { filename: 'src/small.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@' },
+        { filename: 'src/no-len-huge.ts', status: 'added', additions: 500, deletions: 0, patch: '@@' },
+      ]);
+    }
+    if (url.endsWith('/src/no-len-huge.ts')) {
+      return {
+        ok: true,
+        status: 200,
+        // Intentionally NO Content-Length header!
+        headers: { get: () => null },
+        body: {
+          getReader() {
+            return {
+              async read() {
+                if (chunksRead >= 20) return { done: true, value: undefined };
+                chunksRead += 1;
+                return { done: false, value: new Uint8Array(chunkSize).fill(0x61) };
+              },
+              async cancel() {
+                streamCancelled = true;
+              },
+              releaseLock() {},
+            };
+          },
+        },
+      };
+    }
+    return rawResponse('export function ok() { return 1; }\n');
+  });
+
+  const { model } = await loadPublicGitHubPr('https://github.com/org-a/app/pull/93', { fetcher });
+  const gh = model.metadata.github;
+  assert.equal(streamCancelled, true, 'Stream must cancel immediately once > 1 MiB');
+  assert.ok(chunksRead <= 12, `Expected stream to stop near 1 MiB (<=12 chunks), read ${chunksRead}`);
+  assert.equal(model.files.some((f) => f.path === 'src/no-len-huge.ts'), false);
+  assert.equal(gh.unverifiedCount, 1);
+  assert.equal(gh.coverage.unverified[0].path, 'src/no-len-huge.ts');
+  assert.equal(gh.coverage.unverified[0].reason, 'file_too_large');
+  assert.equal(gh.incompleteScope, true);
+
+  model.metadata.task = '[REQ-01] Keep ok [ok]';
+  const rows = checklist(model, model.metadata.task);
+  const review = {
+    task: model.metadata.task,
+    viewed: model.files.map((f) => f.path),
+    results: Object.fromEntries(rows.map((r) => [r.key, { status: 'pass' }])),
+    findings: Object.fromEntries(findings(model).map((f) => [f.id, { status: 'pass', note: 'Checked' }])),
+    notes: [],
+    proofs: {},
+    outside: true,
+    confirm: true,
+  };
+  attest(model, rows, review);
+  assert.notEqual(assess(model, rows, review, findings(model), { lang: 'en' }).status, 'ready');
+  assert.equal(canApprove(model, rows, review), false);
+});

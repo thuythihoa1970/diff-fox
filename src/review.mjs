@@ -1,7 +1,7 @@
 import { assess, getTiers } from './advice.mjs';
 import { classifyPacketOutcomeState } from './ai.mjs';
 import { revisionOf, requirements } from './evidence.mjs';
-import { formatGitHubScopeLine, isGitHubScopeIncomplete, t } from './i18n.mjs';
+import { formatGitHubScopeLine, formatLocationLabel, isGitHubScopeIncomplete, t } from './i18n.mjs';
 
 export const locationOf = (node) =>
   node.path + ':' + (node.current || node.old).line + (node.current ? '' : ' (trước PR)');
@@ -301,14 +301,21 @@ export function markdown(model, rows, review, decision, summary = '', signals, {
               '  - ' + name + ' · ' + r.impact[side].map((id) => clean(nodes.get(id).name)).join(' → '),
             );
       }
-      if (r.ids.length) out.push('  - ' + r.ids.map((id) => clean(locationOf(nodes.get(id)))).join(', '));
+      if (r.ids.length) {
+        out.push(
+          '  - ' +
+            r.ids.map((id) => clean(formatLocationLabel(locationOf(nodes.get(id)), lang))).join(', '),
+        );
+      }
       if (review.shareNotes && result.note?.trim()) out.push('  - ' + clean(result.note));
     }
     out.push('');
   }
   if (review.shareNotes && review.notes.length) {
     out.push('### ' + t(lang, 'md.notesHeading'), '');
-    for (const note of review.notes) out.push('- **' + clean(note.location) + '** · ' + clean(note.text));
+    for (const note of review.notes) {
+      out.push('- **' + clean(formatLocationLabel(note.location, lang)) + '** · ' + clean(note.text));
+    }
     out.push('');
   }
   out.push(
