@@ -12,6 +12,8 @@ import {
   extractLinkedIssueRefs,
   extractRequirementsWithProvenance,
   fetchLinkedIssues,
+  formatConflictSourceLabel,
+  getConflictDecisionOptions,
   reconcileConflictDecisions,
   recordConflictDecision,
   sanitizeUntrustedText,
@@ -539,4 +541,150 @@ test('AC-5: T5 HEAD drift during Issue/CI fetch discards all context and CI data
     () => loadPublicGitHubPr('https://github.com/org-a/app/pull/12', { fetcher }),
     (err) => err?.code === 'snapshot_changed',
   );
+});
+
+test('Review Fix 2: Issue↔Issue conflict (same number #42 across two repos) binds decision to exact repo+number and rejects follow_pr or out-of-pair source', async () => {
+  const fetcher = makePrRouteFetcher({
+    owner: 'org-a',
+    repo: 'app',
+    prNumber: 482,
+    prBody: 'Closes #42\nRefs org-b/lib#42',
+    issuesByApiPath: {
+      '/repos/org-a/app/issues/42': jsonResponse({
+        title: 'App policy',
+        body: '- timeout must be 15s',
+        state: 'open',
+      }),
+      '/repos/org-b/lib/issues/42': jsonResponse({
+        title: 'Lib policy',
+        body: '- Set timeout to 60s',
+        state: 'open',
+      }),
+    },
+  });
+
+  const { model } = await loadPublicGitHubPr('https://github.com/org-a/app/pull/482', { fetcher });
+  const conflicts = model.metadata.github.context.conflicts;
+  assert.equal(conflicts.length, 1);
+  const c = conflicts[0];
+  assert.equal(c.left.kind, 'issue');
+  assert.equal(c.right.kind, 'issue');
+  assert.equal(formatConflictSourceLabel(c.left), 'org-a/app#42');
+  assert.equal(formatConflictSourceLabel(c.right), 'org-b/lib#42');
+
+  // Exact option generator never offers follow_pr for an Issue↔Issue pair.
+  const opts = getConflictDecisionOptions(c);
+  assert.deepEqual(
+    opts.map((o) => [o.decision, o.chosenRef]),
+    [
+      ['follow_source', 'org-a/app#42'],
+      ['follow_source', 'org-b/lib#42'],
+      ['needs_clarification', null],
+      ['not_a_conflict', null],
+    ],
+  );
+
+  // Reject invalid follow_pr and out-of-pair chosenRef.
+  assert.throws(() => recordConflictDecision(model, c, 'follow_pr', 'wrong'));
+  assert.throws(() => recordConflictDecision(model, c, 'follow_source', 'wrong', { chosenRef: 'org-c/other#42' }));
+  assert.throws(() => recordConflictDecision(model, c, 'follow_issue', 'ambiguous'));
+
+  // Tampered follow_pr saved directly in review must be rejected as unresolved (invalid_decision_source).
+  const { rows, review } = makeReadyReview(model);
+  review.conflictDecisions[c.key] = {
+    key: c.key,
+    id: c.id,
+    subject: c.subject,
+    displaySubject: c.displaySubject,
+    conflictKind: c.conflictKind,
+    decision: 'follow_pr',
+    note: 'Tampered',
+    left: c.left,
+    right: c.right,
+    binding: recordConflictDecision(model, c, 'needs_clarification').binding,
+  };
+  const tamperedAudit = reconcileConflictDecisions(model, review);
+  assert.equal(tamperedAudit.entries[0].status, 'unresolved');
+  assert.equal(tamperedAudit.entries[0].reasonCode, 'invalid_decision_source');
+  assert.equal(canApprove(model, rows, review), false);
+
+  // Valid exact choice: org-b/lib#42.
+  review.conflictDecisions[c.key] = recordConflictDecision(model, c, 'follow_source', 'Confirmed with lib owner', {
+    chosenRef: 'org-b/lib#42',
+  });
+  const validAudit = reconcileConflictDecisions(model, review);
+  assert.equal(validAudit.entries[0].status, 'valid');
+  assert.equal(validAudit.entries[0].chosenRef, 'org-b/lib#42');
+  assert.equal(canApprove(model, rows, review), true);
+
+  const mdEn = markdown(model, rows, { ...review, shareNotes: true }, 'approve', '', findings(model, { lang: 'en' }), { lang: 'en' });
+  const mdVi = markdown(model, rows, { ...review, shareNotes: true }, 'approve', '', findings(model, { lang: 'vi' }), { lang: 'vi' });
+  assert.match(mdEn, /Follow org-b\/lib#42/);
+  assert.match(mdEn, /org-a\/app#42:/);
+  assert.match(mdEn, /org-b\/lib#42:/);
+  assert.match(mdVi, /Theo org-b\/lib#42/);
+});
+
+test('Review Fix 3: draft conflict notes before choosing decision stay unresolved, survive reload and export/import (withNotes=true), and omit when withNotes=false', async () => {
+  const mem = new Map();
+  const store = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+  const prBody = 'Closes #410\n- Set newDiscountEngine = true by default';
+  const issue410 = { title: 'Flag', body: '- newDiscountEngine default must stay false', state: 'open' };
+
+  const res0 = await loadPublicGitHubPr('https://github.com/org-a/app/pull/482', {
+    fetcher: makePrRouteFetcher({ prBody, issuesByApiPath: { '/repos/org-a/app/issues/410': jsonResponse(issue410) } }),
+  });
+  const conflict = res0.model.metadata.github.context.conflicts[0];
+  const { rows, review } = makeReadyReview(res0.model);
+  review.conflictNotes = { [conflict.key]: 'Check with PM before deciding' };
+  // NO conflictDecisions entry yet!
+
+  // Reconcile stays unresolved (NOT stale_link_changed) and preserves note.
+  const audit0 = reconcileConflictDecisions(res0.model, review);
+  assert.equal(audit0.entries[0].status, 'unresolved');
+  assert.equal(audit0.entries[0].reasonCode, 'no_decision');
+  assert.equal(audit0.entries[0].note, 'Check with PM before deciding');
+  assert.equal(canApprove(res0.model, rows, review), false);
+
+  // EN & VI Markdown preserve draft note while unresolved.
+  const mdEn = markdown(res0.model, rows, { ...review, shareNotes: true }, 'approve', '', findings(res0.model, { lang: 'en' }), { lang: 'en' });
+  const mdVi = markdown(res0.model, rows, { ...review, shareNotes: true }, 'approve', '', findings(res0.model, { lang: 'vi' }), { lang: 'vi' });
+  assert.match(mdEn, /\\\[UNRESOLVED\\\]/);
+  assert.match(mdEn, /Check with PM before deciding/);
+  assert.match(mdVi, /\\\[CHƯA PHÂN XỬ\\\]/);
+  assert.match(mdVi, /Check with PM before deciding/);
+
+  // Same-SHA reload via localStorage preserves draft note and stays unresolved.
+  const k0 = sessionKeys(res0.model);
+  store.setItem(k0.active, JSON.stringify(review));
+  const reloaded = localReview(res0.model, { notes: [], conflictDecisions: {}, conflictNotes: {} }, store, k0);
+  assert.equal(reloaded.conflictNotes[conflict.key], 'Check with PM before deciding');
+  assert.equal(reconcileConflictDecisions(res0.model, reloaded).entries[0].status, 'unresolved');
+
+  // Export withNotes=true -> importSession preserves draft note and keeps confirm=false / unresolved.
+  const exportedWithNotes = portable(res0.model, review, assess(res0.model, rows, review), true);
+  const reimportedWithNotes = importSession(exportedWithNotes);
+  assert.equal(reimportedWithNotes.review.conflictNotes[conflict.key], 'Check with PM before deciding');
+  assert.equal(reimportedWithNotes.review.confirm, false);
+  assert.equal(reconcileConflictDecisions(reimportedWithNotes.model, reimportedWithNotes.review).entries[0].status, 'unresolved');
+  assert.equal(canApprove(reimportedWithNotes.model, rows, reimportedWithNotes.review), false);
+
+  // Export withNotes=false omits draft note.
+  const exportedNoNotes = portable(res0.model, review, assess(res0.model, rows, review), false);
+  assert.equal(JSON.stringify(exportedNoNotes).includes('Check with PM before deciding'), false);
+
+  // Choosing a decision afterwards carries the draft note seamlessly.
+  review.conflictDecisions[conflict.key] = recordConflictDecision(
+    res0.model,
+    conflict,
+    'follow_source',
+    review.conflictNotes[conflict.key],
+    { chosenRef: 'org-a/app#410' },
+  );
+  const decidedAudit = reconcileConflictDecisions(res0.model, review);
+  assert.equal(decidedAudit.entries[0].status, 'valid');
+  assert.equal(decidedAudit.entries[0].note, 'Check with PM before deciding');
 });

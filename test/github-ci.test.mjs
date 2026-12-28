@@ -10,6 +10,7 @@ import {
   fetchCheckRunsPages,
   fetchCommitStatusPages,
   fetchPublicGitHubCi,
+  fetchRunJobsPages,
   parseNextCiLink,
   reconcileGitHubCi,
   verifyJobCheckRunUrl,
@@ -631,4 +632,122 @@ test('AC-4: skipped, missing, sha_mismatch, rerun budget exhaustion, and quota r
   assert.equal(t5Hits.length, 2, 'T0 and T5 must both execute');
   assert.equal(fullRes.model.metadata.github.reverified, true);
   assert.equal(fullRes.model.metadata.github.ci.rollup, 'passed');
+});
+
+test('Review Fix 1: missing total_count on page 1 or subsequent page blocks ready across all 3 endpoints, distinct from valid total_count=0', async () => {
+  // 1. /status empty list with missing total_count + green check-runs -> MUST be incomplete, NOT passed!
+  const missingStatusTotal = await fetchPublicGitHubCi(BASE_REPO, HEAD_SHA, {
+    fetcher: async (url) => {
+      if (url.includes('/check-runs')) return jsonResponse({ total_count: 1, check_runs: [makeCheckRun({ id: 1 })] });
+      if (url.includes('/status?')) return jsonResponse({ sha: HEAD_SHA, repository: { full_name: BASE_REPO }, statuses: [] });
+      throw new Error('Unexpected: ' + url);
+    },
+  });
+  assert.ok(missingStatusTotal.incompleteReasons.includes('missing_total_count'));
+  assert.equal(missingStatusTotal.rollup, 'incomplete');
+  assert.equal(missingStatusTotal.blocksReady, true);
+  const m1 = makeModelWithCi(missingStatusTotal);
+  assert.equal(canApprove(m1.model, m1.rows, m1.review), false);
+
+  // 2. Contrast with explicit valid total_count: 0 -> passed, canApprove() === true.
+  const validZeroStatus = await fetchPublicGitHubCi(BASE_REPO, HEAD_SHA, {
+    fetcher: async (url) => {
+      if (url.includes('/check-runs')) return jsonResponse({ total_count: 1, check_runs: [makeCheckRun({ id: 1 })] });
+      if (url.includes('/status?')) return jsonResponse({ sha: HEAD_SHA, repository: { full_name: BASE_REPO }, total_count: 0, statuses: [] });
+      throw new Error('Unexpected: ' + url);
+    },
+  });
+  assert.equal(validZeroStatus.incompleteReasons.length, 0);
+  assert.equal(validZeroStatus.rollup, 'passed');
+  const m2 = makeModelWithCi(validZeroStatus);
+  assert.equal(canApprove(m2.model, m2.rows, m2.review), true);
+
+  // 3. Missing total_count on page 2 for check-runs, /jobs, and /status.
+  const crPage2Missing = await fetchCheckRunsPages(BASE_REPO, HEAD_SHA, {
+    fetcher: async (url) => {
+      if (url.includes('&page=1')) {
+        return jsonResponse(
+          { total_count: 2, check_runs: [makeCheckRun({ id: 1, name: 'a', suiteId: 1 })] },
+          { headers: { link: `<https://api.github.com/repos/${BASE_REPO}/commits/${HEAD_SHA}/check-runs?filter=all&per_page=100&page=2>; rel="next"` } },
+        );
+      }
+      return jsonResponse({ check_runs: [makeCheckRun({ id: 2, name: 'b', suiteId: 2 })] });
+    },
+  });
+  assert.ok(crPage2Missing.anomalies.includes('missing_total_count'));
+  assert.equal(crPage2Missing.complete, false);
+
+  const jobsPage2Missing = await fetchRunJobsPages(BASE_REPO, HEAD_SHA, 5001, {
+    fetcher: async (url) => {
+      if (url.includes('&page=1')) {
+        return jsonResponse(
+          { total_count: 2, jobs: [makeJob({ id: 10, runAttempt: 1 })] },
+          { headers: { link: `<https://api.github.com/repos/${BASE_REPO}/actions/runs/5001/jobs?filter=all&per_page=100&page=2>; rel="next"` } },
+        );
+      }
+      return jsonResponse({ jobs: [makeJob({ id: 20, runAttempt: 2 })] });
+    },
+  });
+  assert.ok(jobsPage2Missing.anomalies.includes('missing_total_count'));
+  assert.equal(jobsPage2Missing.complete, false);
+
+  const stPage2Missing = await fetchCommitStatusPages(BASE_REPO, HEAD_SHA, {
+    fetcher: async (url) => {
+      if (url.includes('&page=1')) {
+        return jsonResponse(
+          { sha: HEAD_SHA, repository: { full_name: BASE_REPO }, total_count: 2, statuses: [{ context: 'ci/a', state: 'success' }] },
+          { headers: { link: `<https://api.github.com/repos/${BASE_REPO}/commits/${HEAD_SHA}/status?per_page=100&page=2>; rel="next"` } },
+        );
+      }
+      return jsonResponse({ sha: HEAD_SHA, repository: { full_name: BASE_REPO }, statuses: [{ context: 'ci/b', state: 'success' }] });
+    },
+  });
+  assert.ok(stPage2Missing.anomalies.includes('missing_total_count'));
+  assert.equal(stPage2Missing.complete, false);
+});
+
+test('Review Fix 1: failing check-run missing id and failing status missing context are preserved as unidentified failures', async () => {
+  const ci = await fetchPublicGitHubCi(BASE_REPO, HEAD_SHA, {
+    fetcher: async (url) => {
+      if (url.includes('/check-runs')) {
+        return jsonResponse({
+          total_count: 1,
+          check_runs: [
+            {
+              name: 'mystery-check',
+              head_sha: HEAD_SHA,
+              status: 'completed',
+              conclusion: 'failure',
+              app: { id: 15368, slug: 'github-actions' },
+              check_suite: { id: 77 },
+            },
+          ],
+        });
+      }
+      if (url.includes('/status?')) {
+        return jsonResponse({
+          sha: HEAD_SHA,
+          repository: { full_name: BASE_REPO },
+          total_count: 1,
+          statuses: [{ state: 'failure', description: 'Unnamed status failure' }],
+        });
+      }
+      throw new Error('Unexpected: ' + url);
+    },
+  });
+
+  assert.equal(ci.rollup, 'failed');
+  assert.equal(ci.counts.failed, 2);
+  assert.ok(ci.incompleteReasons.includes('missing_id'));
+  assert.ok(ci.incompleteReasons.includes('missing_status_context'));
+  assert.equal(ci.checkRuns.some((c) => c.unidentified && c.state === 'failed' && c.name === 'mystery-check'), true);
+  assert.equal(ci.statuses.some((s) => s.unidentified && s.state === 'failed'), true);
+
+  const { model, rows, review } = makeModelWithCi(ci);
+  assert.equal(canApprove(model, rows, review), false);
+  assert.equal(assess(model, rows, review, findings(model, { lang: 'en' }), { lang: 'en' }).status, 'changes');
+  const md = markdown(model, rows, review, 'approve', '', findings(model, { lang: 'en' }), { lang: 'en' });
+  assert.match(md, /CI FAILED/);
+  assert.match(md, /missing_id/);
+  assert.match(md, /missing_status_context/);
 });

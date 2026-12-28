@@ -395,6 +395,7 @@ async function fetchPaginatedIdEndpoint({
   minReserve,
 }) {
   const uniqueById = new Map();
+  const unidentifiedRows = [];
   const duplicateIds = [];
   const anomalies = [];
   const visitedUrls = new Set();
@@ -429,17 +430,14 @@ async function fetchPaginatedIdEndpoint({
       break;
     }
 
-    if (data.total_count !== undefined && data.total_count !== null) {
-      const tc = Number(data.total_count);
-      if (!Number.isInteger(tc) || tc < 0) {
-        anomalies.push('invalid_total_count');
-      } else if (expectedTotalCount === null) {
-        expectedTotalCount = tc;
-      } else if (tc !== expectedTotalCount) {
-        anomalies.push('total_count_changed');
-      }
-    } else if (expectedTotalCount === null) {
+    if (data.total_count === undefined || data.total_count === null) {
       anomalies.push('missing_total_count');
+    } else if (typeof data.total_count !== 'number' || !Number.isInteger(data.total_count) || data.total_count < 0) {
+      anomalies.push('invalid_total_count');
+    } else if (expectedTotalCount === null) {
+      expectedTotalCount = data.total_count;
+    } else if (data.total_count !== expectedTotalCount) {
+      anomalies.push('total_count_changed');
     }
 
     for (const row of rows) {
@@ -447,6 +445,7 @@ async function fetchPaginatedIdEndpoint({
       const id = row?.id;
       if (id === undefined || id === null || id === '') {
         missingIdCount += 1;
+        unidentifiedRows.push(row);
         continue;
       }
       const key = String(id);
@@ -481,6 +480,7 @@ async function fetchPaginatedIdEndpoint({
     nextUrl = nextInfo.url;
   }
 
+  if (!error && expectedTotalCount === null) anomalies.push('missing_total_count');
   if (duplicateIds.length > 0) anomalies.push('duplicate_id');
   if (missingIdCount > 0) anomalies.push('missing_id');
   if (expectedTotalCount !== null && uniqueById.size !== expectedTotalCount) {
@@ -492,6 +492,7 @@ async function fetchPaginatedIdEndpoint({
     endpointKind,
     runId,
     rows: [...uniqueById.values()],
+    unidentifiedRows,
     uniqueById,
     rawRowCount,
     uniqueCount: uniqueById.size,
@@ -554,6 +555,7 @@ export async function fetchCommitStatusPages(
   { fetcher = globalThis.fetch, signal, timeoutMs = DEFAULT_CI_TIMEOUT_MS, rateLimit = null, minReserve = MIN_REVERIFY_RESERVE } = {},
 ) {
   const uniqueByContext = new Map();
+  const unidentifiedStatuses = [];
   const duplicateContexts = [];
   const shaMismatchItems = [];
   const anomalies = [];
@@ -596,25 +598,48 @@ export async function fetchCommitStatusPages(
     const pageShaMismatch = !SHA40_RE.test(pageSha) || pageSha !== shaLower;
     const pageRepoMismatch = Boolean(pageRepo && pageRepo !== repoLower);
 
-    if (data.total_count !== undefined && data.total_count !== null) {
-      const tc = Number(data.total_count);
-      if (!Number.isInteger(tc) || tc < 0) {
-        anomalies.push('invalid_total_count');
-      } else if (expectedTotalCount === null) {
-        expectedTotalCount = tc;
-      } else if (tc !== expectedTotalCount) {
-        anomalies.push('total_count_changed');
-      }
+    if (data.total_count === undefined || data.total_count === null) {
+      anomalies.push('missing_total_count');
+    } else if (typeof data.total_count !== 'number' || !Number.isInteger(data.total_count) || data.total_count < 0) {
+      anomalies.push('invalid_total_count');
+    } else if (expectedTotalCount === null) {
+      expectedTotalCount = data.total_count;
+    } else if (data.total_count !== expectedTotalCount) {
+      anomalies.push('total_count_changed');
     }
 
     for (const st of rows) {
       rawRowCount += 1;
       const context = typeof st?.context === 'string' && st.context.trim() ? st.context.trim() : '';
+      const normalizedState = classifyCommitStatus(st);
       if (!context) {
         anomalies.push('missing_status_context');
+        if (pageShaMismatch || pageRepoMismatch) {
+          shaMismatchItems.push({
+            kind: 'status',
+            name: '(missing context)',
+            state: normalizedState,
+            expectedSha: shaLower,
+            actualSha: pageSha || '(missing)',
+            expectedRepo: baseRepo,
+            actualRepo: data.repository?.full_name || '(missing)',
+          });
+        } else {
+          unidentifiedStatuses.push({
+            context: '(missing context)',
+            unidentified: true,
+            state: normalizedState,
+            rawState: st?.state || '',
+            description: typeof st?.description === 'string' ? st.description.slice(0, 240) : '',
+            targetUrl: typeof st?.target_url === 'string' ? st.target_url : '',
+            updatedAt: st?.updated_at || st?.created_at || null,
+            historyMode: 'latest_per_context_only',
+            sha: pageSha || null,
+            repository: data.repository?.full_name || null,
+          });
+        }
         continue;
       }
-      const normalizedState = classifyCommitStatus(st);
       const entry = {
         context,
         state: normalizedState,
@@ -684,6 +709,7 @@ export async function fetchCommitStatusPages(
     nextUrl = nextInfo.url;
   }
 
+  if (!error && expectedTotalCount === null) anomalies.push('missing_total_count');
   if (duplicateContexts.length > 0) anomalies.push('duplicate_status_context');
   if (expectedTotalCount !== null && uniqueByContext.size !== expectedTotalCount) {
     anomalies.push('unique_count_mismatch');
@@ -692,7 +718,7 @@ export async function fetchCommitStatusPages(
   const uniqueAnomalies = [...new Set(anomalies)];
   return {
     endpointKind: 'status',
-    statuses: [...uniqueByContext.values()],
+    statuses: [...uniqueByContext.values(), ...unidentifiedStatuses],
     shaMismatchItems,
     rawRowCount,
     uniqueCount: uniqueByContext.size,
@@ -1010,6 +1036,38 @@ export function reconcileGitHubCi({
         reason: proof.reason,
       });
     }
+  }
+
+  // Retain check runs missing id as unidentified items so failures are never dropped.
+  for (const cr of checkRunsResult?.unidentifiedRows || []) {
+    const crSha = typeof cr?.head_sha === 'string' ? cr.head_sha.trim().toLowerCase() : '';
+    const repoFromUrl = parseRepoFromApiUrl(cr?.url);
+    const state = classifyCheckRun(cr);
+    const shaBad = !SHA40_RE.test(crSha) || crSha !== headLower;
+    const repoBad = Boolean(repoFromUrl && repoFromUrl.toLowerCase() !== repoLower);
+    if (shaBad || repoBad) {
+      shaMismatchItems.push({
+        kind: 'check_run',
+        id: null,
+        name: typeof cr?.name === 'string' && cr.name.trim() ? cr.name.trim() : '(unnamed check)',
+        state,
+        expectedSha: headLower,
+        actualSha: crSha || '(missing)',
+        expectedRepo: baseRepo,
+        actualRepo: repoFromUrl || '(missing)',
+      });
+      continue;
+    }
+    finalCheckRuns.push(
+      stripRaw(
+        toCheckItem(cr, baseRepo, state, {
+          id: null,
+          unidentified: true,
+          rerunUnverified: true,
+          rerunUnverifiedReason: 'missing_id',
+        }),
+      ),
+    );
   }
 
   const statuses = Array.isArray(statusesResult?.statuses) ? statusesResult.statuses : [];

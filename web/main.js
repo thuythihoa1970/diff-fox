@@ -28,6 +28,8 @@ import {
   parseGitHubPrUrl,
 } from '../src/github-pr.mjs';
 import {
+  formatConflictSourceLabel,
+  getConflictDecisionOptions,
   reconcileConflictDecisions,
   recordConflictDecision,
 } from '../src/github-context.mjs';
@@ -156,6 +158,7 @@ function newReview() {
     summary: '',
     confirm: false,
     conflictDecisions: {},
+    conflictNotes: {},
     revokedScope: { excludedPaths: [], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
     importMeta: null,
   };
@@ -853,20 +856,10 @@ function side() {
     ta.oninput = (e) => {
       const ck = e.target.dataset.conflictKey;
       if (!ck) return;
-      review.conflictDecisions ??= {};
-      const existing = review.conflictDecisions[ck];
-      if (existing) {
-        existing.note = e.target.value;
-      } else {
-        review.conflictDecisions[ck] = {
-          key: ck,
-          subject: e.target.dataset.conflictSubject || '',
-          decision: 'needs_clarification',
-          note: e.target.value,
-          left: null,
-          right: null,
-          binding: '',
-        };
+      review.conflictNotes ??= {};
+      review.conflictNotes[ck] = e.target.value;
+      if (review.conflictDecisions?.[ck]) {
+        review.conflictDecisions[ck].note = e.target.value;
       }
       save();
     };
@@ -992,22 +985,28 @@ function renderGitHubSideContext() {
               </div>
               ${isStale ? `<p class="gh-inline-warn">${h(L('conflict.staleHint'))} ${entry.affectedRefs?.length ? `(${h(entry.affectedRefs.join(', '))})` : ''}</p>` : ''}
               <div class="gh-quote-pair">
-                ${left ? `<div class="gh-quote-box"><b>${leftHref ? `<a href="${h(leftHref)}" target="_blank" rel="noopener noreferrer">${h(left.displayRef || left.ref)}</a>` : h(left.displayRef || left.ref)}</b><q>${h(left.quote)}</q></div>` : ''}
-                ${right ? `<div class="gh-quote-box"><b>${rightHref ? `<a href="${h(rightHref)}" target="_blank" rel="noopener noreferrer">${h(right.displayRef || right.ref)}</a>` : h(right.displayRef || right.ref)}</b><q>${h(right.quote)}</q></div>` : ''}
+                ${left ? `<div class="gh-quote-box"><b>${leftHref ? `<a href="${h(leftHref)}" target="_blank" rel="noopener noreferrer">${h(formatConflictSourceLabel(left))}</a>` : h(formatConflictSourceLabel(left))}</b><q>${h(left.quote)}</q></div>` : ''}
+                ${right ? `<div class="gh-quote-box"><b>${rightHref ? `<a href="${h(rightHref)}" target="_blank" rel="noopener noreferrer">${h(formatConflictSourceLabel(right))}</a>` : h(formatConflictSourceLabel(right))}</b><q>${h(right.quote)}</q></div>` : ''}
               </div>
               <div class="row wrap gh-conflict-actions">
                 ${firstNodeId ? btn('jump-context-code', h(L('ctx.viewCode')), 'CodeXml', 'outline tiny', `data-node-id="${h(firstNodeId)}"`) : ''}
                 ${c
-                  ? ['follow_issue', 'follow_pr', 'needs_clarification', 'not_a_conflict']
-                      .map((dec) =>
-                        btn(
-                          'conflict-decide',
-                          h(L(`conflict.decision.${dec}`)),
-                          '',
-                          entry.status === 'valid' && entry.saved?.decision === dec ? 'active tiny' : 'outline tiny',
-                          `data-conflict-key="${h(entry.key)}" data-val="${dec}"`,
-                        ),
-                      )
+                  ? getConflictDecisionOptions(c)
+                      .map((opt) => {
+                        const label =
+                          opt.decision === 'follow_source'
+                            ? L('conflict.decision.follow_source', { source: opt.sourceLabel })
+                            : L(`conflict.decision.${opt.decision}`);
+                        const isActive =
+                          entry.status === 'valid' &&
+                          (opt.decision === 'follow_source'
+                            ? entry.chosenRef === opt.chosenRef
+                            : entry.saved?.decision === opt.decision);
+                        const extra =
+                          `data-conflict-key="${h(entry.key)}" data-val="${opt.decision}"` +
+                          (opt.chosenRef ? ` data-chosen-ref="${h(opt.chosenRef)}"` : '');
+                        return btn('conflict-decide', h(label), '', isActive ? 'active tiny' : 'outline tiny', extra);
+                      })
                       .join('')
                   : btn('conflict-ack-obsolete', h(L('ctx.dismissObsolete')), 'Check', 'outline tiny', `data-conflict-key="${h(entry.key)}"`)}
               </div>
@@ -2107,8 +2106,17 @@ document.addEventListener('click', async (e) => {
       const conflict = (meta?.github?.context?.conflicts || []).find((c) => c.key === ck);
       if (!conflict) break;
       review.conflictDecisions ??= {};
-      const existingNote = review.conflictDecisions[ck]?.note || '';
-      review.conflictDecisions[ck] = recordConflictDecision(model, conflict, val, existingNote);
+      review.conflictNotes ??= {};
+      const existingNote = review.conflictNotes[ck] ?? review.conflictDecisions[ck]?.note ?? '';
+      try {
+        review.conflictDecisions[ck] = recordConflictDecision(model, conflict, val, existingNote, {
+          chosenRef: b.dataset.chosenRef || null,
+        });
+        review.conflictNotes[ck] = existingNote;
+      } catch (err) {
+        message(err?.message || 'Invalid conflict decision');
+        break;
+      }
       review.confirm = false;
       save();
       const scrollBox = $('#side > .scroll');
@@ -2119,8 +2127,9 @@ document.addEventListener('click', async (e) => {
     }
     case 'conflict-ack-obsolete': {
       const ck = b.dataset.conflictKey;
-      if (ck && review.conflictDecisions?.[ck]) {
-        delete review.conflictDecisions[ck];
+      if (ck && (review.conflictDecisions?.[ck] || review.conflictNotes?.[ck])) {
+        if (review.conflictDecisions) delete review.conflictDecisions[ck];
+        if (review.conflictNotes) delete review.conflictNotes[ck];
         review.confirm = false;
         save();
         side();

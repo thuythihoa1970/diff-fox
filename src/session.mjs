@@ -1940,6 +1940,10 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
         displaySubject: typeof cv.displaySubject === 'string' ? cv.displaySubject : undefined,
         conflictKind: typeof cv.conflictKind === 'string' ? cv.conflictKind : undefined,
         decision: typeof cv.decision === 'string' ? cv.decision : '',
+        ...(typeof cv.chosenRef === 'string' && cv.chosenRef ? { chosenRef: cv.chosenRef } : {}),
+        ...(typeof cv.chosenDisplayRef === 'string' && cv.chosenDisplayRef
+          ? { chosenDisplayRef: cv.chosenDisplayRef }
+          : {}),
         left: isPlainObject(cv.left) ? redactDeep(cv.left, redactOpts) : undefined,
         right: isPlainObject(cv.right) ? redactDeep(cv.right, redactOpts) : undefined,
         binding: typeof cv.binding === 'string' ? cv.binding : '',
@@ -1949,6 +1953,22 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
         entry.note = redactSecrets(cv.note, redactOpts);
       }
       exportedConflictDecisions[ck] = entry;
+    }
+  }
+
+  const exportedConflictNotes = {};
+  if (withNotes && isPlainObject(review.conflictNotes)) {
+    const conflictByKey = new Map(
+      (model?.metadata?.github?.context?.conflicts || []).map((c) => [c.key, c]),
+    );
+    for (const [ck, noteText] of Object.entries(review.conflictNotes)) {
+      if (typeof noteText !== 'string' || !noteText.trim()) continue;
+      const conflictObj = conflictByKey.get(ck);
+      if (conflictObj?.location && isLocationInRevokedScope(conflictObj.location, effectiveScope)) {
+        redactions.push({ kind: 'note', location: ck, reason: 'revoked_scope' });
+        continue;
+      }
+      exportedConflictNotes[ck] = redactSecrets(noteText, redactOpts);
     }
   }
 
@@ -2005,6 +2025,9 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
         carried: exportedCarried,
         ...(Object.keys(exportedConflictDecisions).length > 0
           ? { conflictDecisions: exportedConflictDecisions }
+          : {}),
+        ...(withNotes && Object.keys(exportedConflictNotes).length > 0
+          ? { conflictNotes: exportedConflictNotes }
           : {}),
       },
     },
@@ -2325,6 +2348,13 @@ function validateSessionBlock(rawSession, model) {
     }
     if (decisions.conflictDecisions !== undefined && !isPlainObject(decisions.conflictDecisions)) {
       throw new SessionImportError('invalid_decisions', 'session.decisions.conflictDecisions không hợp lệ.');
+    }
+    if (
+      decisions.conflictNotes !== undefined &&
+      (!isPlainObject(decisions.conflictNotes) ||
+        Object.values(decisions.conflictNotes).some((v) => typeof v !== 'string'))
+    ) {
+      throw new SessionImportError('invalid_decisions', 'session.decisions.conflictNotes không hợp lệ.');
     }
   }
   return rawSession;
@@ -3217,12 +3247,22 @@ export function importSession(rawOrObject, opts = {}) {
     }
   }
 
+  const conflictNotes = {};
+  if (isPlainObject(decisions.conflictNotes)) {
+    for (const [ck, noteText] of Object.entries(decisions.conflictNotes)) {
+      if (typeof noteText === 'string' && noteText.trim()) {
+        conflictNotes[ck] = noteText;
+      }
+    }
+  }
+
   const review = {
     findings,
     ai: verifiedAi,
     retainedAI: retainedRaw.map((r) => ({ ...r })),
     carried,
     conflictDecisions,
+    conflictNotes,
     evidence: model.evidence || null,
     proofs: {},
     testsFailed: Boolean(decisions.testsFailed),
@@ -3297,6 +3337,7 @@ export function localReview(input, defaults, store, keys = sessionKeys(input)) {
   }
   const result = { ...defaults, ...saved };
   if (!isPlainObject(result.conflictDecisions)) result.conflictDecisions = {};
+  if (!isPlainObject(result.conflictNotes)) result.conflictNotes = {};
   if (defaults.revokedScope || saved.revokedScope) {
     mergeRevokedScope(result, defaults.revokedScope);
   }

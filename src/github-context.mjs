@@ -11,6 +11,7 @@ export const MAX_TITLE_CHARS = 300;
 export const MAX_QUOTE_CHARS = 240;
 export const DEFAULT_CONTEXT_TIMEOUT_MS = 20000;
 export const VALID_CONFLICT_DECISIONS = Object.freeze([
+  'follow_source',
   'follow_issue',
   'follow_pr',
   'needs_clarification',
@@ -1266,7 +1267,78 @@ export function buildConflictDecisionBinding(model, subject, left, right) {
   );
 }
 
-export function recordConflictDecision(model, conflict, decision, note = '') {
+export function formatConflictSourceLabel(side) {
+  if (!side) return '';
+  if (side.kind === 'issue') {
+    return side.ref || side.displayRef || '';
+  }
+  return side.displayRef || side.ref || '';
+}
+
+export function getConflictDecisionOptions(conflict) {
+  if (!conflict?.left || !conflict?.right) return [];
+  return [
+    {
+      decision: 'follow_source',
+      chosenRef: conflict.left.ref,
+      sourceLabel: formatConflictSourceLabel(conflict.left),
+    },
+    {
+      decision: 'follow_source',
+      chosenRef: conflict.right.ref,
+      sourceLabel: formatConflictSourceLabel(conflict.right),
+    },
+    { decision: 'needs_clarification', chosenRef: null, sourceLabel: '' },
+    { decision: 'not_a_conflict', chosenRef: null, sourceLabel: '' },
+  ];
+}
+
+function resolveChosenSideForDecision(decision, chosenRef, left, right) {
+  if (!VALID_CONFLICT_DECISIONS.includes(decision)) {
+    return { ok: false, reason: 'invalid_decision' };
+  }
+  if (decision === 'needs_clarification' || decision === 'not_a_conflict') {
+    return { ok: true, chosenSide: null };
+  }
+  if (!left || !right) {
+    return { ok: false, reason: 'missing_pair' };
+  }
+  if (decision === 'follow_source') {
+    if (!chosenRef || (chosenRef !== left.ref && chosenRef !== right.ref)) {
+      return { ok: false, reason: 'chosen_ref_outside_pair' };
+    }
+    return { ok: true, chosenSide: chosenRef === left.ref ? left : right };
+  }
+  if (decision === 'follow_pr') {
+    const prSides = [left, right].filter((s) => s.kind === 'pr');
+    if (prSides.length !== 1) {
+      return { ok: false, reason: 'pr_not_in_pair' };
+    }
+    if (chosenRef && chosenRef !== prSides[0].ref) {
+      return { ok: false, reason: 'chosen_ref_outside_pair' };
+    }
+    return { ok: true, chosenSide: prSides[0] };
+  }
+  if (decision === 'follow_issue') {
+    const issueSides = [left, right].filter((s) => s.kind === 'issue');
+    if (issueSides.length === 0) {
+      return { ok: false, reason: 'issue_not_in_pair' };
+    }
+    if (issueSides.length === 2) {
+      if (!chosenRef || (chosenRef !== left.ref && chosenRef !== right.ref)) {
+        return { ok: false, reason: 'ambiguous_issue_choice' };
+      }
+      return { ok: true, chosenSide: chosenRef === left.ref ? left : right };
+    }
+    if (chosenRef && chosenRef !== issueSides[0].ref) {
+      return { ok: false, reason: 'chosen_ref_outside_pair' };
+    }
+    return { ok: true, chosenSide: issueSides[0] };
+  }
+  return { ok: false, reason: 'invalid_decision' };
+}
+
+export function recordConflictDecision(model, conflict, decision, note = '', { chosenRef = null } = {}) {
   if (!VALID_CONFLICT_DECISIONS.includes(decision)) {
     throw new Error(`Invalid conflict decision: ${decision}`);
   }
@@ -1291,6 +1363,11 @@ export function recordConflictDecision(model, conflict, decision, note = '') {
     quoteHash: conflict.right.quoteHash,
     sourceBodyHash: conflict.right.sourceBodyHash,
   };
+  const check = resolveChosenSideForDecision(decision, chosenRef, left, right);
+  if (!check.ok) {
+    throw new Error(`Invalid conflict decision source (${check.reason})`);
+  }
+  const chosenSide = check.chosenSide;
   return {
     key: conflict.key,
     id: conflict.id,
@@ -1298,6 +1375,8 @@ export function recordConflictDecision(model, conflict, decision, note = '') {
     displaySubject: conflict.displaySubject || conflict.subject,
     conflictKind: conflict.conflictKind,
     decision,
+    chosenRef: chosenSide?.ref ?? null,
+    chosenDisplayRef: chosenSide ? formatConflictSourceLabel(chosenSide) : '',
     note: String(note ?? '').slice(0, 2000),
     left,
     right,
@@ -1352,6 +1431,10 @@ export function reconcileConflictDecisions(model, review) {
     review?.conflictDecisions && typeof review.conflictDecisions === 'object'
       ? review.conflictDecisions
       : {};
+  const draftNotes =
+    review?.conflictNotes && typeof review.conflictNotes === 'object'
+      ? review.conflictNotes
+      : {};
 
   const activeByKey = new Map(activeConflicts.map((c) => [c.key, c]));
   const allKeys = [...new Set([...activeByKey.keys(), ...Object.keys(savedDecisions)])].sort();
@@ -1366,6 +1449,7 @@ export function reconcileConflictDecisions(model, review) {
   for (const key of allKeys) {
     const active = activeByKey.get(key) || null;
     const saved = savedDecisions[key] || null;
+    const draftNote = typeof draftNotes[key] === 'string' ? draftNotes[key] : '';
 
     if (!saved) {
       unresolvedCount += 1;
@@ -1377,14 +1461,16 @@ export function reconcileConflictDecisions(model, review) {
         blocking: true,
         conflict: active,
         saved: null,
-        note: '',
+        chosenRef: null,
+        chosenDisplayRef: '',
+        note: draftNote,
         affectedRefs: [],
         reasonCode: 'no_decision',
       });
       continue;
     }
 
-    const note = typeof saved.note === 'string' ? saved.note : '';
+    const note = typeof saved.note === 'string' && saved.note ? saved.note : draftNote;
     const leftSrc = sourceMap.get(saved.left?.ref);
     const rightSrc = sourceMap.get(saved.right?.ref);
 
@@ -1463,8 +1549,14 @@ export function reconcileConflictDecisions(model, review) {
       continue;
     }
 
-    // 4. Sources match strictly: honor explicit reviewer decision.
-    if (saved.decision === 'needs_clarification' || !VALID_CONFLICT_DECISIONS.includes(saved.decision)) {
+    // 4. Sources match strictly: honor explicit reviewer decision ONLY if valid for this exact pair.
+    const pairCheck = resolveChosenSideForDecision(
+      saved.decision,
+      saved.chosenRef ?? null,
+      saved.left,
+      saved.right,
+    );
+    if (!pairCheck.ok) {
       unresolvedCount += 1;
       blockingCount += 1;
       entries.push({
@@ -1474,6 +1566,26 @@ export function reconcileConflictDecisions(model, review) {
         blocking: true,
         conflict: active,
         saved,
+        chosenRef: null,
+        chosenDisplayRef: '',
+        note,
+        affectedRefs: [],
+        reasonCode: 'invalid_decision_source',
+      });
+      continue;
+    }
+    if (saved.decision === 'needs_clarification') {
+      unresolvedCount += 1;
+      blockingCount += 1;
+      entries.push({
+        key,
+        id: saved.id || active?.id || sha256Hex16(key),
+        status: 'unresolved',
+        blocking: true,
+        conflict: active,
+        saved,
+        chosenRef: null,
+        chosenDisplayRef: '',
         note,
         affectedRefs: [],
         reasonCode: 'needs_clarification',
@@ -1481,6 +1593,7 @@ export function reconcileConflictDecisions(model, review) {
       continue;
     }
 
+    const chosenSide = pairCheck.chosenSide;
     validCount += 1;
     entries.push({
       key,
@@ -1489,6 +1602,8 @@ export function reconcileConflictDecisions(model, review) {
       blocking: false,
       conflict: active,
       saved,
+      chosenRef: chosenSide?.ref ?? null,
+      chosenDisplayRef: chosenSide ? formatConflictSourceLabel(chosenSide) : '',
       note,
       affectedRefs: [],
       reasonCode: 'verified_decision',

@@ -1,6 +1,7 @@
 import { assess, getTiers } from './advice.mjs';
 import { classifyPacketOutcomeState } from './ai.mjs';
 import { revisionOf, requirements } from './evidence.mjs';
+import { formatConflictSourceLabel } from './github-context.mjs';
 import { formatGitHubScopeLine, formatLocationLabel, isGitHubScopeIncomplete, t } from './i18n.mjs';
 
 export const locationOf = (node) =>
@@ -257,20 +258,29 @@ export function markdown(model, rows, review, decision, summary = '', signals, {
           const left = entry.conflict?.left || entry.saved?.left;
           const right = entry.conflict?.right || entry.saved?.right;
           const subject = entry.conflict?.displaySubject || entry.saved?.displaySubject || entry.saved?.subject || entry.key;
+          const chosenLabel = entry.saved?.decision
+            ? entry.saved.decision === 'follow_source'
+              ? t(lang, 'conflict.decision.follow_source', {
+                  source: entry.chosenDisplayRef || entry.saved.chosenDisplayRef || entry.saved.chosenRef || '?',
+                })
+              : entry.chosenDisplayRef && (entry.saved.decision === 'follow_issue' || entry.saved.decision === 'follow_pr')
+                ? t(lang, 'conflict.decision.follow_source', { source: entry.chosenDisplayRef })
+                : t(lang, `conflict.decision.${entry.saved.decision}`)
+            : '';
           out.push(
             '- **' +
               clean(statusLabel) +
               '** · `' +
               clean(subject) +
               '`' +
-              (entry.saved?.decision ? ' · ' + clean(t(lang, `conflict.decision.${entry.saved.decision}`)) : '') +
+              (chosenLabel ? ' · ' + clean(chosenLabel) : '') +
               (entry.affectedRefs?.length ? ' · ' + entry.affectedRefs.map(clean).join(', ') : ''),
           );
           if (left) {
-            out.push('  - ' + clean(left.displayRef || left.ref) + ': "' + clean(left.quote) + '"');
+            out.push('  - ' + clean(formatConflictSourceLabel(left)) + ': "' + clean(left.quote) + '"');
           }
           if (right) {
-            out.push('  - ' + clean(right.displayRef || right.ref) + ': "' + clean(right.quote) + '"');
+            out.push('  - ' + clean(formatConflictSourceLabel(right)) + ': "' + clean(right.quote) + '"');
           }
           if (review.shareNotes && entry.note?.trim()) {
             out.push('  - ' + t(lang, 'md.reviewer') + ' · ' + clean(entry.note));
