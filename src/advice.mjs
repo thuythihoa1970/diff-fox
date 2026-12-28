@@ -2,6 +2,10 @@ import { evaluate } from './decisions.mjs';
 import { reviewSignals } from './ai.mjs';
 import { reconcileConflictDecisions } from './github-context.mjs';
 import {
+  evaluatePrivateAuthLease,
+  isPrivateGitHubModel,
+} from './github-private-state.mjs';
+import {
   getLocalGitFreshness,
   isGitHubScopeIncomplete,
   isLocalGitFreshnessBlocked,
@@ -422,6 +426,27 @@ export function assess(model, rows, review, signals = findings(model, { lang: 'v
   items.sort((a, b) => levels.indexOf(a.tier) - levels.indexOf(b.tier));
   const counts = Object.fromEntries(levels.map((t) => [t, items.filter((x) => x.tier === t).length]));
   const pending = [];
+  // DF-606: Private GitHub auth lease, revocation, HEAD drift, and source permissions block `ready`.
+  if (isPrivateGitHubModel(model)) {
+    const priv = model.metadata?.github?.privateBridge || {};
+    const lease = evaluatePrivateAuthLease(model, review);
+    if (lease.status === 'repo_revoked' || lease.status === 'account_revoked') {
+      pending.push(t(lang, 'advice.pending.githubPrivateRevoked', { reason: lease.reason }));
+    } else if (lease.status === 'expired') {
+      pending.push(t(lang, 'advice.pending.githubPrivateLeaseExpired', { reason: lease.reason }));
+    } else if (lease.status === 'expiring') {
+      pending.push(t(lang, 'advice.pending.githubPrivateLeaseExpiring', { reason: lease.reason }));
+    }
+    if (review?.privateHeadChanged) {
+      pending.push(t(lang, 'advice.pending.githubPrivateHeadChanged'));
+    }
+    const badPerms = Object.entries(priv.permissions || {})
+      .filter(([, v]) => ['missing', 'revoked', 'rate_limited'].includes(v))
+      .map(([k, v]) => `${k}:${v}`);
+    if (badPerms.length > 0) {
+      pending.push(t(lang, 'advice.pending.githubPrivatePermission', { perms: badPerms.join(', ') }));
+    }
+  }
   // Incomplete or unverified GitHub PR scope ALWAYS blocks `ready`, even if review.outside === true.
   if (isGitHubScopeIncomplete(model)) {
     const gh = model.metadata.github;

@@ -59,8 +59,11 @@ export function redactSecrets(text, opts = {}) {
   out = out
     .replace(/sk-[A-Za-z0-9._-]{4,}/g, '[REDACTED]')
     .replace(/AIza[A-Za-z0-9_-]{4,}/g, '[REDACTED]')
+    .replace(/github_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED]')
     .replace(/gh[pousr]_[A-Za-z0-9_]{10,}/g, '[REDACTED]')
     .replace(/Bearer\s+[^\s,;'"`]+/gi, 'Bearer [REDACTED]')
+    .replace(/\btoken\s+[A-Za-z0-9_.-]{16,}/gi, 'token [REDACTED]')
+    .replace(/X-DiffFox-Private-Pair\s*[:=]\s*[^\s,;'"`]+/gi, 'X-DiffFox-Private-Pair: [REDACTED]')
     .replace(/X-DiffFox\s*[:=]\s*[^\s,;'"`]+/gi, 'X-DiffFox: [REDACTED]')
     .replace(/(?<![a-fA-F0-9])[a-f0-9]{36}(?![a-fA-F0-9])/g, '[REDACTED]')
     .replace(/CANARY_MOCK_KEY_[A-Za-z0-9_-]*/g, '[REDACTED]')

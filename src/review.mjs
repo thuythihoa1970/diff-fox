@@ -3,6 +3,11 @@ import { classifyPacketOutcomeState } from './ai.mjs';
 import { revisionOf, requirements } from './evidence.mjs';
 import { formatConflictSourceLabel } from './github-context.mjs';
 import {
+  evaluatePrivateAuthLease,
+  isPrivateGitHubModel,
+  PRIVATE_REVOKED_BLOCKER_TITLE,
+} from './github-private-state.mjs';
+import {
   formatGitHubScopeLine,
   formatLocalGitScopeLine,
   formatLocationLabel,
@@ -64,6 +69,34 @@ const clean = (s) =>
     .replace(/[\r\n]+/g, ' ')
     .replace(/[\\`*_[\]<>|~]/g, '\\$&');
 export function markdown(model, rows, review, decision, summary = '', signals, { lang = 'vi' } = {}) {
+  // DF-606: Full revocation or expired auth lease emits strictly neutral redacted Markdown only.
+  if (isPrivateGitHubModel(model)) {
+    const authState = review?.privateAuthState || model?.metadata?.github?.privateBridge?.authState;
+    if (
+      authState?.status === 'repo_revoked' ||
+      authState?.status === 'account_revoked' ||
+      authState?.status === 'lease_expired'
+    ) {
+      const isLease = authState.status === 'lease_expired';
+      const head = t(lang, isLease ? 'md.githubPrivateLeaseExpiredTitle' : 'md.githubPrivateRevokedTitle');
+      const lines = [
+        '## ' + head,
+        '',
+        isLease ? '`leaseExpiredRedacted: true`' : '`revocationRedacted: true`',
+        '',
+        t(lang, 'md.githubPrivateRedactedBody'),
+        '',
+      ];
+      const count = Number(authState.neutralBlockerCount || review?.privateNeutralBlockers || 0);
+      if (count > 0) {
+        lines.push('- **' + clean(PRIVATE_REVOKED_BLOCKER_TITLE) + '**');
+        lines.push('- ' + t(lang, 'md.githubPrivateNeutralBlockers', { count }));
+        lines.push('');
+      }
+      lines.push(t(lang, 'md.footer'));
+      return lines.join('\n').replace(/\n{3,}/g, '\n');
+    }
+  }
   const m = model.metadata;
   const nodes = new Map(model.nodes.map((n) => [n.id, n]));
   const tierLabels = getTiers(lang);
@@ -185,6 +218,31 @@ export function markdown(model, rows, review, decision, summary = '', signals, {
   }
   if (m.github) {
     const gh = m.github;
+    if (gh.privateBridge) {
+      const priv = gh.privateBridge;
+      const lease = evaluatePrivateAuthLease(model, review);
+      out.push('### ' + t(lang, 'md.githubPrivateTitle'), '');
+      out.push('- ' + clean(t(lang, 'md.githubPrivateScopeBanner', { banner: priv.tokenScopeBanner || '' })));
+      if (priv.permissions && typeof priv.permissions === 'object') {
+        const permsSummary = Object.entries(priv.permissions)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(', ');
+        out.push('- ' + clean(t(lang, 'md.githubPrivatePerms', { perms: permsSummary })));
+      }
+      if (Array.isArray(priv.partialRevocations) && priv.partialRevocations.length > 0) {
+        out.push(
+          '- **' +
+            clean(t(lang, 'md.githubPrivatePartialRevoked', { sources: priv.partialRevocations.join(', ') })) +
+            '**',
+        );
+      }
+      if (lease.status === 'expiring') {
+        out.push(
+          '- **' + clean(t(lang, 'md.githubPrivateExpiringWarn', { reason: lease.reason || 'rate_limit_low' })) + '**',
+        );
+      }
+      out.push('');
+    }
     out.push('### ' + t(lang, 'md.githubScopeTitle'), '');
     out.push('- ' + clean(formatGitHubScopeLine(gh, lang)));
     out.push(

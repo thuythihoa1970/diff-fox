@@ -138,7 +138,7 @@ test('AC-2: distinguishes available sources with zero token collection or passiv
   const locked = SOURCE_CATALOG.filter((s) => !s.available);
   assert.deepEqual(
     ready.map((s) => s.id),
-    ['git_local', 'github_pr', 'sample', 'json', 'cli', 'paste', 'folders'],
+    ['git_local', 'github_private', 'github_pr', 'sample', 'json', 'cli', 'paste', 'folders'],
   );
   assert.deepEqual(locked, []);
   assert.ok(CLI_COMMAND_SNIPPET.includes('node bin/difffox.mjs'));
@@ -577,15 +577,15 @@ test('AC-4/AC-5 review fixes: per-source draft isolation, clear on load/cancel, 
 test('AC-5 review fixes: CLI HTML omits sample source and keydown prioritizes dialog then Esc on start', () => {
   assert.deepEqual(
     getAvailableSources({ hasSample: false, smallReport: true }).map((s) => s.id),
-    ['git_local', 'json', 'cli'],
+    ['git_local', 'github_private', 'json', 'cli'],
   );
   assert.deepEqual(
     getAvailableSources({ hasSample: false, smallReport: false }).map((s) => s.id),
-    ['git_local', 'github_pr', 'json', 'cli', 'paste', 'folders'],
+    ['git_local', 'github_private', 'github_pr', 'json', 'cli', 'paste', 'folders'],
   );
   assert.deepEqual(
     getAvailableSources({ hasSample: true, smallReport: false }).map((s) => s.id),
-    ['git_local', 'github_pr', 'sample', 'json', 'cli', 'paste', 'folders'],
+    ['git_local', 'github_private', 'github_pr', 'sample', 'json', 'cli', 'paste', 'folders'],
   );
 
   const cliModel = makeProjectReport({
