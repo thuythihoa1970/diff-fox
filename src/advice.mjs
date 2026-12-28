@@ -1,5 +1,6 @@
 import { evaluate } from './decisions.mjs';
 import { reviewSignals } from './ai.mjs';
+import { reconcileConflictDecisions } from './github-context.mjs';
 import { isGitHubScopeIncomplete, t } from './i18n.mjs';
 // Advice is a pure function of report evidence and explicit reviewer decisions.
 // A heuristic never becomes a blocking finding without human confirmation.
@@ -110,6 +111,45 @@ export function findings(model, { lang = 'vi' } = {}) {
       c.symbol,
       'test',
     );
+  }
+  // DF-604: public HEAD CI failures are non-dismissable blocking findings.
+  const ghCi = model.metadata.github?.ci;
+  if (ghCi) {
+    for (const [i, cr] of (ghCi.checkRuns || []).entries()) {
+      if (cr.state !== 'failed') continue;
+      const label = cr.checkSuiteId ? `${cr.name} (suite #${cr.checkSuiteId})` : cr.name;
+      add(
+        'block',
+        `gh-ci-cr:${cr.id ?? i}`,
+        t(lang, 'advice.finding.ghCiFailed', { name: label }),
+        t(lang, 'advice.finding.ghCiDetail', {
+          sha: String(ghCi.headSha || '').slice(0, 8),
+          conclusion: cr.conclusion || cr.state,
+          extra: cr.rerunUnverified ? t(lang, 'ci.badge.rerunUnverified') : '',
+        }),
+        t(lang, 'advice.finding.ghCiAction'),
+        '',
+        '',
+        'github_ci',
+      );
+    }
+    for (const [i, st] of (ghCi.statuses || []).entries()) {
+      if (st.state !== 'failed') continue;
+      add(
+        'block',
+        `gh-ci-st:${st.context || i}`,
+        t(lang, 'advice.finding.ghCiFailed', { name: st.context }),
+        t(lang, 'advice.finding.ghCiDetail', {
+          sha: String(ghCi.headSha || '').slice(0, 8),
+          conclusion: st.rawState || st.state,
+          extra: st.description || '',
+        }),
+        t(lang, 'advice.finding.ghCiAction'),
+        '',
+        '',
+        'github_ci',
+      );
+    }
   }
   const diag = model.stats.diagnostics;
   const current = diag.filter((d) => d.side === 'current');
@@ -312,7 +352,7 @@ export function assess(model, rows, review, signals = findings(model, { lang: 'v
   }));
   const items = [...signals, ...reviewSignals(model, review), ...previous].map((f) => {
     const choice = review.findings?.[f.id];
-    const status = (f.kind === 'check' || f.rule === 'ai') && f.rule !== 'test' ? choice?.status : '';
+    const status = (f.kind === 'check' || f.rule === 'ai') && f.rule !== 'test' && f.rule !== 'github_ci' ? choice?.status : '';
     const tier = status === 'pass' && choice.note?.trim() ? 'accepted' : status === 'fail' ? 'block' : f.kind;
     const result = { ...f, tier, note: choice?.note || '' };
     if (f.rule === 'ai' && f.quote) {
@@ -384,6 +424,52 @@ export function assess(model, rows, review, signals = findings(model, { lang: 'v
       : 'incomplete_scope';
     pending.push(t(lang, 'advice.pending.githubIncomplete', { reasons: reasonList }));
   }
+  // DF-604: HEAD CI rollup !== 'passed' ALWAYS blocks `ready`.
+  const ghCi = model.metadata.github?.ci;
+  if (ghCi && ghCi.rollup !== 'passed') {
+    const details = [
+      ...(Array.isArray(ghCi.incompleteReasons) ? ghCi.incompleteReasons : []),
+      ...(Array.isArray(ghCi.unverifiedReruns) && ghCi.unverifiedReruns.length ? ['rerun_unverified'] : []),
+    ].join(', ');
+    pending.push(
+      t(lang, 'advice.pending.githubCi', {
+        rollup: t(lang, `ci.rollup.${ghCi.rollup}`),
+        sha: String(ghCi.headSha || '').slice(0, 8),
+        details: details ? ` (${details})` : '',
+      }),
+    );
+  }
+  // DF-604: Missing/inaccessible/capped Issues & unresolved/stale conflicts ALWAYS block `ready`.
+  const ghCtx = model.metadata.github?.context;
+  const conflictAudit = reconcileConflictDecisions(model, review);
+  if (ghCtx) {
+    if (ghCtx.missingIssue) {
+      pending.push(t(lang, 'advice.pending.githubIssueMissing'));
+    }
+    const badIssues = (ghCtx.issues || []).filter((i) => i.status !== 'ok' && i.status !== 'pull_request_ref');
+    if (badIssues.length) {
+      pending.push(
+        t(lang, 'advice.pending.githubIssueError', {
+          refs: badIssues.map((i) => (i.httpStatus ? `${i.displayRef} (${i.httpStatus})` : `${i.displayRef} (${i.status})`)).join(', '),
+        }),
+      );
+    }
+    if (Array.isArray(ghCtx.cappedRefs) && ghCtx.cappedRefs.length) {
+      pending.push(t(lang, 'advice.pending.githubIssueCapped', { count: ghCtx.cappedRefs.length }));
+    }
+    if (ghCtx.requirementsCapped) {
+      pending.push(t(lang, 'advice.pending.githubReqCapped'));
+    }
+  }
+  if (conflictAudit.hasBlocking) {
+    pending.push(
+      t(lang, 'advice.pending.githubConflicts', {
+        count: conflictAudit.blockingCount,
+        stale: conflictAudit.staleCount,
+        unresolved: conflictAudit.unresolvedCount,
+      }),
+    );
+  }
   const missing = cases.filter((c) => c.state === 'unknown');
   if (missing.length)
     pending.push(
@@ -411,7 +497,7 @@ export function assess(model, rows, review, signals = findings(model, { lang: 'v
       : status === 'ready'
         ? t(lang, 'advice.readyReason')
         : t(lang, 'advice.reviewLead', { pending: pending[0] });
-  return { status, label: localizedLabels[status], reason, pending, counts, items, cases };
+  return { status, label: localizedLabels[status], reason, pending, counts, items, cases, conflictAudit };
 }
 
 export function commentFor(item, { lang = 'vi' } = {}) {

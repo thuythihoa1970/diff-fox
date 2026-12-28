@@ -1597,6 +1597,63 @@ function sanitizeModelCore(
           }
         }
       }
+      // DF-509: redact revoked paths and secrets inside metadata.github.context & metadata.github.ci.
+      if (isPlainObject(gh.context)) {
+        const ctx = gh.context;
+        const sanitizeMatchedIds = (ids) => {
+          if (!Array.isArray(ids)) return [];
+          return ids.map((id) => {
+            if (redactedNodeIds.has(id)) return redactedNodeIds.get(id);
+            const inferred = inferPathFromNodeId(id);
+            if (inferred && isPathInRevokedScope(inferred, effectiveScope)) {
+              redactions.push({ kind: 'github_context', reason: 'revoked_scope' });
+              return redactNodeIdToken(id);
+            }
+            return id;
+          });
+        };
+        if (Array.isArray(ctx.requirements)) {
+          for (const req of ctx.requirements) {
+            if (!isPlainObject(req)) continue;
+            req.matchedNodeIds = sanitizeMatchedIds(req.matchedNodeIds);
+            if (typeof req.location === 'string' && isLocationInRevokedScope(req.location, effectiveScope)) {
+              req.location = '[REDACTED]';
+              redactions.push({ kind: 'github_context', reason: 'revoked_scope' });
+            }
+          }
+        }
+        if (Array.isArray(ctx.conflicts)) {
+          for (const conflict of ctx.conflicts) {
+            if (!isPlainObject(conflict)) continue;
+            conflict.matchedNodeIds = sanitizeMatchedIds(conflict.matchedNodeIds);
+            if (typeof conflict.location === 'string' && isLocationInRevokedScope(conflict.location, effectiveScope)) {
+              conflict.location = '[REDACTED]';
+              redactions.push({ kind: 'github_context', reason: 'revoked_scope' });
+            }
+          }
+        }
+        if (Array.isArray(ctx.unmentionedChanges)) {
+          for (const item of ctx.unmentionedChanges) {
+            if (!isPlainObject(item)) continue;
+            if (
+              (typeof item.path === 'string' && isPathInRevokedScope(item.path, effectiveScope)) ||
+              (item.nodeId && (redactedNodeIds.has(item.nodeId) || revokedNodeNewIds.has(item.nodeId)))
+            ) {
+              item.path = typeof item.path === 'string' ? redactPathToken(item.path) : item.path;
+              item.name = '[REDACTED]';
+              item.location = '[REDACTED]';
+              if (item.nodeId) {
+                item.nodeId = redactedNodeIds.get(item.nodeId) || redactNodeIdToken(item.nodeId);
+              }
+              redactions.push({ kind: 'github_context', reason: 'revoked_scope' });
+            }
+          }
+        }
+        delete ctx._searchableCorpus;
+      }
+      if (isPlainObject(gh.ci)) {
+        gh.ci = redactDeep(gh.ci, redactOpts);
+      }
     }
   }
 
@@ -1872,6 +1929,29 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
     }
   }
 
+  const exportedConflictDecisions = {};
+  if (isPlainObject(review.conflictDecisions)) {
+    for (const [ck, cv] of Object.entries(review.conflictDecisions)) {
+      if (!isPlainObject(cv)) continue;
+      const entry = {
+        key: typeof cv.key === 'string' ? cv.key : ck,
+        id: typeof cv.id === 'string' ? cv.id : undefined,
+        subject: typeof cv.subject === 'string' ? cv.subject : '',
+        displaySubject: typeof cv.displaySubject === 'string' ? cv.displaySubject : undefined,
+        conflictKind: typeof cv.conflictKind === 'string' ? cv.conflictKind : undefined,
+        decision: typeof cv.decision === 'string' ? cv.decision : '',
+        left: isPlainObject(cv.left) ? redactDeep(cv.left, redactOpts) : undefined,
+        right: isPlainObject(cv.right) ? redactDeep(cv.right, redactOpts) : undefined,
+        binding: typeof cv.binding === 'string' ? cv.binding : '',
+        date: typeof cv.date === 'string' ? cv.date : undefined,
+      };
+      if (withNotes && typeof cv.note === 'string' && cv.note.trim()) {
+        entry.note = redactSecrets(cv.note, redactOpts);
+      }
+      exportedConflictDecisions[ck] = entry;
+    }
+  }
+
   const result = {
     schema: cloned.schema,
     files: redactDeep(cloned.files, redactOpts),
@@ -1923,6 +2003,9 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
         summary: withNotes ? redactSecrets(review.summary || '', redactOpts) : '',
         retainedAI: exportedRetainedAI,
         carried: exportedCarried,
+        ...(Object.keys(exportedConflictDecisions).length > 0
+          ? { conflictDecisions: exportedConflictDecisions }
+          : {}),
       },
     },
   };
@@ -2239,6 +2322,9 @@ function validateSessionBlock(rawSession, model) {
     }
     if (decisions.carried !== undefined && !Array.isArray(decisions.carried)) {
       throw new SessionImportError('invalid_decisions', 'session.decisions.carried không hợp lệ.');
+    }
+    if (decisions.conflictDecisions !== undefined && !isPlainObject(decisions.conflictDecisions)) {
+      throw new SessionImportError('invalid_decisions', 'session.decisions.conflictDecisions không hợp lệ.');
     }
   }
   return rawSession;
@@ -3119,11 +3205,24 @@ export function importSession(rawOrObject, opts = {}) {
     if (Object.keys(entry).length > 0) results[k] = entry;
   }
 
+  const conflictDecisions = {};
+  if (isPlainObject(decisions.conflictDecisions)) {
+    for (const [ck, cv] of Object.entries(decisions.conflictDecisions)) {
+      if (!isPlainObject(cv) || typeof cv.decision !== 'string' || typeof cv.binding !== 'string') continue;
+      if (!isPlainObject(cv.left) || !isPlainObject(cv.right)) continue;
+      conflictDecisions[ck] = {
+        ...structuredClone(cv),
+        note: typeof cv.note === 'string' ? cv.note : '',
+      };
+    }
+  }
+
   const review = {
     findings,
     ai: verifiedAi,
     retainedAI: retainedRaw.map((r) => ({ ...r })),
     carried,
+    conflictDecisions,
     evidence: model.evidence || null,
     proofs: {},
     testsFailed: Boolean(decisions.testsFailed),
@@ -3156,10 +3255,29 @@ export function importSession(rawOrObject, opts = {}) {
 }
 
 export function sessionKeys(input) {
-  const tag = fingerprint(JSON.stringify(input));
-  const keys = { active: 'difffox:v2:' + tag, legacy: ['difffox:v1:' + tag] };
-  if (input.metadata.demo && input.metadata.sampleCases) {
-    const metadata = { ...input.metadata };
+  const fullTag = fingerprint(JSON.stringify(input));
+  const m = input?.metadata || {};
+  const isGithubPublic = m.github?.provider === 'github_public' || m.scope === 'github_public';
+  if (isGithubPublic) {
+    const stableIdentity = {
+      scope: 'github_public',
+      repo: m.repo || '',
+      pr: m.pr || '',
+      dir: m.dir || '',
+      baseSha: m.github?.mergeBaseSha || m.baseSha || '',
+      headSha: m.github?.headSha || m.headSha || '',
+      files: (input.files || []).map((f) => f?.path || ''),
+      nodes: (input.nodes || []).map((n) => [n?.id || '', n?.state || '']),
+    };
+    const stableTag = fingerprint(JSON.stringify(stableIdentity));
+    return {
+      active: 'difffox:v2:gh:' + stableTag,
+      legacy: ['difffox:v2:' + fullTag, 'difffox:v1:' + fullTag],
+    };
+  }
+  const keys = { active: 'difffox:v2:' + fullTag, legacy: ['difffox:v1:' + fullTag] };
+  if (m.demo && m.sampleCases) {
+    const metadata = { ...m };
     delete metadata.sampleCases;
     keys.legacy.push('difffox:v1:' + fingerprint(JSON.stringify({ ...input, metadata })));
   }
@@ -3178,6 +3296,7 @@ export function localReview(input, defaults, store, keys = sessionKeys(input)) {
     saved.evidence = defaults.evidence;
   }
   const result = { ...defaults, ...saved };
+  if (!isPlainObject(result.conflictDecisions)) result.conflictDecisions = {};
   if (defaults.revokedScope || saved.revokedScope) {
     mergeRevokedScope(result, defaults.revokedScope);
   }

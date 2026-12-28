@@ -140,6 +140,145 @@ export function markdown(model, rows, review, decision, summary = '', signals, {
       out.push('- **' + t(lang, 'md.githubIncompleteWarn') + '**');
     }
     out.push('- ' + t(lang, 'ghScope.contextNote'), '');
+
+    // DF-604: HEAD CI section.
+    if (gh.ci) {
+      const ci = gh.ci;
+      out.push('### ' + t(lang, 'md.ciTitle'), '');
+      out.push(
+        '- **' +
+          clean(t(lang, `ci.rollup.${ci.rollup}`)) +
+          '** · HEAD `' +
+          clean(String(ci.headSha || '').slice(0, 8)) +
+          '` · ' +
+          t(lang, 'ci.countsLine', {
+            passed: ci.counts?.passed ?? 0,
+            failed: ci.counts?.failed ?? 0,
+            pending: ci.counts?.pending ?? 0,
+            skipped: ci.counts?.skipped ?? 0,
+          }),
+      );
+      if (ci.incompleteReasons?.length) {
+        out.push('- ' + t(lang, 'md.ciAnomalies') + ': ' + ci.incompleteReasons.map(clean).join(', '));
+      }
+      if (ci.unverifiedReruns?.length) {
+        out.push(
+          '- ' +
+            t(lang, 'md.ciRerunUnverified') +
+            ': ' +
+            ci.unverifiedReruns.map((u) => clean(`${u.name} (${u.reason})`)).join(', '),
+        );
+      }
+      if (ci.rerunVerification?.budgetExhausted) {
+        out.push(
+          '- ' +
+            t(lang, 'md.ciRerunBudget', {
+              reason: clean(ci.rerunVerification.budgetReason || 'budget_exhausted'),
+            }),
+        );
+      }
+      for (const cr of ci.checkRuns || []) {
+        const metaTags = [
+          cr.checkSuiteId ? `suite #${cr.checkSuiteId}` : '',
+          cr.attemptCount > 1 ? `${cr.attemptCount}${cr.attemptTruncated ? '+' : ''} observed attempts` : '',
+          cr.rerunUnverified ? `[RE-RUN UNVERIFIED: ${cr.rerunUnverifiedReason}]` : '',
+        ]
+          .filter(Boolean)
+          .join(', ');
+        out.push(
+          '  - `' +
+            clean(cr.name) +
+            '` · **' +
+            clean(cr.state) +
+            '**' +
+            (metaTags ? ' · ' + clean(metaTags) : ''),
+        );
+      }
+      if ((ci.statuses || []).length > 0) {
+        out.push('  - *' + t(lang, 'ci.latestPerContextOnly') + '*');
+        for (const st of ci.statuses) {
+          out.push('  - `' + clean(st.context) + '` · **' + clean(st.state) + '**');
+        }
+      }
+      if ((ci.shaMismatchItems || []).length > 0) {
+        out.push(
+          '- **' +
+            t(lang, 'ci.shaMismatchLabel', { count: ci.shaMismatchItems.length }) +
+            '**',
+        );
+      }
+      out.push('');
+    }
+
+    // DF-604: Linked Issues, requirements provenance, and reconciled conflicts.
+    if (gh.context) {
+      const ctx = gh.context;
+      out.push('### ' + t(lang, 'md.contextTitle'), '');
+      if (ctx.missingIssue) {
+        out.push('- **' + t(lang, 'issue.missingLabel') + '**');
+      }
+      for (const iss of ctx.issues || []) {
+        out.push(
+          '- ' +
+            clean(iss.displayRef) +
+            ' (`' +
+            clean(iss.key) +
+            '`) · ' +
+            clean(iss.status) +
+            (iss.httpStatus ? ` (HTTP ${iss.httpStatus})` : '') +
+            (iss.title ? ' · ' + clean(iss.title) : ''),
+        );
+      }
+      if ((ctx.cappedRefs || []).length > 0) {
+        out.push(
+          '- ' +
+            t(lang, 'md.cappedIssues', {
+              count: ctx.cappedRefs.length,
+              refs: ctx.cappedRefs.map((r) => clean(r.displayRef)).join(', '),
+            }),
+        );
+      }
+      for (const req of ctx.requirements || []) {
+        const badge = req.origin === 'explicit' ? t(lang, 'req.explicit') : t(lang, 'req.inferred');
+        out.push(
+          '- ' +
+            clean(badge) +
+            ' ' +
+            clean(req.text) +
+            ' · ' +
+            clean(req.source?.displayRef || '') +
+            (req.location ? ' · `' + clean(formatLocationLabel(req.location, lang)) + '`' : ''),
+        );
+      }
+      if (advice.conflictAudit?.entries?.length) {
+        out.push('', '#### ' + t(lang, 'md.conflictsTitle'), '');
+        for (const entry of advice.conflictAudit.entries) {
+          const statusLabel = t(lang, `conflict.status.${entry.status}`);
+          const left = entry.conflict?.left || entry.saved?.left;
+          const right = entry.conflict?.right || entry.saved?.right;
+          const subject = entry.conflict?.displaySubject || entry.saved?.displaySubject || entry.saved?.subject || entry.key;
+          out.push(
+            '- **' +
+              clean(statusLabel) +
+              '** · `' +
+              clean(subject) +
+              '`' +
+              (entry.saved?.decision ? ' · ' + clean(t(lang, `conflict.decision.${entry.saved.decision}`)) : '') +
+              (entry.affectedRefs?.length ? ' · ' + entry.affectedRefs.map(clean).join(', ') : ''),
+          );
+          if (left) {
+            out.push('  - ' + clean(left.displayRef || left.ref) + ': "' + clean(left.quote) + '"');
+          }
+          if (right) {
+            out.push('  - ' + clean(right.displayRef || right.ref) + ': "' + clean(right.quote) + '"');
+          }
+          if (review.shareNotes && entry.note?.trim()) {
+            out.push('  - ' + t(lang, 'md.reviewer') + ' · ' + clean(entry.note));
+          }
+        }
+      }
+      out.push('');
+    }
   }
   out.push('### ' + t(lang, 'md.behaviorTitle'), '', clean(revisionOf(model)), '');
   for (const c of advice.cases) {
