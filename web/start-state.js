@@ -104,6 +104,15 @@ export function resolveInitialView(initialModel) {
   return initialModel?.metadata?.demo === true ? 'start' : 'review';
 }
 
+export function getAvailableSources({ hasSample = false, smallReport = false } = {}) {
+  return SOURCE_CATALOG.filter((item) => {
+    if (!item.available) return false;
+    if (item.id === 'sample' && !hasSample) return false;
+    if (item.requiresWorker && smallReport) return false;
+    return true;
+  });
+}
+
 function resolveSourceTag(meta, importMeta) {
   if (meta.demo) return '[MẪU]';
   if (meta.scope === 'paste') return '[DÁN CODE]';
@@ -268,14 +277,28 @@ export function validateIncomingJsonPayload(
   return { kind: 'report', raw: parsed, imported };
 }
 
+function emptyPasteDraft() {
+  return { title: '', task: '', before: '', after: '' };
+}
+
+function emptyFoldersDraft() {
+  return { title: '', task: '' };
+}
+
 export function createStartFlowController({ initialModel = null, smallReport = false } = {}) {
   const initialView = resolveInitialView(initialModel);
+  const hasSample = initialModel?.metadata?.demo === true;
   const state = {
     view: initialView,
+    hasSample,
     hasActiveSession: false,
     activeModel: null,
     activeImportMeta: null,
     sourceTab: 'json',
+    drafts: {
+      paste: emptyPasteDraft(),
+      folders: emptyFoldersDraft(),
+    },
     unavailableNotice: null,
     error: null,
     loadToken: 0,
@@ -295,9 +318,20 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     fallbackTab: 'json',
   });
 
+  function resetDrafts() {
+    state.drafts = {
+      paste: emptyPasteDraft(),
+      folders: emptyFoldersDraft(),
+    };
+  }
+
   function snapshot() {
     return {
       ...state,
+      drafts: {
+        paste: { ...state.drafts.paste },
+        folders: { ...state.drafts.folders },
+      },
       pendingLoad: state.pendingLoad ? { ...state.pendingLoad } : null,
       unavailableNotice: state.unavailableNotice ? { ...state.unavailableNotice } : null,
       error: state.error ? { ...state.error } : null,
@@ -314,10 +348,45 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     return Boolean(state.pendingLoad && state.pendingLoad.token === token && token === state.loadToken);
   }
 
+  function setSourceDraft(kind, draft = {}) {
+    if (kind === 'paste') {
+      state.drafts.paste = {
+        title: String(draft.title || ''),
+        task: String(draft.task || ''),
+        before: String(draft.before || ''),
+        after: String(draft.after || ''),
+      };
+    } else if (kind === 'folders') {
+      state.drafts.folders = {
+        title: String(draft.title || ''),
+        task: String(draft.task || ''),
+      };
+    }
+    return snapshot();
+  }
+
+  function clearError() {
+    state.error = null;
+    return snapshot();
+  }
+
+  function clearNotice() {
+    state.unavailableNotice = null;
+    return snapshot();
+  }
+
+  function cancelPendingLoad() {
+    invalidatePendingLoad();
+    state.error = null;
+    resetDrafts();
+    return snapshot();
+  }
+
   function openStartScreen({ sourceTab } = {}) {
     state.view = 'start';
     state.error = null;
     state.unavailableNotice = null;
+    resetDrafts();
     if (sourceTab && ['json', 'cli', 'paste', 'folders'].includes(sourceTab)) {
       state.sourceTab = sourceTab;
     }
@@ -331,9 +400,13 @@ export function createStartFlowController({ initialModel = null, smallReport = f
       return snapshot();
     }
     if (state.smallReport && (tab === 'paste' || tab === 'folders')) {
+      resetDrafts();
       state.unavailableNotice = getWorkerNotice(tab);
       state.sourceTab = 'json';
       return snapshot();
+    }
+    if (tab !== state.sourceTab) {
+      resetDrafts();
     }
     state.sourceTab = tab;
     state.unavailableNotice = null;
@@ -376,6 +449,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     state.view = 'review';
     state.error = null;
     state.unavailableNotice = null;
+    resetDrafts();
     return { committed: true, stale: false, state: snapshot() };
   }
 
@@ -387,6 +461,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     state.view = 'review';
     state.error = null;
     state.unavailableNotice = null;
+    resetDrafts();
     return { committed: true, stale: false, state: snapshot() };
   }
 
@@ -403,6 +478,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     invalidatePendingLoad();
     state.error = null;
     state.unavailableNotice = null;
+    resetDrafts();
     if (state.hasActiveSession) {
       state.view = 'review';
     }
@@ -411,7 +487,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
 
   function openSampleImmediately() {
     invalidatePendingLoad();
-    if (!initialModel) {
+    if (!initialModel || !hasSample) {
       state.error = { message: 'Không có dữ liệu PR mẫu khả dụng.', code: 'missing_sample' };
       return { committed: false, stale: false, state: snapshot() };
     }
@@ -422,6 +498,10 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     getState: snapshot,
     openStartScreen,
     selectSourceTab,
+    setSourceDraft,
+    clearError,
+    clearNotice,
+    cancelPendingLoad,
     inspectUnavailableSource,
     beginLoad,
     isCurrentLoad,

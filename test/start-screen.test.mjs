@@ -16,6 +16,7 @@ import {
   createStartFlowController,
   formatDocumentTitle,
   formatSessionIdentity,
+  getAvailableSources,
   resolveInitialView,
   validateIncomingJsonPayload,
 } from '../web/start-state.js';
@@ -479,4 +480,128 @@ test('AC-6: data guarantees forbid auto-send, auto-auth, GitHub writes, and auto
   assert.match(joined, /Không tự cấp quyền/);
   assert.match(joined, /không đăng bình luận\/approve\/merge lên GitHub/);
   assert.match(joined, /không quyết định thay reviewer/);
+});
+
+test('AC-4/AC-5 review fixes: per-source draft isolation, clear on load/cancel, preserve on retry', () => {
+  const projA = makeProjectReport({
+    repo: 'acme/billing-core',
+    pr: '482',
+    baseSha: SHA_BASE_1,
+    headSha: SHA_HEAD_A,
+    title: 'Project A',
+  });
+  const projB = makeProjectReport({
+    repo: 'acme/web-checkout',
+    pr: '119',
+    baseSha: SHA_BASE_2,
+    headSha: SHA_HEAD_B,
+    title: 'Project B',
+  });
+
+  const flow = createStartFlowController({ initialModel: sample });
+
+  // 1. Draft in paste does not leak into folders or after switching tabs.
+  flow.selectSourceTab('paste');
+  flow.setSourceDraft('paste', {
+    title: 'Draft A',
+    task: 'Task A',
+    before: 'export const a = 1;',
+    after: 'export const a = 2;',
+  });
+  assert.equal(flow.getState().drafts.paste.title, 'Draft A');
+  flow.selectSourceTab('folders');
+  assert.deepEqual(flow.getState().drafts.folders, { title: '', task: '' });
+  assert.deepEqual(flow.getState().drafts.paste, { title: '', task: '', before: '', after: '' });
+
+  // 2. Load error + Retry (clearError) keeps current source draft so user can fix and retry.
+  flow.selectSourceTab('paste');
+  const tokErr = flow.beginLoad('paste', 'Retry Draft');
+  flow.setSourceDraft('paste', {
+    title: 'Retry Title',
+    task: 'Retry Task',
+    before: 'export const r = 1;',
+    after: '',
+  });
+  flow.failLoad(tokErr, 'Worker failed');
+  const afterRetry = flow.clearError();
+  assert.equal(afterRetry.error, null);
+  assert.equal(afterRetry.drafts.paste.title, 'Retry Title');
+  assert.equal(afterRetry.drafts.paste.before, 'export const r = 1;');
+
+  // 3. Successful load (A -> B) clears all drafts when opening switch-source again.
+  const tokA = flow.beginLoad('paste', 'A');
+  assert.equal(flow.commitLoadedSession(tokA, projA, null).committed, true);
+  assert.deepEqual(flow.getState().drafts.paste, { title: '', task: '', before: '', after: '' });
+  flow.openStartScreen({ sourceTab: 'paste' });
+  flow.setSourceDraft('paste', {
+    title: 'Draft B',
+    task: 'Task B',
+    before: 'const b = 1;',
+    after: 'const b = 2;',
+  });
+  const tokB = flow.beginLoad('json', 'B');
+  assert.equal(flow.commitLoadedSession(tokB, projB, null).committed, true);
+  const reopened = flow.openStartScreen({ sourceTab: 'paste' });
+  assert.deepEqual(reopened.drafts.paste, { title: '', task: '', before: '', after: '' });
+  assert.deepEqual(reopened.drafts.folders, { title: '', task: '' });
+
+  // 4. Canceling in-progress B back to active session clears all drafts.
+  flow.setSourceDraft('paste', {
+    title: 'Cancel B',
+    task: 'Cancel Task',
+    before: 'const c = 1;',
+    after: 'const c = 2;',
+  });
+  flow.beginLoad('paste', 'Cancel B');
+  const backToB = flow.cancelToActiveSession();
+  assert.equal(backToB.view, 'review');
+  assert.equal(backToB.activeModel, projB);
+  assert.deepEqual(backToB.drafts.paste, { title: '', task: '', before: '', after: '' });
+  assert.deepEqual(backToB.drafts.folders, { title: '', task: '' });
+  const reopenAfterCancel = flow.openStartScreen({ sourceTab: 'paste' });
+  assert.deepEqual(reopenAfterCancel.drafts.paste, { title: '', task: '', before: '', after: '' });
+  assert.deepEqual(reopenAfterCancel.drafts.folders, { title: '', task: '' });
+
+  // 5. cancelPendingLoad clears pending load, error, and drafts.
+  flow.setSourceDraft('folders', { title: 'Folder Draft', task: 'Folder Task' });
+  flow.beginLoad('folders', 'Folder Draft');
+  const afterCancelLoad = flow.cancelPendingLoad();
+  assert.equal(afterCancelLoad.pendingLoad, null);
+  assert.deepEqual(afterCancelLoad.drafts.folders, { title: '', task: '' });
+});
+
+test('AC-5 review fixes: CLI HTML omits sample source and keydown prioritizes dialog then Esc on start', () => {
+  assert.deepEqual(
+    getAvailableSources({ hasSample: false, smallReport: true }).map((s) => s.id),
+    ['json', 'cli'],
+  );
+  assert.deepEqual(
+    getAvailableSources({ hasSample: false, smallReport: false }).map((s) => s.id),
+    ['json', 'cli', 'paste', 'folders'],
+  );
+  assert.deepEqual(
+    getAvailableSources({ hasSample: true, smallReport: false }).map((s) => s.id),
+    ['sample', 'json', 'cli', 'paste', 'folders'],
+  );
+
+  const cliModel = makeProjectReport({
+    repo: 'acme/cli-report',
+    pr: '77',
+    baseSha: SHA_BASE_1,
+    headSha: SHA_HEAD_A,
+    title: 'CLI only report',
+  });
+  const cliFlow = createStartFlowController({ initialModel: cliModel, smallReport: true });
+  assert.equal(cliFlow.getState().hasSample, false);
+  assert.equal(cliFlow.openSampleImmediately().committed, false);
+
+  const mainJs = readFileSync('web/main.js', 'utf8');
+  assert.equal(mainJs.includes('let startDraft'), false, 'Shared global startDraft must be removed');
+  const keydownMatch = mainJs.match(/document\.addEventListener\('keydown',[\s\S]*?\}\);/);
+  assert.ok(keydownMatch, 'keydown handler must exist');
+  const kd = keydownMatch[0];
+  const dialogPos = kd.indexOf('if (dialog.open) return;');
+  const startPos = kd.indexOf("if (startFlow.getState().view === 'start')");
+  const inputGuardPos = kd.indexOf("if (e.target.closest('input,textarea,select')) return;");
+  assert.ok(dialogPos >= 0 && startPos > dialogPos && inputGuardPos > startPos, 'Esc must close dialog first, then cancel start even from inputs');
 });

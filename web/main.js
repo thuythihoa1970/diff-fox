@@ -42,6 +42,7 @@ import {
   createStartFlowController,
   formatDocumentTitle,
   formatSessionIdentity,
+  getAvailableSources,
   validateIncomingJsonPayload,
 } from './start-state.js';
 
@@ -54,7 +55,6 @@ let model, meta, nodes, review, rows, key, mode, tab, panel, worker, toastTimer,
 let noteDraft = null,
   lastDialog = null,
   returnAnchor = null;
-let startDraft = { title: '', task: '', before: '', after: '' };
 function terminateWorker() {
   worker?.terminate();
   worker = null;
@@ -220,11 +220,12 @@ function startSourceForm(state) {
   } else if (workerBlocked) {
     body = `<p>Bản HTML rút gọn mở qua <code>file://</code> không nhúng Web Worker phân tích cục bộ. Hãy chuyển sang thẻ <b>JSON / CI</b>, <b>Git CLI</b>, hoặc mở bản đầy đủ <code>release/DiffFox.html</code>.</p>`;
   } else if (kind === 'paste') {
-    body = `<label class="start-field">Tiêu đề PR<input id="start-title" placeholder="Review thay đổi" maxlength="180" value="${h(startDraft.title)}"></label>
-      <label class="start-field">Yêu cầu task · mỗi dòng một tiêu chí<textarea id="start-requirements" rows="3" placeholder="Ví dụ: Giữ quy tắc làm tròn [calculateTotal]">${h(startDraft.task)}</textarea></label>
+    const draft = state.drafts?.paste || { title: '', task: '', before: '', after: '' };
+    body = `<label class="start-field">Tiêu đề PR<input id="start-title" placeholder="Review thay đổi" maxlength="180" value="${h(draft.title)}"></label>
+      <label class="start-field">Yêu cầu task · mỗi dòng một tiêu chí<textarea id="start-requirements" rows="3" placeholder="Ví dụ: Giữ quy tắc làm tròn [calculateTotal]">${h(draft.task)}</textarea></label>
       <div class="pair">
-        <label class="start-field">Trước PR<textarea spellcheck="false" id="start-before" rows="7" placeholder="JavaScript hoặc TypeScript">${h(startDraft.before)}</textarea></label>
-        <label class="start-field">Sau PR<textarea spellcheck="false" id="start-after" rows="7" placeholder="JavaScript hoặc TypeScript">${h(startDraft.after)}</textarea></label>
+        <label class="start-field">Trước PR<textarea spellcheck="false" id="start-before" rows="7" placeholder="JavaScript hoặc TypeScript">${h(draft.before)}</textarea></label>
+        <label class="start-field">Sau PR<textarea spellcheck="false" id="start-after" rows="7" placeholder="JavaScript hoặc TypeScript">${h(draft.after)}</textarea></label>
       </div>
       <p>Dán hai phiên bản của cùng một tệp. Phân tích tĩnh bằng Web Worker cục bộ trên máy.</p>
       <div class="row wrap start-actions">
@@ -232,8 +233,9 @@ function startSourceForm(state) {
         ${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}
       </div>`;
   } else {
-    body = `<label class="start-field">Tiêu đề PR<input id="start-title" placeholder="Review thay đổi" maxlength="180" value="${h(startDraft.title)}"></label>
-      <label class="start-field">Yêu cầu task · mỗi dòng một tiêu chí<textarea id="start-requirements" rows="3" placeholder="Ví dụ: Giữ quy tắc làm tròn [calculateTotal]">${h(startDraft.task)}</textarea></label>
+    const draft = state.drafts?.folders || { title: '', task: '' };
+    body = `<label class="start-field">Tiêu đề PR<input id="start-title" placeholder="Review thay đổi" maxlength="180" value="${h(draft.title)}"></label>
+      <label class="start-field">Yêu cầu task · mỗi dòng một tiêu chí<textarea id="start-requirements" rows="3" placeholder="Ví dụ: Giữ quy tắc làm tròn [calculateTotal]">${h(draft.task)}</textarea></label>
       <div class="pair">
         <label class="start-field">Thư mục trước PR<input type="file" webkitdirectory multiple id="start-before"></label>
         <label class="start-field">Thư mục sau PR<input type="file" webkitdirectory multiple id="start-after"></label>
@@ -264,11 +266,42 @@ function startSourceForm(state) {
 function renderStartScreen() {
   observer?.disconnect();
   const state = startFlow.getState();
+  const hasSample = initial.metadata?.demo === true;
   const active = state.hasActiveSession ? state.activeModel : null;
   document.title = formatDocumentTitle('start', active, state.activeImportMeta);
 
-  const readySources = SOURCE_CATALOG.filter((item) => item.group === 'ready');
+  const readySources = getAvailableSources({ hasSample, smallReport });
   const unavailableSources = SOURCE_CATALOG.filter((item) => item.group === 'unavailable');
+  const guideSteps = hasSample
+    ? START_GUIDE_STEPS
+    : [
+        {
+          step: '1',
+          title: 'Chọn nguồn cục bộ khả dụng',
+          detail: smallReport
+            ? 'Mở báo cáo JSON / kết quả CI schema 2, hoặc chạy lệnh Git CLI chỉ đọc commit để xuất báo cáo.'
+            : 'Mở báo cáo JSON / kết quả CI schema 2, chạy Git CLI, hoặc dùng Dán code / Hai thư mục.',
+        },
+        ...START_GUIDE_STEPS.slice(1),
+      ];
+  const heroCopy = hasSample
+    ? `<div class="row wrap"><span class="start-badge">[BẮT ĐẦU · DF-602]</span><span class="start-badge">[MẪU] northstar/storefront #248</span></div>
+          <h1>Hiểu dữ liệu trước khi review, bắt đầu bản mẫu ngay</h1>
+          <p>Mở PR mẫu <code>northstar/storefront #248</code> (lỗi làm tròn <code>21,59 → 21,5892</code> tại <code>pricing.ts:6</code>) chỉ với 1 chạm — không cần token, dán mã nguồn hay chỉnh HTML.</p>
+          <div class="row wrap start-actions">
+            ${btn('start-sample', 'Bắt đầu review mẫu ngay', 'FlaskConical', 'primary start-cta')}
+            ${btn('start-tab', 'Mở báo cáo JSON / CI', 'FolderOpen', 'outline', 'data-val="json"')}
+            ${btn('start-tab', 'Xem lệnh Git CLI', 'Terminal', 'outline', 'data-val="cli"')}
+          </div>
+          <small>Thiết lập ban đầu (mở file HTML hoặc chạy <code>npm ci &amp;&amp; npm start</code>) tách riêng khỏi số thao tác trong ứng dụng (vào mẫu: 1 thao tác).</small>`
+    : `<div class="row wrap"><span class="start-badge">[ĐỔI NGUỒN · BÁO CÁO HTML]</span></div>
+          <h1>Đổi nguồn review cục bộ trên bản báo cáo này</h1>
+          <p>Bản HTML do CLI xuất không nhúng PR mẫu. Hãy chọn báo cáo JSON, nhập kết quả CI <code>schema: 2</code>${smallReport ? ' hoặc chạy lệnh Git CLI chỉ đọc commit.' : ', chạy lệnh Git CLI chỉ đọc commit, hoặc dùng Dán code / Hai thư mục.'}</p>
+          <div class="row wrap start-actions">
+            ${btn('start-tab', 'Mở báo cáo JSON / CI', 'FolderOpen', 'primary start-cta', 'data-val="json"')}
+            ${btn('start-tab', 'Xem lệnh Git CLI', 'Terminal', 'outline', 'data-val="cli"')}
+          </div>
+          <small>${smallReport ? 'Chế độ Dán code và Hai thư mục cần Web Worker nên chỉ dùng được trên bản đầy đủ release/DiffFox.html hoặc khi chạy npm start.' : 'Phiên đang mở chỉ bị thay thế sau khi nguồn mới nạp thành công hoàn toàn.'}</small>`;
 
   const activeBanner = active
     ? `<section class="card start-active-banner" aria-label="Phiên đang mở">
@@ -319,15 +352,7 @@ function renderStartScreen() {
       ${activeBanner}
       <section class="card start-hero">
         <div class="start-hero-copy">
-          <div class="row wrap"><span class="start-badge">[BẮT ĐẦU · DF-602]</span><span class="start-badge">[MẪU] northstar/storefront #248</span></div>
-          <h1>Hiểu dữ liệu trước khi review, bắt đầu bản mẫu ngay</h1>
-          <p>Mở PR mẫu <code>northstar/storefront #248</code> (lỗi làm tròn <code>21,59 → 21,5892</code> tại <code>pricing.ts:6</code>) chỉ với 1 chạm — không cần token, dán mã nguồn hay chỉnh HTML.</p>
-          <div class="row wrap start-actions">
-            ${initial.metadata?.demo ? btn('start-sample', 'Bắt đầu review mẫu ngay', 'FlaskConical', 'primary start-cta') : ''}
-            ${btn('start-tab', 'Mở báo cáo JSON / CI', 'FolderOpen', 'outline', 'data-val="json"')}
-            ${btn('start-tab', 'Xem lệnh Git CLI', 'Terminal', 'outline', 'data-val="cli"')}
-          </div>
-          <small>Thiết lập ban đầu (mở file HTML hoặc chạy <code>npm ci &amp;&amp; npm start</code>) tách riêng khỏi số thao tác trong ứng dụng (vào mẫu: 1 thao tác).</small>
+          ${heroCopy}
         </div>
         <div class="start-guarantees" aria-label="Cam kết minh bạch dữ liệu">
           <h2>${ico('Info', 18)} Minh bạch dữ liệu &amp; giới hạn</h2>
@@ -336,12 +361,14 @@ function renderStartScreen() {
       </section>
 
       <section class="card start-steps" aria-label="Hướng dẫn 3 bước">
-        ${START_GUIDE_STEPS.map(
-          (item) => `<div class="start-step">
+        ${guideSteps
+          .map(
+            (item) => `<div class="start-step">
             <span class="start-step-num">${h(item.step)}</span>
             <div><strong>${h(item.title)}</strong><p>${h(item.detail)}</p></div>
           </div>`,
-        ).join('')}
+          )
+          .join('')}
       </section>
 
       ${errorBox}
@@ -361,6 +388,7 @@ function renderStartScreen() {
               )
               .join('')}
           </div>
+          ${smallReport ? '<small>Lưu ý: Dán code và Hai thư mục cần Web Worker nên không khả dụng trên bản HTML rút gọn mở qua file://.</small>' : ''}
           ${startSourceForm(state)}
         </section>
 
@@ -401,13 +429,26 @@ function cancelSwitchSource() {
 }
 
 function showStartHelp() {
+  const hasSample = initial.metadata?.demo === true;
+  const guideSteps = hasSample
+    ? START_GUIDE_STEPS
+    : [
+        {
+          step: '1',
+          title: 'Chọn nguồn cục bộ khả dụng',
+          detail: smallReport
+            ? 'Mở báo cáo JSON / kết quả CI schema 2, hoặc chạy lệnh Git CLI chỉ đọc commit.'
+            : 'Mở báo cáo JSON / kết quả CI schema 2, chạy Git CLI, hoặc dùng Dán code / Hai thư mục.',
+        },
+        ...START_GUIDE_STEPS.slice(1),
+      ];
   modal(
     'Hướng dẫn bắt đầu nhanh',
     `<h3>3 bước ngắn</h3>
-    <ul>${START_GUIDE_STEPS.map((s) => `<li><b>${h(s.step)}. ${h(s.title)}:</b> ${h(s.detail)}</li>`).join('')}</ul>
+    <ul>${guideSteps.map((s) => `<li><b>${h(s.step)}. ${h(s.title)}:</b> ${h(s.detail)}</li>`).join('')}</ul>
     <h3>Minh bạch dữ liệu</h3>
     <ul>${DATA_GUARANTEES.map((line) => `<li>${h(line)}</li>`).join('')}</ul>
-    <p>Mở PR mẫu <code>[MẪU]</code> để trải nghiệm đầy đủ không cần token, hoặc dùng Git CLI / báo cáo JSON cho repo thật. Các nguồn GitHub PR live và Git local trực tiếp hiện ở trạng thái <code>[CHƯA TÍCH HỢP]</code>.</p>`,
+    <p>${hasSample ? 'Mở PR mẫu <code>[MẪU]</code> để trải nghiệm đầy đủ không cần token, hoặc dùng Git CLI / báo cáo JSON cho repo thật.' : 'Bản HTML do CLI xuất không nhúng PR mẫu. Hãy dùng báo cáo JSON / kết quả CI hoặc lệnh Git CLI chỉ đọc commit.'} Các nguồn GitHub PR live và Git local trực tiếp hiện ở trạng thái <code>[CHƯA TÍCH HỢP]</code>.</p>`,
     btn('dismiss', 'Đã hiểu', 'Check', 'primary'),
   );
 }
@@ -1039,9 +1080,9 @@ async function runStartAnalysis(kind, button) {
     const before = paste ? $('#start-before')?.value || '' : Array.from($('#start-before')?.files || []);
     const after = paste ? $('#start-after')?.value || '' : Array.from($('#start-after')?.files || []);
     if (paste) {
-      startDraft = { title, task, before, after };
+      startFlow.setSourceDraft('paste', { title, task, before, after });
     } else {
-      startDraft = { ...startDraft, title, task };
+      startFlow.setSourceDraft('folders', { title, task });
     }
     if (paste ? !(before.trim() || after.trim()) : !(before.length && after.length))
       throw new Error('Hãy cung cấp đầy đủ mã nguồn hoặc hai thư mục trước/sau PR.');
@@ -1401,7 +1442,7 @@ document.addEventListener('click', async (e) => {
       break;
     case 'cancel-load':
       terminateWorker();
-      startFlow.invalidatePendingLoad();
+      startFlow.cancelPendingLoad();
       renderStartScreen();
       message('Đã hủy thao tác tải. Phiên hiện tại được giữ nguyên.');
       break;
@@ -1418,11 +1459,11 @@ document.addEventListener('click', async (e) => {
       renderStartScreen();
       break;
     case 'dismiss-notice':
-      startFlow.selectSourceTab(startFlow.getState().sourceTab);
+      startFlow.clearNotice();
       renderStartScreen();
       break;
     case 'retry-start':
-      startFlow.openStartScreen({ sourceTab: startFlow.getState().sourceTab });
+      startFlow.clearError();
       renderStartScreen();
       break;
     case 'copy-cli':
@@ -1842,7 +1883,7 @@ document.addEventListener('click', async (e) => {
   }
 });
 document.addEventListener('keydown', (e) => {
-  if (dialog.open || e.target.closest('input,textarea,select')) return;
+  if (dialog.open) return;
   if (startFlow.getState().view === 'start') {
     if (e.key === 'Escape' && startFlow.getState().hasActiveSession) {
       e.preventDefault();
@@ -1850,6 +1891,7 @@ document.addEventListener('keydown', (e) => {
     }
     return;
   }
+  if (e.target.closest('input,textarea,select')) return;
   if (e.key === '/') {
     e.preventDefault();
     search();
