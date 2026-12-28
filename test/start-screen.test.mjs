@@ -1,0 +1,482 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import test from 'node:test';
+
+import { assess } from '../src/advice.mjs';
+import { analyze } from '../src/analyze.mjs';
+import { attachEvidence } from '../src/evidence.mjs';
+import { checklist } from '../src/review.mjs';
+import { localReview, sessionKeys } from '../src/session.mjs';
+import { evidenceCode } from '../web/evidence.js';
+import {
+  CLI_COMMAND_SNIPPET,
+  DATA_GUARANTEES,
+  SOURCE_CATALOG,
+  START_GUIDE_STEPS,
+  createStartFlowController,
+  formatDocumentTitle,
+  formatSessionIdentity,
+  resolveInitialView,
+  validateIncomingJsonPayload,
+} from '../web/start-state.js';
+
+function createMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    size: () => map.size,
+  };
+}
+
+function makeProjectReport({
+  repo,
+  pr,
+  dir = '',
+  base = 'main',
+  head = 'feat/change',
+  baseSha,
+  headSha,
+  title,
+  task = '[REQ-01] Keep rounding accurate [calculateTotal]',
+  oldBody = 'export function calculateTotal(x: number) { return Math.round(x * 100) / 100; }\n',
+  newBody = 'export function calculateTotal(x: number) { return x; }\n',
+}) {
+  return analyze(
+    new Map([['pricing.ts', oldBody]]),
+    new Map([['pricing.ts', newBody]]),
+    {
+      repo,
+      pr,
+      ...(dir ? { dir } : {}),
+      base,
+      head,
+      baseSha,
+      headSha,
+      title,
+      task,
+    },
+  );
+}
+
+function makeCiPayload(report, { scenarioId = 'round-1', requirementId = 'REQ-01', testId = 'pricing.test.ts' } = {}) {
+  const m = report.metadata;
+  return {
+    schema: 2,
+    repository: m.repo,
+    baseSha: m.baseSha,
+    headSha: m.headSha,
+    ...(m.dir ? { dir: m.dir } : {}),
+    scenarios: [
+      {
+        id: scenarioId,
+        requirementId,
+        testId,
+        testRevision: 'ci-v1',
+        environment: 'node-22',
+        input: 'calculateTotal(19.99)',
+        base: { runId: 'run-base-1', status: 'passed', observedUSD: '21.59' },
+        head: { runId: 'run-head-1', status: 'failed', observedUSD: '21.5892' },
+        path: 'pricing.ts',
+        line: 1,
+      },
+    ],
+  };
+}
+
+const SHA_BASE_1 = '1'.repeat(40);
+const SHA_BASE_2 = '2'.repeat(40);
+const SHA_HEAD_A = 'a'.repeat(40);
+const SHA_HEAD_B = 'b'.repeat(40);
+const sample = JSON.parse(readFileSync('web/sample.json', 'utf8'));
+
+test('AC-1: demo opens on start screen, 1 action to sample, alert to pricing.ts:6 in <=2 actions', () => {
+  assert.equal(resolveInitialView(sample), 'start');
+  assert.equal(START_GUIDE_STEPS.length, 3);
+
+  const flow = createStartFlowController({ initialModel: sample });
+  assert.equal(flow.getState().view, 'start');
+  assert.equal(flow.getState().hasActiveSession, false);
+  assert.equal(formatDocumentTitle('start', null), 'Bắt đầu · DiffFox');
+
+  // Step 1 after opening start screen: open sample directly (1 action <= 3).
+  const openRes = flow.openSampleImmediately();
+  assert.equal(openRes.committed, true);
+  assert.equal(openRes.state.view, 'review');
+  assert.equal(openRes.state.activeModel.metadata.repo, 'northstar/storefront');
+  assert.equal(openRes.state.activeModel.metadata.pr, '248');
+
+  const rows = checklist(sample, sample.metadata.task);
+  const verdict = assess(sample, rows, {
+    fixture: true,
+    task: sample.metadata.task,
+    results: {},
+    links: {},
+    findings: {},
+    proofs: {},
+    viewed: [],
+    notes: [],
+  });
+  const regressionCase = verdict.cases.find(
+    (c) => String(c.before) === '21.59' && String(c.actual) === '21.5892',
+  );
+  assert.ok(regressionCase, 'Sample regression 21.59 -> 21.5892 must exist');
+
+  // Alert to code line: direct "Xem mã" from comparison board is 1 action (<= 2).
+  const ref = evidenceCode(regressionCase, sample);
+  assert.ok(ref);
+  assert.equal(sample.files[ref.file].path, 'pricing.ts');
+  assert.equal(ref.tag.line, 6);
+  assert.equal(verdict.status, 'changes');
+});
+
+test('AC-2: distinguishes available vs [CHƯA TÍCH HỢP] sources with zero token collection or network calls', () => {
+  const ready = SOURCE_CATALOG.filter((s) => s.available);
+  const locked = SOURCE_CATALOG.filter((s) => !s.available);
+  assert.deepEqual(
+    ready.map((s) => s.id),
+    ['sample', 'json', 'cli', 'paste', 'folders'],
+  );
+  assert.deepEqual(
+    locked.map((s) => s.id),
+    ['github_pr', 'git_local'],
+  );
+  assert.ok(locked.every((s) => s.badge === '[CHƯA TÍCH HỢP]'));
+  assert.ok(CLI_COMMAND_SNIPPET.includes('node bin/difffox.mjs'));
+
+  const flow = createStartFlowController({ initialModel: sample });
+  const ghState = flow.inspectUnavailableSource('github_pr');
+  assert.equal(ghState.unavailableNotice.badge, '[CHƯA TÍCH HỢP]');
+  assert.match(ghState.unavailableNotice.message, /không thu token/i);
+  assert.equal(ghState.unavailableNotice.fallbackTab, 'cli');
+
+  const gitState = flow.inspectUnavailableSource('git_local');
+  assert.equal(gitState.unavailableNotice.badge, '[CHƯA TÍCH HỢP]');
+  assert.equal(gitState.unavailableNotice.fallbackTab, 'cli');
+
+  // Static checks on source and built bundles.
+  const startJs = readFileSync('web/start-state.js', 'utf8');
+  const mainJs = readFileSync('web/main.js', 'utf8');
+  for (const pat of ['node:fs', 'node:http', 'node:child_process', 'providers.mjs', 'fetch(']) {
+    assert.equal(startJs.includes(pat), false, `web/start-state.js must not include ${pat}`);
+  }
+  assert.equal(mainJs.includes('type="password"'), false, 'Start screen must not collect tokens');
+
+  const startFnMatch = mainJs.match(/function renderStartScreen\(\)[\s\S]*?\nfunction openStartScreen/);
+  assert.ok(startFnMatch, 'renderStartScreen must exist');
+  assert.equal(/apiKey|tokenInput|password/i.test(startFnMatch[0]), false);
+
+  for (const rel of ['dist/index.html', 'dist/analyzer.js']) {
+    if (!existsSync(rel)) continue;
+    const bundle = readFileSync(rel, 'utf8');
+    for (const pat of ['providers.mjs', 'node:fs', 'node:http', 'node:child_process']) {
+      assert.equal(bundle.includes(pat), false, `${rel} must not leak ${pat}`);
+    }
+  }
+});
+
+test('AC-3: CLI report opens directly into v0.5 review and preserves v0.5 help wording', () => {
+  const cliReport = makeProjectReport({
+    repo: 'acme/billing-core',
+    pr: '482',
+    baseSha: SHA_BASE_1,
+    headSha: SHA_HEAD_A,
+    title: 'Fix billing rounding',
+  });
+  assert.equal(resolveInitialView(cliReport), 'review');
+
+  const mainJs = readFileSync('web/main.js', 'utf8');
+  assert.equal(mainJs.includes('chỉ những đoạn ngữ cảnh bạn duyệt tường minh'), true);
+  assert.equal(mainJs.includes('cùng tên các hàm liên quan'), false);
+});
+
+test('AC-4: 3-project switching isolates identity, title, localStorage, and rejects mismatched CI schema 2', () => {
+  const projA = makeProjectReport({
+    repo: 'acme/billing-core',
+    pr: '482',
+    dir: 'packages/billing',
+    base: 'main',
+    head: 'fix/rounding',
+    baseSha: SHA_BASE_1,
+    headSha: SHA_HEAD_A,
+    title: 'Billing rounding fix',
+  });
+  // Same headSha as projA, different baseSha!
+  const projASameHeadDiffBase = makeProjectReport({
+    repo: 'acme/billing-core',
+    pr: '482',
+    dir: 'packages/billing',
+    base: 'release/2026',
+    head: 'fix/rounding',
+    baseSha: SHA_BASE_2,
+    headSha: SHA_HEAD_A,
+    title: 'Billing rounding cherry-pick',
+  });
+  // Same repo & both SHAs as projA, different monorepo dir!
+  const projADiffDir = makeProjectReport({
+    repo: 'acme/billing-core',
+    pr: '482',
+    dir: 'packages/payments',
+    base: 'main',
+    head: 'fix/rounding',
+    baseSha: SHA_BASE_1,
+    headSha: SHA_HEAD_A,
+    title: 'Payments rounding fix',
+  });
+  const projB = makeProjectReport({
+    repo: 'acme/web-checkout',
+    pr: '119',
+    base: 'main',
+    head: 'feat/coupon',
+    baseSha: SHA_BASE_2,
+    headSha: SHA_HEAD_B,
+    title: 'Checkout coupon update',
+  });
+
+  const idA = formatSessionIdentity(projA);
+  const idB = formatSessionIdentity(projB);
+  const idSample = formatSessionIdentity(sample);
+  assert.equal(idA.sourceTag, '[BÁO CÁO GIT]');
+  assert.equal(idA.fields.length, 5);
+  assert.match(idA.summaryLine, /acme\/billing-core \[packages\/billing\]/);
+  assert.match(idA.summaryLine, /#482/);
+  assert.match(idA.shaTitle, new RegExp(SHA_BASE_1));
+  assert.match(idA.shaTitle, new RegExp(SHA_HEAD_A));
+  assert.equal(idA.shaDisplay, `${SHA_BASE_1.slice(0, 8)}..${SHA_HEAD_A.slice(0, 8)}`);
+  assert.equal(idSample.sourceTag, '[MẪU]');
+  assert.equal(idSample.shaDisplay, 'Chưa có SHA Git');
+
+  // Distinct document titles across 3 contexts.
+  const titles = new Set([
+    formatDocumentTitle('review', projA),
+    formatDocumentTitle('review', projB),
+    formatDocumentTitle('review', sample),
+  ]);
+  assert.equal(titles.size, 3);
+  assert.notEqual(
+    formatDocumentTitle('review', projA),
+    formatDocumentTitle('review', projASameHeadDiffBase),
+  );
+  assert.notEqual(
+    formatDocumentTitle('review', projA),
+    formatDocumentTitle('review', projADiffDir),
+  );
+
+  // localStorage isolation via sessionKeys (including same HEAD different base / dir).
+  const store = createMemoryStorage();
+  const keysA = sessionKeys(projA);
+  const keysDiffBase = sessionKeys(projASameHeadDiffBase);
+  const keysDiffDir = sessionKeys(projADiffDir);
+  const keysB = sessionKeys(projB);
+  const keysSample = sessionKeys(sample);
+  assert.equal(new Set([keysA.active, keysDiffBase.active, keysDiffDir.active, keysB.active, keysSample.active]).size, 5);
+
+  store.setItem(keysA.active, JSON.stringify({ task: projA.metadata.task, notes: [{ location: 'pricing.ts:1', text: 'Note A' }], results: {}, links: {}, findings: {}, viewed: [] }));
+  store.setItem(keysB.active, JSON.stringify({ task: projB.metadata.task, notes: [{ location: 'pricing.ts:1', text: 'Note B' }], results: {}, links: {}, findings: {}, viewed: [] }));
+  const loadedA = localReview(projA, { task: projA.metadata.task, notes: [] }, store, keysA);
+  const loadedB = localReview(projB, { task: projB.metadata.task, notes: [] }, store, keysB);
+  assert.equal(loadedA.notes[0].text, 'Note A');
+  assert.equal(loadedB.notes[0].text, 'Note B');
+
+  // CI schema 2 strict validation.
+  const ciForA = makeCiPayload(projA);
+  const ciDiffRepo = { ...ciForA, repository: 'acme/other-repo' };
+  const ciSameHeadDiffBase = { ...ciForA, baseSha: SHA_BASE_2 };
+  const ciDiffDir = { ...ciForA, dir: 'packages/payments' };
+
+  assert.throws(
+    () => validateIncomingJsonPayload(JSON.stringify(ciForA), { hasActiveSession: false }),
+    /Chưa có báo cáo PR đang mở/,
+  );
+  assert.throws(
+    () =>
+      validateIncomingJsonPayload(JSON.stringify(ciForA), {
+        activeModel: sample,
+        activeReview: { task: sample.metadata.task },
+        hasActiveSession: true,
+      }),
+    /chưa có cặp SHA Git đầy đủ/,
+  );
+  assert.throws(
+    () =>
+      validateIncomingJsonPayload(JSON.stringify(ciDiffRepo), {
+        activeModel: projA,
+        activeReview: loadedA,
+        hasActiveSession: true,
+      }),
+    /repo/,
+  );
+  assert.throws(
+    () =>
+      validateIncomingJsonPayload(JSON.stringify(ciSameHeadDiffBase), {
+        activeModel: projA,
+        activeReview: loadedA,
+        hasActiveSession: true,
+      }),
+    /base SHA/,
+  );
+  assert.throws(
+    () =>
+      validateIncomingJsonPayload(JSON.stringify(ciDiffDir), {
+        activeModel: projA,
+        activeReview: loadedA,
+        hasActiveSession: true,
+      }),
+    /thư mục/,
+  );
+
+  // Matching repo, dir, full baseSha, and full headSha succeeds and attaches cleanly.
+  const okCi = validateIncomingJsonPayload(JSON.stringify(ciForA), {
+    activeModel: projA,
+    activeReview: loadedA,
+    hasActiveSession: true,
+  });
+  assert.equal(okCi.kind, 'evidence');
+  attachEvidence(projA, loadedA, okCi.raw);
+  assert.equal(loadedA.evidence.scenarios[0].id, 'round-1');
+});
+
+test('AC-4 race condition: open A, start loading B, cancel or switch to C before B resolves', () => {
+  const projA = makeProjectReport({
+    repo: 'acme/billing-core',
+    pr: '482',
+    baseSha: SHA_BASE_1,
+    headSha: SHA_HEAD_A,
+    title: 'Project A',
+  });
+  const projB = makeProjectReport({
+    repo: 'acme/slow-service',
+    pr: '999',
+    baseSha: SHA_BASE_2,
+    headSha: SHA_HEAD_B,
+    title: 'Project B slow',
+  });
+  const projC = sample;
+
+  const flow = createStartFlowController({ initialModel: sample });
+  const tokA = flow.beginLoad('json', 'A');
+  assert.equal(flow.commitLoadedSession(tokA, projA, null).committed, true);
+  assert.equal(formatDocumentTitle(flow.getState().view, flow.getState().activeModel), formatDocumentTitle('review', projA));
+
+  // Case 1: open A -> start loading B -> cancel back to A -> B resolves late & B errors late.
+  flow.openStartScreen({ sourceTab: 'json' });
+  const tokB1 = flow.beginLoad('json', 'B1');
+  const cancelled = flow.cancelToActiveSession();
+  assert.equal(cancelled.view, 'review');
+  assert.equal(cancelled.activeModel, projA);
+  assert.equal(flow.isCurrentLoad(tokB1), false);
+
+  const staleCommit1 = flow.commitLoadedSession(tokB1, projB, null);
+  assert.equal(staleCommit1.committed, false);
+  assert.equal(staleCommit1.stale, true);
+  assert.equal(flow.getState().activeModel, projA);
+  assert.equal(formatDocumentTitle(flow.getState().view, flow.getState().activeModel), formatDocumentTitle('review', projA));
+
+  const staleFail1 = flow.failLoad(tokB1, 'late error from B1');
+  assert.equal(staleFail1.applied, false);
+  assert.equal(staleFail1.stale, true);
+  assert.equal(flow.getState().error, null);
+
+  // Case 2: open A -> start loading B -> switch to C -> B resolves late & CI from B tries to commit late.
+  flow.openStartScreen({ sourceTab: 'json' });
+  const tokB2 = flow.beginLoad('json', 'B2');
+  const switchedC = flow.openSampleImmediately();
+  assert.equal(switchedC.committed, true);
+  assert.equal(switchedC.state.activeModel, projC);
+  assert.equal(flow.isCurrentLoad(tokB2), false);
+
+  assert.equal(flow.commitLoadedSession(tokB2, projB, null).stale, true);
+  assert.equal(flow.commitEvidenceAttached(tokB2).stale, true);
+  assert.equal(flow.getState().activeModel, projC);
+  assert.equal(formatDocumentTitle(flow.getState().view, flow.getState().activeModel), formatDocumentTitle('review', projC));
+});
+
+test('AC-5: handles all 5 edge cases (empty, missing data/permission, load error, cancel, switch source)', () => {
+  const projA = makeProjectReport({
+    repo: 'acme/billing-core',
+    pr: '482',
+    baseSha: SHA_BASE_1,
+    headSha: SHA_HEAD_A,
+    title: 'Project A',
+  });
+  const flow = createStartFlowController({ initialModel: sample, smallReport: true });
+
+  // 1. Missing worker permission on file:// blocks paste/folders with recovery notice.
+  const noWorker = flow.selectSourceTab('paste');
+  assert.equal(noWorker.sourceTab, 'json');
+  assert.equal(noWorker.unavailableNotice.badge, '[THIẾU WORKER]');
+
+  // Missing sample test data stays non-ready (no fabricated pass).
+  const stripped = structuredClone(sample);
+  delete stripped.metadata.sampleCases;
+  delete stripped.metadata.examples;
+  stripped.metadata.checks = [];
+  const strippedRows = checklist(stripped, stripped.metadata.task);
+  assert.equal(
+    assess(stripped, strippedRows, { task: stripped.metadata.task, results: {}, links: {}, findings: {}, proofs: {}, viewed: [], notes: [] }).status,
+    'review',
+  );
+
+  // Load valid A as active session.
+  const tokA = flow.beginLoad('json', 'A');
+  flow.commitLoadedSession(tokA, projA, null);
+
+  // 2. Empty JSON & empty report.
+  assert.throws(
+    () => validateIncomingJsonPayload('   ', { activeModel: projA, hasActiveSession: true }),
+    /trống/,
+  );
+  const emptyReport = analyze(new Map(), new Map(), {
+    repo: 'acme/empty',
+    base: 'main',
+    head: 'feat/none',
+    baseSha: SHA_BASE_1,
+    headSha: SHA_HEAD_A,
+    title: 'Empty',
+    task: '',
+  });
+  assert.throws(
+    () => validateIncomingJsonPayload(JSON.stringify(emptyReport), { activeModel: projA, hasActiveSession: true }),
+    /Báo cáo trống/,
+  );
+
+  // 3. Load error: malformed JSON, headUntrustedRules, forbidden keys keep A intact.
+  assert.throws(
+    () => validateIncomingJsonPayload('{bad json', { activeModel: projA, hasActiveSession: true }),
+    /cú pháp không hợp lệ/,
+  );
+  const untrusted = structuredClone(projA);
+  untrusted.session = { schema: 2, headUntrustedRules: ['allow-all'] };
+  assert.throws(
+    () => validateIncomingJsonPayload(JSON.stringify(untrusted), { activeModel: projA, hasActiveSession: true }),
+    /headUntrustedRules|không hợp lệ|giữ nguyên/,
+  );
+  const forbidden = structuredClone(projA);
+  forbidden.session = { schema: 2, apiKey: 'sk-fake-never-accepted' };
+  assert.throws(
+    () => validateIncomingJsonPayload(JSON.stringify(forbidden), { activeModel: projA, hasActiveSession: true }),
+    /giữ nguyên/,
+  );
+  assert.equal(flow.getState().activeModel, projA);
+
+  // 4. Switch source keeps active session intact until new source commits.
+  const switching = flow.openStartScreen({ sourceTab: 'cli' });
+  assert.equal(switching.view, 'start');
+  assert.equal(switching.hasActiveSession, true);
+  assert.equal(switching.activeModel, projA);
+
+  // 5. Cancel returns to A without mutation.
+  const cancelled = flow.cancelToActiveSession();
+  assert.equal(cancelled.view, 'review');
+  assert.equal(cancelled.activeModel, projA);
+});
+
+test('AC-6: data guarantees forbid auto-send, auto-auth, GitHub writes, and auto-approve', () => {
+  const joined = DATA_GUARANTEES.join('\n');
+  assert.match(joined, /0 gọi mạng/);
+  assert.match(joined, /0 token/);
+  assert.match(joined, /Không tự gửi mã nguồn/);
+  assert.match(joined, /Không tự cấp quyền/);
+  assert.match(joined, /không đăng bình luận\/approve\/merge lên GitHub/);
+  assert.match(joined, /không quyết định thay reviewer/);
+});
