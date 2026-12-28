@@ -34,14 +34,31 @@ import {
   renderFlowStatusHtml,
   resolveReturnTarget,
 } from './flow-state.js';
+import {
+  CLI_COMMAND_SNIPPET,
+  DATA_GUARANTEES,
+  SOURCE_CATALOG,
+  START_GUIDE_STEPS,
+  createStartFlowController,
+  formatDocumentTitle,
+  formatSessionIdentity,
+  getAvailableSources,
+  validateIncomingJsonPayload,
+} from './start-state.js';
 
 let showAllCases = false,
   foldCases = false;
 const initial = JSON.parse($('#model').textContent);
+const smallReport = location.protocol === 'file:' && !$('#offline-engine');
+const startFlow = createStartFlowController({ initialModel: initial, smallReport });
 let model, meta, nodes, review, rows, key, mode, tab, panel, worker, toastTimer, temporary, observer;
 let noteDraft = null,
   lastDialog = null,
   returnAnchor = null;
+function terminateWorker() {
+  worker?.terminate();
+  worker = null;
+}
 const flowIndex = () => buildFlowContextIndex(model, review);
 const safeNodeName = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? MASKED_NAME : n.name);
 const safeNodePath = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? MASKED_PATH : n.path);
@@ -111,8 +128,10 @@ function updateTask(text) {
 function refreshRows() {
   rows = checklist(model, review.task, review.links);
 }
-function load(input, fixture = input === initial && !!initial.metadata.demo) {
+function load(input, fixture = input === initial && !!initial.metadata.demo, { token = null } = {}) {
+  if (token !== null && !startFlow.isCurrentLoad(token)) return false;
   const imported = importSession(input);
+  if (token !== null && !startFlow.isCurrentLoad(token)) return false;
   const nextModel = imported.model;
   const dict = new Map(nextModel.nodes.map((n) => [n.id, n]));
   const computed = findings(nextModel);
@@ -127,8 +146,17 @@ function load(input, fixture = input === initial && !!initial.metadata.demo) {
   }
   if (fixture) nextReview.importMeta = null;
   nextReview.fixture = fixture;
-  if (nextTemp) temporary = true;
+  if (token === null) startFlow.invalidatePendingLoad();
+  const commit = startFlow.commitLoadedSession(token, nextModel, nextReview.importMeta);
+  if (!commit.committed) return false;
 
+  terminateWorker();
+  cancelAI();
+  if (dialog.open) {
+    dialog.onclick = null;
+    dialog.close();
+  }
+  temporary = nextTemp;
   signals = computed;
   model = nextModel;
   meta = nextModel.metadata;
@@ -142,8 +170,329 @@ function load(input, fixture = input === initial && !!initial.metadata.demo) {
   tab = 'checks';
   panel = null;
   returnAnchor = null;
-  document.title = meta.title + ' · DiffFox';
+  noteDraft = null;
+  lastDialog = -1;
+  activeAdvice = [];
+  adviceFilter = 'all';
+  document.title = formatDocumentTitle('review', nextModel, nextReview.importMeta);
   render();
+  return true;
+}
+
+function renderIdentityStrip(report, importMeta = null) {
+  const id = formatSessionIdentity(report, importMeta);
+  return `<div class="id-strip" aria-label="Định danh phiên review">
+    <span class="id-pill id-source">${h(id.sourceTag)}</span>
+    <span class="id-pill id-repo" title="${h(id.repoDisplay)}">${ico('Github', 14)}<span>${h(id.repoDisplay)}</span></span>
+    <span class="id-pill id-pr">${ico('GitPullRequest', 14)}<span>${h(id.prLabel)}</span></span>
+    <span class="id-pill id-branches">${ico('GitBranch', 14)}<code>${h(id.branchPair)}</code></span>
+    <span class="id-pill id-sha" title="${h(id.shaTitle)}"><code>${h(id.shaDisplay)}</code></span>
+  </div>`;
+}
+
+function startSourceForm(state) {
+  const kind = state.sourceTab;
+  const pending = Boolean(state.pendingLoad);
+  const workerBlocked = smallReport && (kind === 'paste' || kind === 'folders');
+  const tabs = [
+    ['json', 'JSON / CI'],
+    ['cli', 'Git CLI'],
+    ['paste', 'Dán code (v0.5)'],
+    ['folders', 'Hai thư mục (v0.5)'],
+  ];
+  let body = '';
+  if (kind === 'json') {
+    body = `<label class="start-field">Chọn tệp báo cáo DiffFox hoặc kết quả CI (.json)
+        <input type="file" accept=".json" id="start-json">
+      </label>
+      <p>Mở báo cáo JSON đã xuất từ CLI, hoặc nhập kết quả CI <code>schema: 2</code> khớp đúng repo, thư mục và đầy đủ hai SHA của phiên đang mở.</p>
+      <div class="row wrap start-actions">
+        ${btn('start-analyze', pending ? 'Đang mở…' : 'Mở báo cáo JSON', 'FolderOpen', 'primary', `data-val="json"${pending ? ' disabled' : ''}`)}
+        <span id="start-cancel-slot">${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}</span>
+      </div>`;
+  } else if (kind === 'cli') {
+    body = `<p>Từ thư mục DiffFox, chạy lệnh chỉ đọc commit bên dưới (không chạy mã của PR, không gửi dữ liệu ra mạng):</p>
+      <div class="start-cli-box">
+        <pre id="cli-snippet">${h(CLI_COMMAND_SNIPPET)}</pre>
+        ${btn('copy-cli', 'Sao chép lệnh CLI', 'Copy', 'outline tiny')}
+      </div>
+      <p>Mở tệp <code>review.html</code> để vào thẳng màn review v0.5, hoặc đổi đuôi sang <code>.json</code> và mở ở thẻ <b>JSON / CI</b>. Thêm <code>--repository owner/repo --evidence evidence.json</code> để đính kèm kết quả CI.</p>`;
+  } else if (workerBlocked) {
+    body = `<p>Bản HTML rút gọn mở qua <code>file://</code> không nhúng Web Worker phân tích cục bộ. Hãy chuyển sang thẻ <b>JSON / CI</b>, <b>Git CLI</b>, hoặc mở bản đầy đủ <code>release/DiffFox.html</code>.</p>`;
+  } else if (kind === 'paste') {
+    const draft = state.drafts?.paste || { title: '', task: '', before: '', after: '' };
+    body = `<label class="start-field">Tiêu đề PR<input id="start-title" placeholder="Review thay đổi" maxlength="180" value="${h(draft.title)}"></label>
+      <label class="start-field">Yêu cầu task · mỗi dòng một tiêu chí<textarea id="start-requirements" rows="3" placeholder="Ví dụ: Giữ quy tắc làm tròn [calculateTotal]">${h(draft.task)}</textarea></label>
+      <div class="pair">
+        <label class="start-field">Trước PR<textarea spellcheck="false" id="start-before" rows="7" placeholder="JavaScript hoặc TypeScript">${h(draft.before)}</textarea></label>
+        <label class="start-field">Sau PR<textarea spellcheck="false" id="start-after" rows="7" placeholder="JavaScript hoặc TypeScript">${h(draft.after)}</textarea></label>
+      </div>
+      <p>Dán hai phiên bản của cùng một tệp. Phân tích tĩnh bằng Web Worker cục bộ trên máy.</p>
+      <div class="row wrap start-actions">
+        ${btn('start-analyze', pending ? 'Đang phân tích…' : 'Phân tích mã', 'Workflow', 'primary', `data-val="paste"${pending ? ' disabled' : ''}`)}
+        <span id="start-cancel-slot">${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}</span>
+      </div>`;
+  } else {
+    const draft = state.drafts?.folders || { title: '', task: '' };
+    body = `<label class="start-field">Tiêu đề PR<input id="start-title" placeholder="Review thay đổi" maxlength="180" value="${h(draft.title)}"></label>
+      <label class="start-field">Yêu cầu task · mỗi dòng một tiêu chí<textarea id="start-requirements" rows="3" placeholder="Ví dụ: Giữ quy tắc làm tròn [calculateTotal]">${h(draft.task)}</textarea></label>
+      <div class="pair">
+        <label class="start-field">Thư mục trước PR<input type="file" webkitdirectory multiple id="start-before"></label>
+        <label class="start-field">Thư mục sau PR<input type="file" webkitdirectory multiple id="start-after"></label>
+      </div>
+      <p>Chọn hai thư mục gốc tương ứng. Chỉ đọc JS, TS và tsconfig.json. Không đối chiếu tệp ngoài phạm vi như CSS, SQL hay tài nguyên.</p>
+      <div class="row wrap start-actions">
+        ${btn('start-analyze', pending ? 'Đang phân tích…' : 'Phân tích hai thư mục', 'Workflow', 'primary', `data-val="folders"${pending ? ' disabled' : ''}`)}
+        <span id="start-cancel-slot">${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}</span>
+      </div>`;
+  }
+
+  return `<div class="start-tabs" role="tablist" aria-label="Chọn nguồn dữ liệu cục bộ">
+      ${tabs
+        .map(([id, label]) =>
+          btn(
+            'start-tab',
+            h(label) + (smallReport && (id === 'paste' || id === 'folders') ? ' · thiếu Worker' : ''),
+            '',
+            kind === id ? 'active' : 'outline',
+            `role="tab" aria-selected="${kind === id}" data-val="${id}"`,
+          ),
+        )
+        .join('')}
+    </div>
+    <div class="start-form-body">${body}</div>`;
+}
+
+function renderStartFeedbackHtml(state) {
+  const active = state.hasActiveSession ? state.activeModel : null;
+  const errorBox = state.error
+    ? `<div class="start-alert" role="alert">
+        <div class="start-alert-head">${ico('CircleAlert', 18)}<strong>Không thể mở nguồn đã chọn</strong></div>
+        <p>${h(state.error.message)}</p>
+        <div class="row wrap start-actions">
+          ${btn('retry-start', 'Thử lại', 'RotateCcw', 'outline tiny')}
+          ${initial.metadata?.demo ? btn('start-sample', 'Mở PR mẫu [MẪU]', 'FlaskConical', 'outline tiny') : ''}
+          ${active ? btn('cancel-switch', 'Quay lại phiên đang mở', 'Undo2', 'primary tiny') : ''}
+        </div>
+      </div>`
+    : '';
+
+  const noticeBox = state.unavailableNotice
+    ? `<div class="start-notice" role="status">
+        <div class="start-alert-head">${ico('Info', 18)}<span class="start-badge">${h(state.unavailableNotice.badge)}</span><strong>${h(state.unavailableNotice.title)}</strong></div>
+        <p>${h(state.unavailableNotice.message)}</p>
+        <div class="row wrap start-actions">
+          ${btn('start-tab', state.unavailableNotice.fallbackTab === 'cli' ? 'Mở hướng dẫn Git CLI' : 'Mở thẻ JSON / CI', 'ChevronRight', 'outline tiny', `data-val="${h(state.unavailableNotice.fallbackTab || 'cli')}"`)}
+          ${btn('dismiss-notice', 'Đã hiểu', 'Check', 'link tiny')}
+        </div>
+      </div>`
+    : '';
+
+  return `${errorBox}${noticeBox}`;
+}
+
+function updateStartFeedback(pendingKind = null) {
+  const state = startFlow.getState();
+  const box = $('#start-feedback');
+  if (box) box.innerHTML = renderStartFeedbackHtml(state);
+  const kind = pendingKind || state.sourceTab;
+  const pending = Boolean(state.pendingLoad);
+  const submitBtn = $(`[data-action="start-analyze"][data-val="${kind}"]`);
+  if (submitBtn) {
+    submitBtn.disabled = pending;
+    const idleLabel =
+      kind === 'json' ? 'Mở báo cáo JSON' : kind === 'paste' ? 'Phân tích mã' : 'Phân tích hai thư mục';
+    const busyLabel = kind === 'json' ? 'Đang mở…' : 'Đang phân tích…';
+    const icon = kind === 'json' ? 'FolderOpen' : 'Workflow';
+    submitBtn.innerHTML = ico(icon) + (pending ? busyLabel : idleLabel);
+  }
+  const cancelSlot = $('#start-cancel-slot');
+  if (cancelSlot) {
+    cancelSlot.innerHTML = pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : '';
+  }
+}
+
+function syncStartDraftFromDom() {
+  const state = startFlow.getState();
+  if (state.sourceTab === 'paste') {
+    startFlow.setSourceDraft('paste', {
+      title: $('#start-title')?.value || '',
+      task: $('#start-requirements')?.value || '',
+      before: $('#start-before')?.value || '',
+      after: $('#start-after')?.value || '',
+    });
+  } else if (state.sourceTab === 'folders') {
+    startFlow.setSourceDraft('folders', {
+      title: $('#start-title')?.value || '',
+      task: $('#start-requirements')?.value || '',
+    });
+  }
+}
+
+function renderStartScreen() {
+  observer?.disconnect();
+  const state = startFlow.getState();
+  const hasSample = initial.metadata?.demo === true;
+  const active = state.hasActiveSession ? state.activeModel : null;
+  document.title = formatDocumentTitle('start', active, state.activeImportMeta);
+
+  const readySources = getAvailableSources({ hasSample, smallReport });
+  const unavailableSources = SOURCE_CATALOG.filter((item) => item.group === 'unavailable');
+  const guideSteps = hasSample
+    ? START_GUIDE_STEPS
+    : [
+        {
+          step: '1',
+          title: 'Chọn nguồn cục bộ khả dụng',
+          detail: smallReport
+            ? 'Mở báo cáo JSON / kết quả CI schema 2, hoặc chạy lệnh Git CLI chỉ đọc commit để xuất báo cáo.'
+            : 'Mở báo cáo JSON / kết quả CI schema 2, chạy Git CLI, hoặc dùng Dán code / Hai thư mục.',
+        },
+        ...START_GUIDE_STEPS.slice(1),
+      ];
+  const heroCopy = hasSample
+    ? `<div class="row wrap"><span class="start-badge">[BẮT ĐẦU · DF-602]</span><span class="start-badge">[MẪU] northstar/storefront #248</span></div>
+          <h1>Hiểu dữ liệu trước khi review, bắt đầu bản mẫu ngay</h1>
+          <p>Mở PR mẫu <code>northstar/storefront #248</code> (lỗi làm tròn <code>21,59 → 21,5892</code> tại <code>pricing.ts:6</code>) chỉ với 1 chạm — không cần token, dán mã nguồn hay chỉnh HTML.</p>
+          <div class="row wrap start-actions">
+            ${btn('start-sample', 'Bắt đầu review mẫu ngay', 'FlaskConical', 'primary start-cta')}
+            ${btn('start-tab', 'Mở báo cáo JSON / CI', 'FolderOpen', 'outline', 'data-val="json"')}
+            ${btn('start-tab', 'Xem lệnh Git CLI', 'Terminal', 'outline', 'data-val="cli"')}
+          </div>
+          <small>Thiết lập ban đầu (mở file HTML hoặc chạy <code>npm ci &amp;&amp; npm start</code>) tách riêng khỏi số thao tác trong ứng dụng (vào mẫu: 1 thao tác).</small>`
+    : `<div class="row wrap"><span class="start-badge">[ĐỔI NGUỒN · BÁO CÁO HTML]</span></div>
+          <h1>Đổi nguồn review cục bộ trên bản báo cáo này</h1>
+          <p>Bản HTML do CLI xuất không nhúng PR mẫu. Hãy chọn báo cáo JSON, nhập kết quả CI <code>schema: 2</code>${smallReport ? ' hoặc chạy lệnh Git CLI chỉ đọc commit.' : ', chạy lệnh Git CLI chỉ đọc commit, hoặc dùng Dán code / Hai thư mục.'}</p>
+          <div class="row wrap start-actions">
+            ${btn('start-tab', 'Mở báo cáo JSON / CI', 'FolderOpen', 'primary start-cta', 'data-val="json"')}
+            ${btn('start-tab', 'Xem lệnh Git CLI', 'Terminal', 'outline', 'data-val="cli"')}
+          </div>
+          <small>${smallReport ? 'Chế độ Dán code và Hai thư mục cần Web Worker nên chỉ dùng được trên bản đầy đủ release/DiffFox.html hoặc khi chạy npm start.' : 'Phiên đang mở chỉ bị thay thế sau khi nguồn mới nạp thành công hoàn toàn.'}</small>`;
+
+  const activeBanner = active
+    ? `<section class="card start-active-banner" aria-label="Phiên đang mở">
+        <div class="start-active-head">
+          <span class="start-badge">[PHIÊN ĐANG MỞ]</span>
+          <strong>${h(active.metadata?.title || 'Phiên review hiện tại')}</strong>
+          <small>${complete()}/${rows.length} đã kiểm tra · ${review.notes.length} ghi chú</small>
+        </div>
+        ${renderIdentityStrip(active, state.activeImportMeta)}
+        <div class="row wrap start-actions">
+          ${btn('cancel-switch', 'Hủy & quay lại phiên đang mở (Esc)', 'Undo2', 'primary')}
+          <small>Chưa đổi nguồn cho tới khi nguồn mới nạp thành công hoàn toàn.</small>
+        </div>
+      </section>`
+    : '';
+
+  $('#app').innerHTML = `<header><div class="top">
+      <div class="brand">${logo}DiffFox</div><div class="sep"></div>
+      <span class="start-badge">[CỤC BỘ · 0 MẠNG · 0 TOKEN]</span>
+      <div class="grow"></div>
+      ${ib('help', 'Hướng dẫn và phạm vi phân tích', 'CircleHelp')}
+      ${active ? btn('cancel-switch', 'Quay lại phiên đang mở', 'Undo2', 'outline') : ''}
+    </div></header>
+    <main class="start-main">
+      ${activeBanner}
+      <section class="card start-hero">
+        <div class="start-hero-copy">
+          ${heroCopy}
+        </div>
+        <div class="start-guarantees" aria-label="Cam kết minh bạch dữ liệu">
+          <h2>${ico('Info', 18)} Minh bạch dữ liệu &amp; giới hạn</h2>
+          <ul>${DATA_GUARANTEES.map((line) => `<li>${h(line)}</li>`).join('')}</ul>
+        </div>
+      </section>
+
+      <section class="card start-steps" aria-label="Hướng dẫn 3 bước">
+        ${guideSteps
+          .map(
+            (item) => `<div class="start-step">
+            <span class="start-step-num">${h(item.step)}</span>
+            <div><strong>${h(item.title)}</strong><p>${h(item.detail)}</p></div>
+          </div>`,
+          )
+          .join('')}
+      </section>
+
+      <div id="start-feedback">${renderStartFeedbackHtml(state)}</div>
+
+      <div class="start-grid">
+        <section class="card start-card">
+          <h2>${ico('ListChecks', 19)} Nguồn dùng được ngay</h2>
+          <p>Chọn nguồn cục bộ để bắt đầu hoặc đổi sang dự án khác. Phiên cũ chỉ thay thế khi nguồn mới nạp thành công.</p>
+          <div class="start-source-list">
+            ${readySources
+              .map(
+                (src) => `<div class="start-source-item">
+                  <div class="row wrap"><span class="start-badge">${h(src.badge)}</span><strong>${h(src.title)}</strong></div>
+                  <small>${h(src.description)}</small>
+                </div>`,
+              )
+              .join('')}
+          </div>
+          ${smallReport ? '<small>Lưu ý: Dán code và Hai thư mục cần Web Worker nên không khả dụng trên bản HTML rút gọn mở qua file://.</small>' : ''}
+          ${startSourceForm(state)}
+        </section>
+
+        <section class="card start-card is-unavailable-panel">
+          <h2>${ico('Unplug', 19)} Nguồn chưa tích hợp</h2>
+          <p>Các kết nối bên dưới bị khóa rõ trên bản này và <b>không thu token</b>. Bấm vào thẻ để xem hướng thay thế cục bộ.</p>
+          <div class="start-source-list">
+            ${unavailableSources
+              .map(
+                (src) => `<button type="button" class="start-card is-unavailable" data-action="unavailable-source" data-val="${h(src.id)}">
+                  <span class="start-badge is-locked">${h(src.badge)}</span>
+                  <strong>${h(src.title)}</strong>
+                  <small>${h(src.description)}</small>
+                  <span class="start-unavailable-cta">Xem lý do &amp; hướng thay thế</span>
+                </button>`,
+              )
+              .join('')}
+          </div>
+        </section>
+      </div>
+    </main>`;
+}
+
+function openStartScreen(sourceTab) {
+  startFlow.openStartScreen({ sourceTab });
+  renderStartScreen();
+}
+
+function cancelSwitchSource() {
+  terminateWorker();
+  const next = startFlow.cancelToActiveSession();
+  if (next.view === 'review' && model) {
+    document.title = formatDocumentTitle('review', model, review?.importMeta);
+    render();
+  } else {
+    renderStartScreen();
+  }
+}
+
+function showStartHelp() {
+  const hasSample = initial.metadata?.demo === true;
+  const guideSteps = hasSample
+    ? START_GUIDE_STEPS
+    : [
+        {
+          step: '1',
+          title: 'Chọn nguồn cục bộ khả dụng',
+          detail: smallReport
+            ? 'Mở báo cáo JSON / kết quả CI schema 2, hoặc chạy lệnh Git CLI chỉ đọc commit.'
+            : 'Mở báo cáo JSON / kết quả CI schema 2, chạy Git CLI, hoặc dùng Dán code / Hai thư mục.',
+        },
+        ...START_GUIDE_STEPS.slice(1),
+      ];
+  modal(
+    'Hướng dẫn bắt đầu nhanh',
+    `<h3>3 bước ngắn</h3>
+    <ul>${guideSteps.map((s) => `<li><b>${h(s.step)}. ${h(s.title)}:</b> ${h(s.detail)}</li>`).join('')}</ul>
+    <h3>Minh bạch dữ liệu</h3>
+    <ul>${DATA_GUARANTEES.map((line) => `<li>${h(line)}</li>`).join('')}</ul>
+    <p>${hasSample ? 'Mở PR mẫu <code>[MẪU]</code> để trải nghiệm đầy đủ không cần token, hoặc dùng Git CLI / báo cáo JSON cho repo thật.' : 'Bản HTML do CLI xuất không nhúng PR mẫu. Hãy dùng báo cáo JSON / kết quả CI hoặc lệnh Git CLI chỉ đọc commit.'} Các nguồn GitHub PR live và Git local trực tiếp hiện ở trạng thái <code>[CHƯA TÍCH HỢP]</code>.</p>`,
+    btn('dismiss', 'Đã hiểu', 'Check', 'primary'),
+  );
 }
 
 function render() {
@@ -153,10 +502,11 @@ function render() {
     <div class="repo">${ico('Github', 20)}<span>${h(meta.repo)}</span>
     ${meta.pr ? `<span class="pr">${ico('GitPullRequest', 14)} #${h(meta.pr)}</span>` : ''}</div>
     <div class="grow"></div>
-    ${meta.demo ? `<span class="demo">${ico('FlaskConical', 15)} PR mẫu</span>` : ''}
+    ${meta.demo ? `<span class="demo">${ico('FlaskConical', 15)} [MẪU]</span>` : ''}
     ${ib('help', 'Hướng dẫn và phạm vi phân tích', 'CircleHelp')}
     ${btn('ai-review', '<span>AI review</span>', 'Sparkles', 'ai-launch', 'aria-label="AI review" title="AI review"')}
-    ${btn('open', 'Mở PR', 'FolderOpen', 'outline openbtn')}</div></header>
+    ${btn('switch-source', 'Đổi nguồn', 'FolderOpen', 'outline openbtn')}</div>
+    ${renderIdentityStrip(model, review?.importMeta)}</header>
     <main><section class="intro"><div class="intro-text"><h1>${h(meta.title)}</h1>
       <div class="meta"><span class="refs" title="${h((meta.baseSha || '') + ' / ' + (meta.headSha || ''))}">
         ${ico('GitBranch', 16)}<code>${h(meta.head)}</code> <span>vào</span> <code>${h(meta.base)}</code></span>
@@ -552,8 +902,8 @@ function close() {
   cancelAI();
   dialog.onclick = null;
   dialog.close();
-  worker?.terminate();
-  worker = null;
+  terminateWorker();
+  if (startFlow.getState().view === 'review') startFlow.invalidatePendingLoad();
 }
 dialog.oncancel = () => close();
 const editTask = () =>
@@ -563,7 +913,6 @@ const editTask = () =>
   <textarea rows="9" id="task" aria-label="Yêu cầu">${h(review.task)}</textarea>`,
     btn('save-task', 'Lưu yêu cầu', 'Check', 'primary'),
   );
-const smallReport = location.protocol === 'file:' && !$('#offline-engine');
 function openPR(kind = smallReport ? 'json' : 'paste') {
   const options = [
     ['paste', 'Dán code'],
@@ -621,39 +970,52 @@ node bin/difffox.mjs --repo ../project \\
 async function run(kind, button) {
   const error = $('#error');
   error.textContent = '';
+  let token = null;
   const fail = (text) => {
-    error.textContent = text;
-    button.disabled = false;
-    button.textContent = 'Thử lại';
-    worker?.terminate();
-    worker = null;
+    if (token !== null && !startFlow.isCurrentLoad(token)) return;
+    startFlow.failLoad(token, text);
+    if (error.isConnected) error.textContent = text;
+    if (button.isConnected) {
+      button.disabled = false;
+      button.textContent = 'Thử lại';
+    }
+    terminateWorker();
   };
   const finish = (result) => {
+    if (token !== null && !startFlow.isCurrentLoad(token)) return;
     if (!result.files?.length && !result.metadata?.skipped?.length)
       throw new Error('Không tìm thấy thay đổi trong tệp hỗ trợ.');
-    load(result);
-    close();
+    const loaded = load(result, false, { token });
+    if (loaded && dialog.open) close();
   };
   try {
     if (kind === 'json') {
       const file = $('#json').files[0];
       if (!file) throw new Error('Chọn một báo cáo JSON.');
-      const report = JSON.parse(await file.text());
-      if (report?.schema === 2 && report.scenarios) {
-        if (!dialog.open || !button.isConnected) return;
+      token = startFlow.beginLoad('json', file.name || 'json');
+      const rawText = await file.text();
+      if (!startFlow.isCurrentLoad(token) || !dialog.open || !button.isConnected) return;
+      const validated = validateIncomingJsonPayload(rawText, {
+        activeModel: model,
+        activeReview: review,
+        hasActiveSession: startFlow.getState().hasActiveSession,
+        hasSample: startFlow.getState().hasSample,
+      });
+      if (validated.kind === 'evidence') {
         const blocked = recommendation()
           .items.filter((f) => f.rule === 'behavior')
           .map((f) => f.title);
-        attachEvidence(model, review, report);
+        attachEvidence(model, review, validated.raw);
         preserveIssues(review, blocked);
         save();
+        startFlow.commitEvidenceAttached(token);
         close();
         refresh();
         message('Đã nhập kết quả. Hãy kiểm tra nguồn từng lượt chạy.');
         return;
       }
       if (dialog.open && button.isConnected) {
-        finish(report);
+        finish(validated.raw);
         if (review.importMeta?.mode === 'readOnlyHistory') {
           message('Đã nhập ở chế độ lịch sử chỉ đọc. Hãy kiểm tra giới hạn xác minh.');
         }
@@ -668,6 +1030,8 @@ async function run(kind, button) {
       throw new Error('Hãy cung cấp mã nguồn để so sánh.');
     if (before.length + after.length > 300000 && paste)
       throw new Error('Với tệp lớn hãy dùng CLI hoặc hai thư mục.');
+    terminateWorker();
+    token = startFlow.beginLoad(kind, $('#title').value.trim() || 'Review thay đổi');
     button.disabled = true;
     button.textContent = 'Đang phân tích…';
     const embedded = $('#offline-engine');
@@ -677,8 +1041,12 @@ async function run(kind, button) {
       worker = new Worker(url);
       URL.revokeObjectURL(url);
     } else worker = new Worker('./analyzer.js');
-    worker.onerror = () => fail('Không khởi động được bộ phân tích. Hãy dùng Git CLI.');
+    worker.onerror = () => {
+      if (!startFlow.isCurrentLoad(token)) return;
+      fail('Không khởi động được bộ phân tích. Hãy dùng Git CLI.');
+    };
     worker.onmessage = ({ data }) => {
+      if (!startFlow.isCurrentLoad(token)) return;
       try {
         if (data.error) fail(data.error);
         else finish(data.result);
@@ -696,6 +1064,113 @@ async function run(kind, button) {
         head: 'head',
         repo: paste ? 'review.tsx' : after[0].webkitRelativePath.split('/')[0],
         task: $('#requirements').value,
+        scope: paste ? 'paste' : 'folders',
+      },
+    });
+  } catch (e) {
+    fail(e.message);
+  }
+}
+
+async function runStartAnalysis(kind, button) {
+  let token = null;
+  const fail = (text) => {
+    if (token !== null && !startFlow.isCurrentLoad(token)) return;
+    terminateWorker();
+    startFlow.failLoad(token, text);
+    if (startFlow.getState().view === 'start') updateStartFeedback(kind);
+  };
+  try {
+    if (kind === 'json') {
+      const input = $('#start-json');
+      const file = input?.files?.[0];
+      if (!file) throw new Error('Chọn một báo cáo DiffFox hoặc kết quả CI (.json) trước khi mở.');
+      terminateWorker();
+      token = startFlow.beginLoad('json', file.name || 'json');
+      updateStartFeedback('json');
+      const rawText = await file.text();
+      if (!startFlow.isCurrentLoad(token)) return;
+      const state = startFlow.getState();
+      const validated = validateIncomingJsonPayload(rawText, {
+        activeModel: state.activeModel,
+        activeReview: review,
+        hasActiveSession: state.hasActiveSession,
+        hasSample: state.hasSample,
+      });
+      if (validated.kind === 'evidence') {
+        const blocked = recommendation()
+          .items.filter((f) => f.rule === 'behavior')
+          .map((f) => f.title);
+        attachEvidence(model, review, validated.raw);
+        preserveIssues(review, blocked);
+        save();
+        const committed = startFlow.commitEvidenceAttached(token);
+        if (!committed.committed) return;
+        document.title = formatDocumentTitle('review', model, review?.importMeta);
+        render();
+        message('Đã nhập kết quả CI. Hãy kiểm tra nguồn từng lượt chạy.');
+        return;
+      }
+      const loaded = load(validated.raw, false, { token });
+      if (loaded && review.importMeta?.mode === 'readOnlyHistory') {
+        message('Đã nhập ở chế độ lịch sử chỉ đọc. Hãy kiểm tra giới hạn xác minh.');
+      }
+      return;
+    }
+
+    const paste = kind === 'paste';
+    const title = $('#start-title')?.value.trim() || 'Review thay đổi';
+    const task = $('#start-requirements')?.value || '';
+    const before = paste ? $('#start-before')?.value || '' : Array.from($('#start-before')?.files || []);
+    const after = paste ? $('#start-after')?.value || '' : Array.from($('#start-after')?.files || []);
+    if (paste) {
+      startFlow.setSourceDraft('paste', { title, task, before, after });
+    } else {
+      startFlow.setSourceDraft('folders', { title, task });
+    }
+    if (paste ? !(before.trim() || after.trim()) : !(before.length && after.length))
+      throw new Error('Hãy cung cấp đầy đủ mã nguồn hoặc hai thư mục trước/sau PR.');
+    if (paste && before.length + after.length > 300000)
+      throw new Error('Với tệp lớn hãy dùng lệnh Git CLI hoặc hai thư mục.');
+
+    terminateWorker();
+    token = startFlow.beginLoad(kind, title);
+    if (button) button.disabled = true;
+    updateStartFeedback(kind);
+    const embedded = $('#offline-engine');
+    if (embedded) {
+      const data = Uint8Array.from(atob(embedded.textContent), (c) => c.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([data], { type: 'text/javascript' }));
+      worker = new Worker(url);
+      URL.revokeObjectURL(url);
+    } else worker = new Worker('./analyzer.js');
+    worker.onerror = () => {
+      if (!startFlow.isCurrentLoad(token)) return;
+      fail('Không khởi động được bộ phân tích cục bộ (Worker). Hãy dùng lệnh Git CLI.');
+    };
+    worker.onmessage = ({ data }) => {
+      if (!startFlow.isCurrentLoad(token)) return;
+      try {
+        if (data.error) fail(data.error);
+        else {
+          if (!data.result?.files?.length && !data.result?.metadata?.skipped?.length)
+            throw new Error('Không tìm thấy thay đổi trong tệp JS/TS hỗ trợ.');
+          load(data.result, false, { token });
+        }
+      } catch (e) {
+        fail(e.message);
+      }
+    };
+    worker.postMessage({
+      before,
+      after,
+      paste,
+      metadata: {
+        title,
+        base: 'base',
+        head: 'head',
+        repo: paste ? 'review.tsx' : after[0].webkitRelativePath.split('/')[0],
+        task,
         scope: paste ? 'paste' : 'folders',
       },
     });
@@ -995,9 +1470,61 @@ document.addEventListener('click', async (e) => {
   if (!b) return;
   const { action, val, loc } = b.dataset,
     i = Number(b.dataset.i);
-  const r = rows[panel?.row],
-    n = model.nodes[i];
+  const r = rows?.[panel?.row],
+    n = model?.nodes?.[i];
   switch (action) {
+    case 'start-sample':
+      terminateWorker();
+      startFlow.invalidatePendingLoad();
+      load(initial, true);
+      break;
+    case 'switch-source':
+      openStartScreen();
+      break;
+    case 'cancel-switch':
+      cancelSwitchSource();
+      break;
+    case 'cancel-load':
+      terminateWorker();
+      startFlow.cancelPendingLoad();
+      renderStartScreen();
+      message('Đã hủy thao tác tải. Phiên hiện tại được giữ nguyên.');
+      break;
+    case 'start-tab':
+      terminateWorker();
+      startFlow.selectSourceTab(val);
+      renderStartScreen();
+      break;
+    case 'start-analyze':
+      await runStartAnalysis(val, b);
+      break;
+    case 'unavailable-source':
+      startFlow.inspectUnavailableSource(val);
+      updateStartFeedback();
+      break;
+    case 'dismiss-notice':
+      startFlow.clearNotice();
+      updateStartFeedback();
+      break;
+    case 'retry-start':
+      syncStartDraftFromDom();
+      startFlow.clearError();
+      updateStartFeedback();
+      ($('#start-json') || $('#start-before') || $('#start-title'))?.focus();
+      break;
+    case 'copy-cli':
+      try {
+        await navigator.clipboard.writeText(CLI_COMMAND_SNIPPET);
+        b.textContent = 'Đã sao chép lệnh';
+      } catch {
+        modal(
+          'Sao chép lệnh Git CLI',
+          `<textarea id="cli-copy-draft" aria-label="Lệnh Git CLI" rows="5" readonly>${h(CLI_COMMAND_SNIPPET)}</textarea><p>Nhấn Ctrl hoặc Cmd + C để sao chép.</p>`,
+          btn('dismiss', 'Đóng', '', 'outline'),
+        );
+        $('#cli-copy-draft')?.select();
+      }
+      break;
     case 'fold-proof':
       foldCases = !foldCases;
       refreshAdvice();
@@ -1159,18 +1686,20 @@ document.addEventListener('click', async (e) => {
     }
 
     case 'open':
-      openPR();
+      openStartScreen();
       break;
     case 'open-mode':
-      worker?.terminate();
+      terminateWorker();
       openPR(val);
       break;
     case 'analyze':
       await run(val, b);
       break;
     case 'demo':
-      close();
-      load(initial);
+      terminateWorker();
+      startFlow.invalidatePendingLoad();
+      if (dialog.open) close();
+      load(initial, true);
       break;
     case 'json-out': {
       const renderExportDesc = (withNotes) => {
@@ -1203,7 +1732,8 @@ document.addEventListener('click', async (e) => {
       close();
       break;
     case 'help':
-      help();
+      if (!model) showStartHelp();
+      else help();
       break;
     case 'reset':
       modal(
@@ -1399,7 +1929,15 @@ document.addEventListener('click', async (e) => {
   }
 });
 document.addEventListener('keydown', (e) => {
-  if (dialog.open || e.target.closest('input,textarea,select')) return;
+  if (dialog.open) return;
+  if (startFlow.getState().view === 'start') {
+    if (e.key === 'Escape' && startFlow.getState().hasActiveSession) {
+      e.preventDefault();
+      cancelSwitchSource();
+    }
+    return;
+  }
+  if (e.target.closest('input,textarea,select')) return;
   if (e.key === '/') {
     e.preventDefault();
     search();
@@ -1412,4 +1950,8 @@ document.addEventListener('keydown', (e) => {
     }
   }
 });
-load(initial);
+if (startFlow.getState().view === 'start') {
+  renderStartScreen();
+} else {
+  load(initial);
+}
