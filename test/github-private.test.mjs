@@ -38,7 +38,9 @@ import {
   sessionKeys,
 } from '../src/session.mjs';
 import { redactSecrets, sha256Hex16 } from '../src/shared.mjs';
+import { configureAI, requestLocalApi, setAiLocked } from '../web/ai.js';
 import {
+  scrubPrivateOverlays,
   createPrivateGitHubClient,
   createPrivateSyncBus,
   reconcilePrivateCheckOutcome,
@@ -1250,4 +1252,136 @@ test('PR #45 review 3: 5xx on PR probe or secondary probes never revokes repo/ac
   assert.equal(outExpired.scrubbed, true);
   assert.equal(m.files.length, 0);
   assert.equal(review.notes.length, 0);
+});
+
+test('PR #45 review 4: private session locks AI at configureAI and request point (0 /api/ai requests) while non-private behavior is unchanged', async () => {
+  const { baseUrl, registry, close } = await startTestServer({});
+  const aiRequests = [];
+  const countingFetcher = async (url) => {
+    aiRequests.push(String(url));
+    throw new Error('network_stub');
+  };
+  try {
+    const client = createPrivateGitHubClient({ baseUrl, fetcher: makeLoopbackClientFetcher(baseUrl) });
+    await client.pair({ pairCode: registry.pairCodesByProfile['acct-reviewer-a'] });
+    const loaded = await client.loadPr({ repo: 'acme/billing-private', prNumber: 101 });
+    let modalCalls = 0;
+    const modalSpy = () => {
+      modalCalls += 1;
+    };
+
+    // Entry point: configureAI refuses a private model even if the lock flag was never set.
+    setAiLocked(false);
+    assert.equal(
+      configureAI({ report: loaded.model, task: loaded.model.metadata.task, modal: modalSpy, apply() {}, onRevoke() {} }),
+      false,
+    );
+    assert.equal(modalCalls, 0);
+
+    // Execution point: with the session lock, requestLocalApi never reaches fetch.
+    setAiLocked(true);
+    await assert.rejects(
+      requestLocalApi({ action: 'review' }, undefined, { code: 'x', sameOrigin: true, fetcher: countingFetcher }),
+      (err) => err.code === 'ai_private_session_blocked' && err.providerCalled === false && err.deliveryStatus === 'not_sent',
+    );
+    assert.equal(aiRequests.length, 0);
+
+    // Other sources keep the original path once the lock is released.
+    setAiLocked(false);
+    await assert.rejects(
+      requestLocalApi({ action: 'review' }, undefined, { code: 'x', sameOrigin: true, fetcher: countingFetcher }),
+      (err) => err.code !== 'ai_private_session_blocked',
+    );
+    assert.equal(aiRequests.length, 1);
+    assert.ok(aiRequests[0].endsWith('/api/ai'));
+  } finally {
+    setAiLocked(false);
+    await close();
+  }
+});
+
+test('PR #45 review 4: partial Issue revoke closes/clears open dialog + toast on current tab and signalled tab, keeps PR note, and leaves 0 Issue canary in DOM/Markdown/JSON', async () => {
+  const { baseUrl, registry, close } = await startTestServer({});
+  const makeOverlays = (task) => {
+    const overlays = {
+    dialog: {
+      open: true,
+      onclick: () => {},
+      innerHTML: `<textarea id="task">${task}</textarea>`,
+      close() {
+        this.open = false;
+      },
+    },
+    toast: { textContent: `toast ${task.slice(0, 40)}`, hidden: false },
+    cancelled: false,
+    cancelAi: () => {
+      overlays.cancelled = true;
+    },
+    };
+    return overlays;
+  };
+  try {
+    const fixtureState = registry.fixtureState;
+    const client = createPrivateGitHubClient({ baseUrl, fetcher: makeLoopbackClientFetcher(baseUrl) });
+    await client.pair({ pairCode: registry.pairCodesByProfile['acct-reviewer-a'] });
+    const loaded = await client.loadPr({ repo: 'acme/billing-private', prNumber: 101 });
+    const mTab1 = structuredClone(loaded.model);
+    const mTab2 = structuredClone(loaded.model);
+    const t1 = makeReview(mTab1);
+    const t2 = makeReview(mTab2);
+    // Edit-task dialog marker seeded from the Issue-derived requirement text.
+    const issueMarker = 'ISSUE_88_DIALOG_MARKER';
+    t1.review.task = `${mTab1.metadata.task}\n${issueMarker}`;
+    t2.review.task = `${mTab2.metadata.task}\n${issueMarker}`;
+    const o1 = makeOverlays(t1.review.task);
+    const o2 = makeOverlays(t2.review.task);
+    assert.ok(o1.dialog.innerHTML.includes(issueMarker));
+
+    const hub = createFakeBroadcastHub();
+    const bus1 = createPrivateSyncBus({ channelFactory: () => hub.createChannel() });
+    const bus2 = createPrivateSyncBus({
+      channelFactory: () => hub.createChannel(),
+      onSignal: (sig) => {
+        if (sig.type === 'partial_revoke' && sig.resource === 'issue') {
+          applyPrivatePartialRevocation(mTab2, t2.review, { issues: sig.issueHashes });
+          scrubPrivateOverlays(o2);
+        }
+      },
+    });
+
+    fixtureState.issueStatusOverrides['acme/billing-private#88'] = 403;
+    const checkRes = await client.checkPr({ model: mTab1, trigger: 'action' });
+    const outcome = reconcilePrivateCheckOutcome({
+      client,
+      syncBus: bus1,
+      model: mTab1,
+      review: t1.review,
+      result: checkRes,
+      overlays: o1,
+    });
+    assert.deepEqual(outcome.partialApplied, ['issue_revoked']);
+    bus1.close();
+    bus2.close();
+
+    for (const [m, rev, o] of [[mTab1, t1.review, o1], [mTab2, t2.review, o2]]) {
+      assert.equal(o.dialog.open, false);
+      assert.equal(o.dialog.innerHTML, '');
+      assert.equal(o.dialog.onclick, null);
+      assert.equal(o.toast.textContent, '');
+      assert.equal(o.toast.hidden, true);
+      assert.equal(o.cancelled, true);
+      assert.equal(rev.task.includes(FIXTURE_CANARIES.issue88), false);
+      assert.equal(rev.task.includes('Must reject amounts above 1000 USD.'), false);
+      assert.equal(rev.task.includes(issueMarker), false);
+      const rows = checklist(m, m.metadata.task);
+      const md = markdown(m, rows, { ...rev, shareNotes: true }, 'approve', '', findings(m, { lang: 'en' }), { lang: 'en' });
+      const js = JSON.stringify(portable(m, rev, assess(m, rows, rev, findings(m, { lang: 'en' }), { lang: 'en' }), true));
+      assert.equal(md.includes(FIXTURE_CANARIES.issue88), false);
+      assert.equal(js.includes(FIXTURE_CANARIES.issue88), false);
+      assert.equal(m.files.length, 1);
+      assert.equal(rev.notes[0]?.text, 'RAM note on PR diff line');
+    }
+  } finally {
+    await close();
+  }
 });

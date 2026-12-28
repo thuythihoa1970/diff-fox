@@ -12,7 +12,7 @@ import {
 import { dashboard, showEvidence, evidenceCode } from './evidence.js';
 import { changeTask } from '../src/decisions.mjs';
 import { validateEvidence, requirements, attachEvidence } from '../src/evidence.mjs';
-import { configureAI, cancelAI } from './ai.js';
+import { configureAI, cancelAI, setAiLocked } from './ai.js';
 import { resolveCitationTarget } from './ai-state.js';
 import { replaceAI, importReview } from '../src/ai.mjs';
 import { banner, board } from './advice.js';
@@ -52,6 +52,7 @@ import {
   createPrivateGitHubClient,
   createPrivateSyncBus,
   reconcilePrivateCheckOutcome,
+  scrubPrivateOverlays,
 } from './github-private-client.js';
 import {
   formatLocalGitError,
@@ -291,6 +292,7 @@ function load(input, fixture = input === initial && !!initial.metadata.demo, { t
   lgModalSync = null;
   terminateWorker();
   cancelAI();
+  setAiLocked(isPriv);
   if (dialog.open) {
     dialog.onclick = null;
     dialog.close();
@@ -531,6 +533,10 @@ function startPrivatePeriodicCheck() {
   }, PERIODIC_CHECK_INTERVAL_MS);
 }
 
+function privateOverlays() {
+  return { dialog, toast: $('#toast'), cancelAi: cancelAI };
+}
+
 function handlePrivateCrossTabSignal(sig) {
   if (!isPrivateGitHubModel(model)) return;
   const priv = model?.metadata?.github?.privateBridge || {};
@@ -570,6 +576,7 @@ function handlePrivateCrossTabSignal(sig) {
       ciActions: sig.resource === 'ci_actions',
     };
     applyPrivatePartialRevocation(model, review, partial);
+    scrubPrivateOverlays(privateOverlays());
     refreshRows();
     render();
   }
@@ -683,6 +690,7 @@ async function ensurePrivateGitHubFreshBeforeAction({ trigger = 'action' } = {})
       model,
       review,
       result: res,
+      overlays: privateOverlays(),
     });
     if (outcome.scrubbed) {
       stopPrivatePeriodicCheck();
@@ -1509,7 +1517,7 @@ function render(opts = {}) {
     ${meta.demo ? `<span class="demo">${ico('FlaskConical', 15)} ${h(L('sourceTag.sample'))}</span>` : ''}
     ${renderLangSwitch()}
     ${ib('help', L('start.helpTitle'), 'CircleHelp')}
-    ${btn('ai-review', `<span>${h(L('review.aiReview'))}</span>`, 'Sparkles', 'ai-launch', `aria-label="${h(L('review.aiReview'))}" title="${h(L('review.aiReview'))}"`)}
+    ${isPrivateGitHubModel(model) ? '' : btn('ai-review', `<span>${h(L('review.aiReview'))}</span>`, 'Sparkles', 'ai-launch', `aria-label="${h(L('review.aiReview'))}" title="${h(L('review.aiReview'))}"`)}
     ${btn('switch-source', h(L('review.switchSource')), 'FolderOpen', 'outline openbtn')}</div>
     ${renderIdentityStrip(model, review?.importMeta)}</header>
     <main><section class="intro"><div class="intro-text"><h1>${h(meta.title)}</h1>
@@ -3291,6 +3299,7 @@ document.addEventListener('click', async (e) => {
       break;
     }
     case 'ai-review':
+      if (isPrivateGitHubModel(model)) break;
       configureAI({
         report: model,
         task: review.task,

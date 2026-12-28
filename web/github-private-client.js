@@ -557,6 +557,21 @@ export function createPrivateGitHubClient({
   };
 }
 
+// Close and empty modal/toast overlays so previously rendered content from a revoked source
+// (e.g. an edit-task textarea built from a linked Issue) cannot survive a partial revocation.
+export function scrubPrivateOverlays({ dialog = null, toast = null, cancelAi = null } = {}) {
+  if (typeof cancelAi === 'function') cancelAi();
+  if (dialog) {
+    dialog.onclick = null;
+    if (dialog.open && typeof dialog.close === 'function') dialog.close();
+    dialog.innerHTML = '';
+  }
+  if (toast) {
+    toast.textContent = '';
+    toast.hidden = true;
+  }
+}
+
 // Reconcile a /check outcome strictly preserving repo vs account scope and applying confirmed
 // partial revocations BEFORE handling rateLimit/transientError/lease expiry.
 export function reconcilePrivateCheckOutcome({
@@ -568,6 +583,7 @@ export function reconcilePrivateCheckOutcome({
   result = null,
   err = null,
   nowMs = Date.now(),
+  overlays = null,
 } = {}) {
   const priv = model?.metadata?.github?.privateBridge || {};
   if (result?.superseded) {
@@ -628,6 +644,7 @@ export function reconcilePrivateCheckOutcome({
     const pr = result.partialRevocations;
     const appliedRes = applyPrivatePartialRevocation(model, review, pr);
     partialApplied = appliedRes.applied || [];
+    if (partialApplied.length > 0 && overlays) scrubPrivateOverlays(overlays);
     if (pr.contents) {
       syncBus?.broadcast({ type: 'partial_revoke', resource: 'contents', accountHash: priv.accountHash, repoHash: priv.repoHash });
     }

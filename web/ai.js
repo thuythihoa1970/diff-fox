@@ -6,6 +6,7 @@ import {
   describeBlockReason,
 } from './ai-state.js';
 import { esc as h, ico, btn, $ } from './ui.js';
+import { isPrivateGitHubModel } from '../src/github-private-state.mjs';
 
 const PREF = 'difffox:ai:settings:1';
 let pref;
@@ -43,8 +44,25 @@ export function cancelAI() {
   ctrl = null;
 }
 
+// Private GitHub sessions must never reach /api/ai; this lock is enforced at the request point.
+let aiLocked = false;
+export function setAiLocked(locked) {
+  aiLocked = Boolean(locked);
+  if (aiLocked) cancelAI();
+}
+export const isAiLocked = () => aiLocked;
+
 export async function requestLocalApi(data, signal, opts = {}) {
   const { code = pairing, sameOrigin = same, baseUrl = base, fetcher = fetch } = opts;
+  if (aiLocked) {
+    const err = new Error('AI is disabled for private GitHub sessions.');
+    err.code = 'ai_private_session_blocked';
+    err.deliveryStatus = 'not_sent';
+    err.providerState = 'not_called';
+    err.providerCalled = false;
+    err.localServerRejected = true;
+    throw err;
+  }
   if (!sameOrigin && !code) {
     const err = new Error('Ghép nối với DiffFox cục bộ hoặc chọn cách dùng thủ công.');
     err.code = 'pairing_required';
@@ -410,6 +428,7 @@ export function aiResult(ai, total) {
 }
 
 export function configureAI({ report, task, existing, revokedScope = null, modal, apply, onRevoke }) {
+  if (aiLocked || isPrivateGitHubModel(report)) return false;
   const session = createAiSessionState({
     report,
     task,
