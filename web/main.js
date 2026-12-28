@@ -27,6 +27,14 @@ import {
   loadPublicGitHubPr,
   parseGitHubPrUrl,
 } from '../src/github-pr.mjs';
+import {
+  captureConflictScope,
+  formatConflictSourceLabel,
+  getConflictDecisionOptions,
+  reconcileConflictDecisions,
+  recordConflictDecision,
+  recordConflictNote,
+} from '../src/github-context.mjs';
 import { formatLocationLabel, loadLocale, safeGetStorage, saveLocale, t } from '../src/i18n.mjs';
 import { esc as h, $, ico, btn, ib, basename, getStates, logo } from './ui.js';
 import { draw, bindStage, fit, zoom, getViewport } from './graph.js';
@@ -151,6 +159,9 @@ function newReview() {
     viewed: [],
     summary: '',
     confirm: false,
+    conflictDecisions: {},
+    conflictNotes: {},
+    conflictNoteScopes: {},
     revokedScope: { excludedPaths: [], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
     importMeta: null,
   };
@@ -266,6 +277,10 @@ function formatGhProgressText(info) {
       return L('gh.step.files', { loaded: info.loaded ?? 0, expected: info.expected ?? '?' });
     case 'sources':
       return L('gh.step.sources', { done: info.done ?? 0, total: info.total ?? 0 });
+    case 'context':
+      return L('gh.step.context');
+    case 'ci':
+      return L('gh.step.ci');
     case 'analyze':
       return L('gh.step.analyze');
     case 'reverify':
@@ -639,11 +654,18 @@ function switchLanguage(nextLang) {
   const winY = window.scrollY || 0;
   const fileQuery = $('#file-search')?.value || '';
   const scopeOpen = Boolean($('#gh-scope-details')?.open);
+  const openSideDetails = [...document.querySelectorAll('#side details[data-detail-id][open]')].map(
+    (el) => el.dataset.detailId,
+  );
 
   signals = findings(model, { lang: currentLang });
   document.title = formatDocumentTitle('review', model, review?.importMeta, currentLang);
   render({ viewport: vp, expanded: isExpanded, scopeOpen });
 
+  for (const id of openSideDetails) {
+    const det = document.querySelector(`#side details[data-detail-id="${id}"]`);
+    if (det) det.open = true;
+  }
   if ($('#file-search') && fileQuery) {
     $('#file-search').value = fileQuery;
     $('#file-list').innerHTML = fileList(fileQuery);
@@ -833,6 +855,15 @@ function side() {
     };
   if ($('#file-search'))
     $('#file-search').oninput = (e) => ($('#file-list').innerHTML = fileList(e.target.value));
+  for (const ta of area.querySelectorAll('textarea[data-conflict-key]')) {
+    ta.oninput = (e) => {
+      const ck = e.target.dataset.conflictKey;
+      if (!ck) return;
+      const conflict = (meta?.github?.context?.conflicts || []).find((c) => c.key === ck) || null;
+      recordConflictNote(review, conflict, e.target.value, ck);
+      save();
+    };
+  }
 }
 function rowButton(r) {
   const idx = flowIndex();
@@ -856,12 +887,193 @@ function rowButton(r) {
     }
     </span>${ico('ChevronRight', 16)}</button>`;
 }
+function renderGitHubSideContext() {
+  const gh = meta?.github;
+  if (!gh || (!gh.ci && !gh.context)) return '';
+  const idx = flowIndex();
+  const safeUrl = (raw) => {
+    try {
+      const u = new URL(String(raw || ''));
+      return u.protocol === 'https:' && (u.hostname === 'github.com' || u.hostname === 'api.github.com')
+        ? u.toString()
+        : '';
+    } catch {
+      return '';
+    }
+  };
+  const parts = [];
+
+  // 1. HEAD CI card (immediately visible beside the flow diagram)
+  if (gh.ci) {
+    const ci = gh.ci;
+    const shaShort = String(ci.headSha || meta.headSha || '').slice(0, 8);
+    const totalChecks = (ci.checkRuns?.length || 0) + (ci.statuses?.length || 0);
+    const badgeCls =
+      ci.rollup === 'passed' ? 'is-pass' : ci.rollup === 'failed' || ci.rollup === 'sha_mismatch' ? 'is-fail' : 'is-warn';
+    const anomalyList = (ci.incompleteReasons || []).map((r) => L(`ci.reason.${r}`) || r).join(', ');
+    parts.push(`<section class="gh-side-card gh-ci-card ${badgeCls}" aria-label="${h(L('ci.title'))}">
+      <div class="gh-card-head">
+        <span class="gh-ci-badge ${badgeCls}">${h(L(`ci.rollup.${ci.rollup}`))}</span>
+        <code>${h(shaShort)}</code>
+        <div class="grow"></div>
+        ${btn('retry-github-pr', h(L('ci.retryBtn')), 'RotateCcw', 'outline tiny')}
+      </div>
+      <div class="gh-card-meta">${h(L('ci.countsLine', { passed: ci.counts?.passed ?? 0, failed: ci.counts?.failed ?? 0, pending: ci.counts?.pending ?? 0, skipped: ci.counts?.skipped ?? 0 }))}</div>
+      ${ci.incompleteReasons?.length ? `<p class="gh-inline-warn">${h(L('ci.anomaliesLabel', { list: anomalyList }))}</p>` : ''}
+      ${ci.rerunVerification?.budgetExhausted ? `<p class="gh-inline-warn">${h(L('ci.rerunBudgetWarn', { reason: L(`ci.reason.${ci.rerunVerification.budgetReason}`) || ci.rerunVerification.budgetReason }))}</p>` : ''}
+      ${ci.shaMismatchItems?.length ? `<p class="gh-inline-warn">${h(L('ci.shaMismatchLabel', { count: ci.shaMismatchItems.length }))}</p>` : ''}
+      ${
+        totalChecks > 0
+          ? `<details class="gh-side-details" data-detail-id="ci-list"><summary>${h(L('ci.detailsSummary', { total: totalChecks }))}</summary>
+              <ul class="gh-ci-list">
+                ${(ci.checkRuns || [])
+                  .map((cr) => {
+                    const tags = [
+                      cr.checkSuiteId ? `suite #${cr.checkSuiteId}` : '',
+                      cr.attemptCount > 1
+                        ? L('ci.observedAttempts', { count: cr.attemptCount, plus: cr.attemptTruncated ? '+' : '' })
+                        : '',
+                      cr.rerunUnverified ? `${L('ci.badge.rerunUnverified')} (${L(`ci.reason.${cr.rerunUnverifiedReason}`) || cr.rerunUnverifiedReason})` : '',
+                      cr.orderUncertain ? L('ci.badge.orderUncertain') : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                    return `<li class="gh-ci-item is-${h(cr.state)}"><strong>${h(cr.name)}</strong> <span class="gh-ci-state">${h(cr.state)}</span>${tags ? `<small>${h(tags)}</small>` : ''}</li>`;
+                  })
+                  .join('')}
+                ${(ci.statuses || []).length ? `<li class="gh-ci-note">${h(L('ci.latestPerContextOnly'))}</li>` : ''}
+                ${(ci.statuses || [])
+                  .map((st) => `<li class="gh-ci-item is-${h(st.state)}"><strong>${h(st.context)}</strong> <span class="gh-ci-state">${h(st.state)}</span>${st.description ? `<small>${h(st.description)}</small>` : ''}</li>`)
+                  .join('')}
+              </ul>
+            </details>`
+          : ''
+      }
+    </section>`);
+  }
+
+  // 2. Conflicts & missing evidence card (uses unified reconcileConflictDecisions)
+  if (gh.context) {
+    const ctx = gh.context;
+    const audit = reconcileConflictDecisions(model, review);
+    const badIssues = (ctx.issues || []).filter((i) => i.status !== 'ok' && i.status !== 'pull_request_ref');
+    const hasMissingOrConflicts =
+      ctx.missingIssue || badIssues.length > 0 || (ctx.cappedRefs?.length || 0) > 0 || audit.entries.length > 0;
+
+    if (hasMissingOrConflicts) {
+      parts.push(`<section class="gh-side-card gh-conflict-card" aria-label="${h(L('ctx.conflictsTitle'))}">
+        <div class="gh-card-head"><strong>${h(L('ctx.conflictsTitle'))}</strong></div>
+        ${ctx.missingIssue ? `<p class="gh-inline-warn">${h(L('issue.missingLabel'))}</p>` : ''}
+        ${badIssues.map((i) => `<p class="gh-inline-warn"><strong>${h(i.displayRef)}</strong> (${h(i.key)}): ${h(L(`issue.status.${i.status}`) || i.status)}</p>`).join('')}
+        ${ctx.cappedRefs?.length ? `<p class="gh-inline-warn">${h(L('ctx.cappedHint', { count: ctx.cappedRefs.length, refs: ctx.cappedRefs.map((r) => r.displayRef).join(', ') }))}</p>` : ''}
+        ${audit.entries
+          .map((entry) => {
+            const c = entry.conflict;
+            const left = c?.left || entry.saved?.left;
+            const right = c?.right || entry.saved?.right;
+            const subject = c?.displaySubject || entry.saved?.displaySubject || entry.saved?.subject || entry.key;
+            const firstNodeId = (c?.matchedNodeIds || []).find((nid) => nodes.has(nid) && !idx.isNodeExcluded(byId(nid)));
+            const isStale = entry.status.startsWith('stale_');
+            const leftHref = safeUrl(left?.url);
+            const rightHref = safeUrl(right?.url);
+            const noteVal = entry.note || '';
+            return `<article class="gh-conflict-item status-${h(entry.status)}">
+              <div class="gh-conflict-head">
+                <span class="tag-conflict">${h(L('conflict.badge'))}</span>
+                <span class="tag-status status-${h(entry.status)}">${h(L(`conflict.status.${entry.status}`))}</span>
+                <code>${h(subject)}</code>
+              </div>
+              ${isStale ? `<p class="gh-inline-warn">${h(L('conflict.staleHint'))} ${entry.affectedRefs?.length ? `(${h(entry.affectedRefs.join(', '))})` : ''}</p>` : ''}
+              <div class="gh-quote-pair">
+                ${left ? `<div class="gh-quote-box"><b>${leftHref ? `<a href="${h(leftHref)}" target="_blank" rel="noopener noreferrer">${h(formatConflictSourceLabel(left))}</a>` : h(formatConflictSourceLabel(left))}</b><q>${h(left.quote)}</q></div>` : ''}
+                ${right ? `<div class="gh-quote-box"><b>${rightHref ? `<a href="${h(rightHref)}" target="_blank" rel="noopener noreferrer">${h(formatConflictSourceLabel(right))}</a>` : h(formatConflictSourceLabel(right))}</b><q>${h(right.quote)}</q></div>` : ''}
+              </div>
+              <div class="row wrap gh-conflict-actions">
+                ${firstNodeId ? btn('jump-context-code', h(L('ctx.viewCode')), 'CodeXml', 'outline tiny', `data-node-id="${h(firstNodeId)}"`) : ''}
+                ${c
+                  ? getConflictDecisionOptions(c)
+                      .map((opt) => {
+                        const label =
+                          opt.decision === 'follow_source'
+                            ? L('conflict.decision.follow_source', { source: opt.sourceLabel })
+                            : L(`conflict.decision.${opt.decision}`);
+                        const isActive =
+                          entry.status === 'valid' &&
+                          (opt.decision === 'follow_source'
+                            ? entry.chosenRef === opt.chosenRef
+                            : entry.saved?.decision === opt.decision);
+                        const extra =
+                          `data-conflict-key="${h(entry.key)}" data-val="${opt.decision}"` +
+                          (opt.chosenRef ? ` data-chosen-ref="${h(opt.chosenRef)}"` : '');
+                        return btn('conflict-decide', h(label), '', isActive ? 'active tiny' : 'outline tiny', extra);
+                      })
+                      .join('')
+                  : btn('conflict-ack-obsolete', h(L('ctx.dismissObsolete')), 'Check', 'outline tiny', `data-conflict-key="${h(entry.key)}"`)}
+              </div>
+              <label class="gh-conflict-note">${h(L('ctx.decisionNoteLabel'))}
+                <textarea rows="2" data-conflict-key="${h(entry.key)}" data-conflict-subject="${h(subject)}" placeholder="${h(L('ctx.decisionNotePlaceholder'))}">${h(noteVal)}</textarea>
+              </label>
+            </article>`;
+          })
+          .join('')}
+      </section>`);
+    }
+
+    // 3. Requirements with verifiable provenance & unmentioned changed code
+    const reqs = ctx.requirements || [];
+    const unm = ctx.unmentionedChanges || [];
+    if (reqs.length > 0 || unm.length > 0 || ctx.untrustedWarnings?.length) {
+      parts.push(`<section class="gh-side-card gh-req-card" aria-label="${h(L('ctx.title'))}">
+        <div class="gh-card-head"><strong>${h(L('ctx.title'))}</strong></div>
+        ${ctx.untrustedWarnings?.length ? `<p class="gh-inline-warn">${h(L('ctx.untrustedWarn', { flags: ctx.untrustedWarnings.join(', ') }))}</p>` : ''}
+        <ul class="gh-req-list">
+          ${reqs
+            .map((req) => {
+              const isExplicit = req.origin === 'explicit';
+              const srcHref = safeUrl(req.source?.url);
+              const firstNodeId = (req.matchedNodeIds || []).find((nid) => nodes.has(nid) && !idx.isNodeExcluded(byId(nid)));
+              const label = isExplicit ? L('req.explicit') : L('req.inferred');
+              return `<li class="gh-req-item ${isExplicit ? 'is-explicit' : 'is-inferred'}">
+                <div class="gh-req-top">
+                  <span class="${isExplicit ? 'tag-explicit' : 'tag-inferred'}">${h(label)}</span>
+                  <span>${h(req.text)}</span>
+                </div>
+                <div class="gh-req-meta">
+                  ${srcHref ? `<a href="${h(srcHref)}" target="_blank" rel="noopener noreferrer">${h(req.source?.displayRef || req.source?.ref || '')}</a>` : h(req.source?.displayRef || '')}
+                  ${req.checkedInSource ? `<small>(${h(L('ctx.checkedInfo'))})</small>` : ''}
+                  ${firstNodeId ? btn('jump-context-code', h(L('ctx.viewCode')), 'CodeXml', 'link tiny', `data-node-id="${h(firstNodeId)}"`) : ''}
+                </div>
+                <details class="gh-side-details" data-detail-id="req-${h(req.id)}"><summary>${h(L('ctx.viewQuote'))}</summary><q>${h(req.quote)}</q></details>
+              </li>`;
+            })
+            .join('')}
+        </ul>
+        ${
+          unm.length
+            ? `<div class="gh-unmentioned"><b>${h(L('ctx.unmentionedTitle'))} (${unm.length})</b><ul>
+                ${unm
+                  .map((item) => {
+                    const excluded = idx.isNodeExcluded(item.nodeId) || idx.isPathExcluded(item.path);
+                    const locLabel = excluded ? L('common.maskedPath') : formatLocationLabel(item.location, currentLang);
+                    return `<li><span class="tag-inferred">${h(L('req.inferred'))}</span> ${excluded ? h(L('common.masked')) : btn('jump-context-code', h(`${item.name} · ${locLabel}`), 'CodeXml', 'link tiny', `data-node-id="${h(item.nodeId)}"`)}</li>`;
+                  })
+                  .join('')}
+              </ul></div>`
+            : ''
+        }
+      </section>`);
+    }
+  }
+
+  return parts.length ? `<div class="gh-side-stack">${parts.join('')}</div>` : '';
+}
+
 function checks() {
   const idx = flowIndex();
   const tasks = taskRows(),
     risks = rows.filter((r) => r.kind === 'impact');
   const tests = model.impacts.filter((i) => i.test);
-  return `<section class="group"><div class="group-head"><span class="purple">${ico('Target', 19)}</span>
+  return `${renderGitHubSideContext()}<section class="group"><div class="group-head"><span class="purple">${ico('Target', 19)}</span>
     <h3>${h(L('review.taskReqs'))}</h3><span class="num">${tasks.length}</span><div class="grow"></div>${ib('edit', L('review.editReqs'), 'Pencil')}</div>
     ${tasks.length ? tasks.map(rowButton).join('') : btn('edit', h(L('review.addTaskReqs')), 'Plus', 'outline wide')}</section>
     <section class="group"><div class="group-head"><span class="orange">${ico('Network', 19)}</span>
@@ -1862,6 +2074,83 @@ document.addEventListener('click', async (e) => {
     case 'reload-github-pr':
       await runStartAnalysis('github_pr', b);
       break;
+    case 'retry-github-pr': {
+      const prUrl = meta?.github?.url;
+      if (!prUrl) break;
+      abortActiveFetch();
+      const controller = new AbortController();
+      activeFetchAbort = controller;
+      const tok = startFlow.beginLoad('github_pr', `${meta.repo} #${meta.pr}`);
+      b.disabled = true;
+      try {
+        const res = await loadPublicGitHubPr(prUrl, {
+          fetcher: globalThis.fetch.bind(globalThis),
+          signal: controller.signal,
+          runAnalyze: (prepared) => runWorkerWithEntries(prepared, tok, controller.signal),
+        });
+        if (!startFlow.isCurrentLoad(tok) || controller.signal.aborted) break;
+        load(res.model, false, { token: tok });
+      } catch (err) {
+        if (!controller.signal.aborted && err?.code !== 'aborted') {
+          startFlow.invalidatePendingLoad();
+          message(formatGitHubPrError(err instanceof GitHubPrError ? err : { code: 'unknown' }, currentLang));
+        }
+      } finally {
+        if (activeFetchAbort === controller) activeFetchAbort = null;
+        if (b.isConnected) b.disabled = false;
+      }
+      break;
+    }
+    case 'conflict-decide': {
+      const ck = b.dataset.conflictKey;
+      const conflict = (meta?.github?.context?.conflicts || []).find((c) => c.key === ck);
+      if (!conflict) break;
+      review.conflictDecisions ??= {};
+      review.conflictNotes ??= {};
+      review.conflictNoteScopes ??= {};
+      const prevDecision = review.conflictDecisions[ck] || null;
+      const prevDraftScope = review.conflictNoteScopes[ck] || null;
+      const existingNote = review.conflictNotes[ck] ?? prevDecision?.note ?? '';
+      try {
+        const saved = recordConflictDecision(model, conflict, val, existingNote, {
+          chosenRef: b.dataset.chosenRef || null,
+          priorScopes: [prevDecision, prevDraftScope],
+          inheritedNote: Boolean(String(existingNote).trim()),
+        });
+        review.conflictDecisions[ck] = saved;
+        review.conflictNotes[ck] = existingNote;
+        review.conflictNoteScopes[ck] = captureConflictScope(saved);
+      } catch (err) {
+        message(err?.message || 'Invalid conflict decision');
+        break;
+      }
+      review.confirm = false;
+      save();
+      const scrollBox = $('#side > .scroll');
+      const prevScroll = scrollBox?.scrollTop || 0;
+      side();
+      if ($('#side > .scroll')) $('#side > .scroll').scrollTop = prevScroll;
+      break;
+    }
+    case 'conflict-ack-obsolete': {
+      const ck = b.dataset.conflictKey;
+      if (ck && (review.conflictDecisions?.[ck] || review.conflictNotes?.[ck] || review.conflictNoteScopes?.[ck])) {
+        if (review.conflictDecisions) delete review.conflictDecisions[ck];
+        if (review.conflictNotes) delete review.conflictNotes[ck];
+        if (review.conflictNoteScopes) delete review.conflictNoteScopes[ck];
+        review.confirm = false;
+        save();
+        side();
+      }
+      break;
+    }
+    case 'jump-context-code': {
+      const nodeId = b.dataset.nodeId;
+      if (nodeId && nodes.has(nodeId)) {
+        inspect({ node: nodeId, view: 'diff' });
+      }
+      break;
+    }
     case 'unavailable-source':
       startFlow.inspectUnavailableSource(val);
       updateStartFeedback();

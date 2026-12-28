@@ -2,10 +2,20 @@
 // Never sends Authorization, cookies, or credentials. Fails closed on missing merge-base
 // or failed post-analysis snapshot re-verification (T5).
 import { analyze } from './analyze.mjs';
+import { fetchPublicGitHubCi } from './github-ci.mjs';
+import {
+  attachCodeLinksToContext,
+  buildGitHubContext,
+  extractLinkedIssueRefs,
+  fetchLinkedIssues,
+  MAX_BODY_BYTES,
+  MAX_TITLE_CHARS,
+  sanitizeUntrustedText,
+} from './github-context.mjs';
 import { formatGitHubScopeLine, isGitHubScopeIncomplete, t, normalizeLocale } from './i18n.mjs';
 export { formatGitHubScopeLine, isGitHubScopeIncomplete };
 import { includeFile, MAX_FILE, MAX_BYTES } from './input.mjs';
-import { ignored, normalizeRelativePath } from './shared.mjs';
+import { ignored, normalizeRelativePath, sha256Hex16 } from './shared.mjs';
 
 export const MAX_PR_FILES_PAGES = 30;
 export const DEFAULT_MAX_SOURCE_FILES = 150;
@@ -143,6 +153,10 @@ export function describeGitHubPrFetchPlan(parsed, lang = 'en') {
       `GET https://api.github.com/repos/${parsed.fullRepo}/compare/{baseSha}...{headSha}`,
       `GET https://api.github.com/repos/${parsed.fullRepo}/pulls/${parsed.prNumber}/files?per_page=100`,
       `GET https://raw.githubusercontent.com/{repo}/{sha}/{path} (JS/TS only, pinned SHA)`,
+      `GET https://api.github.com/repos/{owner}/{repo}/issues/{k} (allowlist from PR title/body, max 5)`,
+      `GET https://api.github.com/repos/${parsed.fullRepo}/commits/{headSha}/check-runs?filter=all&per_page=100 (max 10 pages)`,
+      `GET https://api.github.com/repos/${parsed.fullRepo}/commits/{headSha}/status?per_page=100 (max 10 pages)`,
+      `GET https://api.github.com/repos/${parsed.fullRepo}/actions/runs/{runId}/jobs?filter=all&per_page=100 (only for duplicate job rerun proof, max 3 runs / 10 pages)`,
       `GET https://api.github.com/repos/${parsed.fullRepo}/pulls/${parsed.prNumber} (T5 re-verify after analysis)`,
     ],
     notes: [
@@ -296,8 +310,21 @@ async function detectRateLimit(response, req) {
   return null;
 }
 
+function updateRateLimitState(rateLimit, response) {
+  if (!rateLimit || typeof rateLimit !== 'object' || !response) return;
+  const rem = headerGet(response, 'x-ratelimit-remaining');
+  if (rem !== null && rem !== '') {
+    const parsed = Number(rem);
+    if (Number.isFinite(parsed) && parsed >= 0) rateLimit.remaining = parsed;
+  }
+  const reset = headerGet(response, 'x-ratelimit-reset');
+  if (reset !== null && reset !== '') {
+    rateLimit.resetAt = reset;
+  }
+}
+
 // Keep timeout timer and caller AbortSignal listener alive through headers AND full body read.
-async function withRequest(fetcher, url, { isApi = false, signal, timeoutMs = DEFAULT_TIMEOUT_MS } = {}, handler) {
+async function withRequest(fetcher, url, { isApi = false, signal, timeoutMs = DEFAULT_TIMEOUT_MS, rateLimit = null } = {}, handler) {
   if (signal?.aborted) throw new GitHubPrError('aborted');
   const req = createRequestSignal(signal, timeoutMs);
   const init = {
@@ -318,6 +345,7 @@ async function withRequest(fetcher, url, { isApi = false, signal, timeoutMs = DE
       cancelBodyQuietly(response);
       throw new GitHubPrError('timeout');
     }
+    if (isApi) updateRateLimitState(rateLimit, response);
     return await handler(response, req);
   } catch (err) {
     cancelBodyQuietly(response);
@@ -375,8 +403,18 @@ function normalizePrMetadata(pr) {
       : isFork && headOwner
         ? `${headOwner}:${headRef}`
         : headRef;
+  const titleSan = sanitizeUntrustedText(typeof pr?.title === 'string' ? pr.title : '', {
+    maxChars: MAX_TITLE_CHARS,
+    singleLine: true,
+  });
+  const bodySan = sanitizeUntrustedText(typeof pr?.body === 'string' ? pr.body : '', {
+    maxBytes: MAX_BODY_BYTES,
+  });
   return {
-    title: typeof pr?.title === 'string' && pr.title.trim() ? pr.title.trim() : '',
+    title: titleSan.text,
+    body: bodySan.text,
+    bodyTruncated: bodySan.truncated || titleSan.truncated,
+    untrustedWarnings: [...new Set([...titleSan.warnings, ...bodySan.warnings])],
     baseSha,
     headSha,
     baseRef,
@@ -392,10 +430,10 @@ function normalizePrMetadata(pr) {
   };
 }
 
-async function fetchPrJson(parsed, { fetcher, signal, timeoutMs, isReverify = false }) {
+async function fetchPrJson(parsed, { fetcher, signal, timeoutMs, rateLimit = null, isReverify = false }) {
   const url = `https://api.github.com/repos/${parsed.fullRepo}/pulls/${parsed.prNumber}`;
   try {
-    return await withRequest(fetcher, url, { isApi: true, signal, timeoutMs }, async (response, req) => {
+    return await withRequest(fetcher, url, { isApi: true, signal, timeoutMs, rateLimit }, async (response, req) => {
       const limited = await detectRateLimit(response, req);
       if (limited) throw new GitHubPrError('rate_limited', limited);
       if (response.status === 404 || response.status === 403) {
@@ -424,14 +462,14 @@ async function fetchPrJson(parsed, { fetcher, signal, timeoutMs, isReverify = fa
   }
 }
 
-async function resolveMergeBase(parsed, snapshot0, { fetcher, signal, timeoutMs }) {
+async function resolveMergeBase(parsed, snapshot0, { fetcher, signal, timeoutMs, rateLimit = null }) {
   const candidates = [`${snapshot0.baseSha}...${snapshot0.headSha}`];
   if (snapshot0.isFork && snapshot0.headOwner) {
     candidates.push(`${snapshot0.baseSha}...${snapshot0.headOwner}:${snapshot0.headSha}`);
   }
   for (let i = 0; i < candidates.length; i++) {
     const url = `https://api.github.com/repos/${parsed.fullRepo}/compare/${candidates[i]}`;
-    const result = await withRequest(fetcher, url, { isApi: true, signal, timeoutMs }, async (response, req) => {
+    const result = await withRequest(fetcher, url, { isApi: true, signal, timeoutMs, rateLimit }, async (response, req) => {
       const limited = await detectRateLimit(response, req);
       if (limited) throw new GitHubPrError('rate_limited', limited);
       if (response.status === 404 && i + 1 < candidates.length) {
@@ -467,7 +505,7 @@ async function resolveMergeBase(parsed, snapshot0, { fetcher, signal, timeoutMs 
   throw new GitHubPrError('merge_base_unavailable');
 }
 
-async function fetchPaginatedFiles(parsed, expectedChangedFiles, { fetcher, signal, timeoutMs, onProgress }) {
+async function fetchPaginatedFiles(parsed, expectedChangedFiles, { fetcher, signal, timeoutMs, rateLimit = null, onProgress }) {
   const uniqueByPath = new Map();
   const duplicatePaths = [];
   let rawRowCount = 0;
@@ -477,7 +515,7 @@ async function fetchPaginatedFiles(parsed, expectedChangedFiles, { fetcher, sign
 
   while (nextUrl && pages < MAX_PR_FILES_PAGES) {
     pages += 1;
-    const pageInfo = await withRequest(fetcher, nextUrl, { isApi: true, signal, timeoutMs }, async (response, req) => {
+    const pageInfo = await withRequest(fetcher, nextUrl, { isApi: true, signal, timeoutMs, rateLimit }, async (response, req) => {
       const limited = await detectRateLimit(response, req);
       if (limited) throw new GitHubPrError('rate_limited', limited);
       if (!response.ok) {
@@ -688,14 +726,15 @@ export async function loadPublicGitHubPr(
   }
 
   // T0: Read PR metadata.
+  const rateLimit = { remaining: null, resetAt: null };
   onProgress?.({ stage: 'metadata', target: `${parsed.fullRepo} #${parsed.prNumber}` });
-  const snapshot0 = await fetchPrJson(parsed, { fetcher, signal, timeoutMs });
+  const snapshot0 = await fetchPrJson(parsed, { fetcher, signal, timeoutMs, rateLimit });
   const baseRepo = snapshot0.baseRepoFullName || parsed.fullRepo;
   const headRepo = snapshot0.headRepoFullName || '';
 
   // T1: Resolve exact merge-base commit matching GitHub 3-dot PR diff.
   onProgress?.({ stage: 'merge_base', target: `${parsed.fullRepo} #${parsed.prNumber}` });
-  const mergeInfo = await resolveMergeBase(parsed, snapshot0, { fetcher, signal, timeoutMs });
+  const mergeInfo = await resolveMergeBase(parsed, snapshot0, { fetcher, signal, timeoutMs, rateLimit });
 
   // T2: Paginate changed files and reconcile unique paths against changed_files.
   onProgress?.({ stage: 'files', loaded: 0, expected: snapshot0.changedFiles });
@@ -703,6 +742,7 @@ export async function loadPublicGitHubPr(
     fetcher,
     signal,
     timeoutMs,
+    rateLimit,
     onProgress,
   });
   if (snapshot0.changedFiles === 0 && fileAudit.uniqueFileCount === 0) {
@@ -857,6 +897,47 @@ export async function loadPublicGitHubPr(
     });
   }
 
+  // T3b: Auto-fetch allowlisted linked Issues (max 5) and public HEAD CI (preserving quota for T5).
+  let context = null;
+  let ci = null;
+  try {
+    onProgress?.({ stage: 'context', target: `${parsed.fullRepo} #${parsed.prNumber}` });
+    const linkResult = extractLinkedIssueRefs(snapshot0.title, snapshot0.body, baseRepo);
+    const issues = await fetchLinkedIssues(linkResult.refs, {
+      fetcher,
+      signal,
+      timeoutMs,
+      rateLimit,
+      minReserve: 1,
+    });
+    const prSource = {
+      ref: `pr:${baseRepo.toLowerCase()}#${parsed.prNumber}`,
+      displayRef: `PR #${parsed.prNumber}`,
+      kind: 'pr',
+      url: parsed.canonicalUrl,
+      title: snapshot0.title || `PR #${parsed.prNumber}`,
+      body: snapshot0.body || '',
+      bodyTruncated: Boolean(snapshot0.bodyTruncated),
+      untrustedWarnings: [...(snapshot0.untrustedWarnings || [])],
+      sourceBodyHash: sha256Hex16(`${snapshot0.title || ''}\n${snapshot0.body || ''}`),
+      status: 'ok',
+    };
+    context = buildGitHubContext({ baseRepo, prSource, linkResult, issues });
+
+    onProgress?.({ stage: 'ci', target: `${parsed.fullRepo} #${parsed.prNumber}` });
+    ci = await fetchPublicGitHubCi(baseRepo, snapshot0.headSha, {
+      fetcher,
+      signal,
+      timeoutMs,
+      rateLimit,
+    });
+  } catch (err) {
+    if (signal?.aborted || err?.code === 'aborted' || err?.name === 'AbortError') {
+      throw new GitHubPrError('aborted');
+    }
+    throw err;
+  }
+
   const githubMeta = {
     provider: 'github_public',
     owner: parsed.owner,
@@ -887,6 +968,8 @@ export async function loadPublicGitHubPr(
     incompleteScope: true,
     incompleteReasons: ['not_reverified'],
     coverage: { analyzed, skipped, unverified },
+    context,
+    ci,
   };
   githubMeta.incompleteReasons = buildGitHubIncompleteReasons(githubMeta);
 
@@ -898,7 +981,7 @@ export async function loadPublicGitHubPr(
     head: snapshot0.isFork ? snapshot0.headLabel : snapshot0.headRef,
     baseSha: mergeInfo.mergeBaseSha,
     headSha: snapshot0.headSha,
-    task: '',
+    task: context?.autoTaskText || '',
     skipped: skippedPaths,
     scope: 'github_public',
     github: githubMeta,
@@ -918,6 +1001,9 @@ export async function loadPublicGitHubPr(
     throw new GitHubPrError('worker_error', { reason: err?.message || 'analyze failed' });
   }
   if (signal?.aborted) throw new GitHubPrError('aborted');
+
+  // Attach inferred code links & unmentioned production node alerts after T4 AST analysis.
+  attachCodeLinksToContext(model);
 
   // T5: Re-verify PR snapshot AFTER analysis finishes, immediately before returning to commit.
   onProgress?.({ stage: 'reverify', target: `${parsed.fullRepo} #${parsed.prNumber}` });

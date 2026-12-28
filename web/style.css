@@ -2962,3 +2962,199 @@ main {
 .gh-scope-group code {
   font-size: 0.77rem;
 }
+
+/* DF-604: HEAD CI, conflict, and provenance cards inside #side (grayscale-safe) */
+.gh-side-stack {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px 4px;
+}
+.gh-side-card {
+  border: 1.5px solid #cfd5e3;
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #fbfcfe;
+  display: grid;
+  gap: 6px;
+  font-size: 0.82rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.gh-ci-card.is-pass {
+  border-color: #202336;
+  background: #edf9f4;
+}
+.gh-ci-card.is-fail {
+  border: 2px solid #9f2938;
+  background: #fff3f4;
+}
+.gh-ci-card.is-warn {
+  border: 2px dashed #202336;
+  background: #fff7ed;
+}
+.gh-conflict-card {
+  border: 2px solid #202336;
+  background: #fffaf5;
+}
+.gh-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.gh-card-meta {
+  font-size: 0.79rem;
+  color: #363e54;
+}
+.gh-ci-badge,
+.tag-explicit,
+.tag-inferred,
+.tag-conflict,
+.tag-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex: none;
+}
+.gh-ci-badge.is-pass,
+.tag-explicit {
+  border: 1.5px solid #202336;
+  background: #202336;
+  color: #ffffff;
+}
+.gh-ci-badge.is-fail,
+.tag-conflict {
+  border: 1.5px solid #6d1925;
+  background: #6d1925;
+  color: #ffffff;
+}
+.gh-ci-badge.is-warn,
+.tag-inferred {
+  border: 1.5px dashed #202336;
+  background: #ffffff;
+  color: #202336;
+}
+.tag-status {
+  border: 1px solid #202336;
+  background: #ffffff;
+  color: #202336;
+}
+.tag-status.status-valid {
+  background: #edf9f4;
+}
+.tag-status.status-unresolved,
+.tag-status.status-stale_source_changed,
+.tag-status.status-stale_link_changed,
+.tag-status.status-stale_source_unverifiable {
+  border-style: dashed;
+  background: #fff3f4;
+  color: #6d1925;
+}
+.gh-inline-warn {
+  margin: 0;
+  color: #6d1925;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+.gh-side-details summary {
+  cursor: pointer;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #2d354a;
+}
+.gh-ci-list,
+.gh-req-list,
+.gh-unmentioned ul {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 5px;
+}
+.gh-ci-item {
+  display: grid;
+  gap: 2px;
+  font-size: 0.78rem;
+}
+.gh-ci-state {
+  font-weight: 700;
+  text-transform: uppercase;
+  font-size: 0.69rem;
+}
+.gh-ci-note {
+  font-size: 0.74rem;
+  font-style: italic;
+  color: #4a5368;
+  list-style: none;
+  margin-left: -16px;
+}
+.gh-conflict-item {
+  border: 1px solid #d7dce8;
+  border-radius: 8px;
+  padding: 8px;
+  background: #ffffff;
+  display: grid;
+  gap: 6px;
+}
+.gh-conflict-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.gh-quote-pair {
+  display: grid;
+  gap: 5px;
+}
+.gh-quote-box {
+  border-left: 3px solid #202336;
+  padding: 4px 8px;
+  background: #f6f7fb;
+  display: grid;
+  gap: 2px;
+  font-size: 0.77rem;
+}
+.gh-quote-box q {
+  color: #2d354a;
+}
+.gh-conflict-actions {
+  gap: 5px;
+}
+.gh-conflict-actions .btn.active {
+  background: #202336;
+  color: #ffffff;
+  border-color: #202336;
+}
+.gh-conflict-note {
+  display: grid;
+  gap: 3px;
+  font-size: 0.75rem;
+  color: #363e54;
+}
+.gh-conflict-note textarea {
+  width: 100%;
+  border: 1px solid #cfd5e3;
+  border-radius: 6px;
+  padding: 5px 7px;
+  font-size: 0.78rem;
+}
+.gh-req-item {
+  display: grid;
+  gap: 3px;
+  font-size: 0.79rem;
+}
+.gh-req-top,
+.gh-req-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.gh-unmentioned {
+  border-top: 1px solid #e1e4ec;
+  padding-top: 6px;
+  font-size: 0.78rem;
+}

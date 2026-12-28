@@ -120,7 +120,12 @@ test('AC-1 & AC-3: parseGitHubPrUrl validates strictly offline with zero network
     assert.equal(parsed.canonicalUrl, `https://github.com/${parsed.fullRepo}/pull/${parsed.prNumber}`);
     const plan = describeGitHubPrFetchPlan(parsed, 'en');
     assert.match(plan.summaryLine, new RegExp(parsed.fullRepo));
-    assert.equal(plan.endpoints.length, 5);
+    assert.equal(plan.endpoints.length, 9);
+    assert.ok(plan.endpoints.some((e) => e.includes('/issues/{k}')));
+    assert.ok(plan.endpoints.some((e) => e.includes('/check-runs?filter=all')));
+    assert.ok(plan.endpoints.some((e) => e.includes('/status?per_page=100')));
+    assert.ok(plan.endpoints.some((e) => e.includes('/actions/runs/{runId}/jobs?filter=all')));
+    assert.ok(plan.endpoints.at(-1).includes('T5 re-verify'));
   }
 
   const invalid = [
