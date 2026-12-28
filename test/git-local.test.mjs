@@ -1165,3 +1165,110 @@ test('AC-3: git check-attr handles quoted paths with spaces, [attr] macros, and 
   }
   assert.equal(existsSync(marker), false, 'filter trap must NEVER execute in any attribute edge case');
 });
+
+test('AC-3: index-only .gitattributes fallback is validated via cat-file --batch-check + check-attr without running filters', async (t) => {
+  const root = makeTempDir('difffox-attr-idx-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const marker = join(root, 'filter-ran.txt');
+
+  // 1. Repo with index-only .gitattributes containing filter=trap eol=lf (absent on disk, no .git/info/attributes).
+  const repoDir = join(root, 'repo');
+  mkdirSync(join(repoDir, 'src'), { recursive: true });
+  const git = initRepo(repoDir);
+  writeFileSync(join(repoDir, '.gitattributes'), '*.ts filter=trap eol=lf\n');
+  writeFileSync(join(repoDir, 'src/a.ts'), 'export function price() { return 10; }\n');
+  commitAll(git, 'base');
+
+  // Configure filter trap AFTER commit so git add/commit never invoke it.
+  git('config', 'filter.trap.clean', `sh -c "echo RAN > '${marker}'; cat"`);
+  git('config', 'filter.trap.process', `sh -c "echo RAN > '${marker}'; cat"`);
+  git('config', 'filter.trap.required', 'true');
+
+  // Remove working-tree .gitattributes ONLY (remains in index!) and edit src/a.ts.
+  rmSync(join(repoDir, '.gitattributes'));
+  writeFileSync(join(repoDir, 'src/a.ts'), 'export function price() { return 20; }\n');
+
+  const bridge = await startBridge({ repos: [repoDir] });
+  t.after(bridge.close);
+  const st = await fetchLocalGitStatus(bridge.clientOpts());
+  const repoId = st.repos[0].repoId;
+
+  for (const mode of ['working', 'unstaged']) {
+    const model = (await loadLocalGitSession({ repoId, scopeMode: mode }, bridge.clientOpts())).model;
+    assert.ok(
+      model.metadata.localGit.coverage.unverified.some(
+        (u) => u.path === 'src/a.ts' && u.reason === 'content_conversion_unverified_raw_bytes',
+      ),
+      `${mode}: expected content_conversion_unverified_raw_bytes from index .gitattributes`,
+    );
+    assert.equal(model.metadata.localGit.rawByteComparison.active, true);
+    assert.ok(model.metadata.localGit.rawByteComparison.rulesDetected.includes('filter=trap'));
+    assert.ok(model.metadata.localGit.rawByteComparison.rulesDetected.includes('eol=lf'));
+    assert.equal(isLocalGitScopeIncomplete(model), true);
+    assert.match(formatLocalGitScopeLine(model.metadata.localGit, 'en'), /1 unverified/);
+    const r = makeReadyReview(model, '[REQ-01] Price [price]');
+    assert.equal(canApprove(model, r.rows, r.review), false);
+    const md = markdown(model, r.rows, r.review, 'approve', '', findings(model, { lang: 'en' }), { lang: 'en' });
+    assert.match(md, /## Comment/);
+    assert.match(md, /RAW-BYTE COMPARISON/);
+    assert.match(md, /filter=trap/);
+    const json = portable(model, r.review, assess(model, r.rows, r.review), true);
+    assert.equal(json.metadata.localGit.incompleteScope, true);
+    assert.equal(existsSync(marker), false, `${mode}: filter trap must NEVER execute`);
+  }
+
+  // 2. Post-open fallback: put benign .gitattributes on disk, open ready session, then delete disk file so Git falls back to index.
+  writeFileSync(join(repoDir, '.gitattributes'), '# benign override\n');
+  const readyModel = (await loadLocalGitSession({ repoId, scopeMode: 'working' }, bridge.clientOpts())).model;
+  const rReady = makeReadyReview(readyModel, '[REQ-01] Price [price]');
+  // Acknowledge skipped non-source .gitattributes so the session reaches `ready` before fallback drift.
+  rReady.review.outside = true;
+  assert.equal(canApprove(readyModel, rReady.rows, rReady.review), true);
+
+  rmSync(join(repoDir, '.gitattributes'));
+  const check = await verifyLocalGitSessionFreshness(readyModel, rReady.review, bridge.clientOpts());
+  assert.equal(check.verified, false);
+  assert.equal(check.status, 'source_changed');
+  assert.ok(check.changedParts.includes('conversion_rules'), `Expected conversion_rules in ${check.changedParts}`);
+  assert.equal(rReady.review.confirm, false);
+  assert.equal(rReady.review.notes[0].text, 'Keep this reviewer note!');
+  assert.equal(canApprove(readyModel, rReady.rows, rReady.review), false);
+  const staleMd = markdown(readyModel, rReady.rows, rReady.review, 'approve', '', findings(readyModel, { lang: 'en' }), { lang: 'en' });
+  assert.match(staleMd, /## Comment/);
+  assert.match(staleMd, /source\\?_changed/);
+  assert.match(staleMd, /conversion\\?_rules/);
+  const staleJson = portable(readyModel, rReady.review, assess(readyModel, rReady.rows, rReady.review), true);
+  assert.equal(staleJson.metadata.localGit.exportedFreshness.status, 'source_changed');
+  assert.equal(staleJson.session.decisions.localGitFreshness.status, 'source_changed');
+  assert.equal(existsSync(marker), false);
+
+  // 3. Oversized (> 128 KiB) index-only src/.gitattributes alongside a valid disk root .gitattributes fails closed.
+  const repoBig = join(root, 'repo-big-idx');
+  mkdirSync(join(repoBig, 'src'), { recursive: true });
+  const gitBig = initRepo(repoBig);
+  writeFileSync(join(repoBig, '.gitattributes'), '*.md text\n');
+  writeFileSync(join(repoBig, 'src/.gitattributes'), '# ' + 'z'.repeat(130 * 1024) + '\n*.ts filter=trap\n');
+  writeFileSync(join(repoBig, 'src/a.ts'), 'export function price() { return 1; }\n');
+  commitAll(gitBig, 'base');
+
+  rmSync(join(repoBig, 'src/.gitattributes'));
+  writeFileSync(join(repoBig, 'src/a.ts'), 'export function price() { return 2; }\n');
+
+  const bridgeBig = await startBridge({ repos: [repoBig] });
+  t.after(bridgeBig.close);
+  const stBig = await fetchLocalGitStatus(bridgeBig.clientOpts());
+  const bigModel = (await loadLocalGitSession({ repoId: stBig.repos[0].repoId, scopeMode: 'working' }, bridgeBig.clientOpts())).model;
+  assert.ok(
+    bigModel.metadata.localGit.coverage.unverified.some(
+      (u) => u.path === 'src/a.ts' && u.reason === 'attributes_unverifiable',
+    ),
+  );
+  const rBig = makeReadyReview(bigModel, '[REQ-01] Price [price]');
+  assert.equal(canApprove(bigModel, rBig.rows, rBig.review), false);
+  const bigMd = markdown(bigModel, rBig.rows, rBig.review, 'approve', '', [], { lang: 'en' });
+  assert.match(bigMd, /## Comment/);
+  assert.match(bigMd, /unreadable, oversized, or symlinked/);
+  const bigJson = portable(bigModel, rBig.review, assess(bigModel, rBig.rows, rBig.review), true);
+  assert.equal(bigJson.metadata.localGit.incompleteScope, true);
+  assert.equal(existsSync(marker), false);
+});

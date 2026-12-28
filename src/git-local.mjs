@@ -819,7 +819,39 @@ function readWorkingTreeEntry(repoReal, relPath, { objectFormat, fileModeTracked
   }
 }
 
-function inspectAttributeSources(repoReal, dotGit, configInfo, candidatePaths) {
+async function readObjectSizesBatch(repoReal, oids, configInfo, signal) {
+  const unique = [...new Set(oids.filter(Boolean))];
+  const sizes = new Map();
+  if (!unique.length) return sizes;
+  const res = await runGitAsync(
+    repoReal,
+    ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'],
+    {
+      configInfo,
+      signal,
+      input: unique.map((oid) => `${oid}\n`).join(''),
+    },
+  );
+  const lines = res.stdout.toString('utf8').split(/\r?\n/);
+  for (let i = 0; i < unique.length; i += 1) {
+    const oid = unique[i];
+    const line = (lines[i] || '').trim();
+    if (!line || line.endsWith(' missing')) {
+      sizes.set(oid, { missing: true });
+      continue;
+    }
+    const parts = line.split(/\s+/);
+    const size = Number(parts[2]);
+    if (parts[0] !== oid || !parts[1] || !Number.isFinite(size)) {
+      sizes.set(oid, { missing: true });
+      continue;
+    }
+    sizes.set(oid, { missing: false, type: parts[1], size });
+  }
+  return sizes;
+}
+
+async function inspectAttributeSources(repoReal, dotGit, configInfo, candidatePaths, indexInfo = null, signal = null) {
   const sources = [
     {
       key: '.git/info/attributes',
@@ -869,8 +901,33 @@ function inspectAttributeSources(repoReal, dotGit, configInfo, candidatePaths) {
 
   const sourceStates = [];
   const unreadableSources = [];
+  const pendingIndexAttrs = [];
   let hasReadableSource = false;
   let resolvedAttributesFile = '';
+
+  // When a repo-tree .gitattributes file is absent on disk, Git falls back to the index entry.
+  const inspectIndexFallback = (src) => {
+    if (!src.inRepoTree || src.key === 'core.attributesFile') {
+      sourceStates.push([src.key, 'missing']);
+      return;
+    }
+    if (indexInfo?.conflicts?.has(src.key)) {
+      sourceStates.push([src.key, 'unreadable', 'index_conflict']);
+      unreadableSources.push({ key: src.key, baseDir: src.baseDir, reason: 'index_conflict' });
+      return;
+    }
+    if (indexInfo?.stage0?.has(src.key)) {
+      const idxEntry = indexInfo.stage0.get(src.key);
+      if (!idxEntry.mode?.startsWith('100')) {
+        sourceStates.push([src.key, 'unreadable', 'index_not_regular_file']);
+        unreadableSources.push({ key: src.key, baseDir: src.baseDir, reason: 'index_not_regular_file' });
+        return;
+      }
+      pendingIndexAttrs.push({ src, oid: idxEntry.oid });
+      return;
+    }
+    sourceStates.push([src.key, 'missing']);
+  };
 
   for (const src of sources) {
     if (src.inRepoTree) {
@@ -888,7 +945,7 @@ function inspectAttributeSources(repoReal, dotGit, configInfo, candidatePaths) {
       st = lstatSync(src.fullPath);
     } catch (err) {
       if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-        sourceStates.push([src.key, 'missing']);
+        inspectIndexFallback(src);
       } else {
         sourceStates.push([src.key, 'unreadable', 'read_error']);
         unreadableSources.push({ key: src.key, baseDir: src.baseDir, reason: 'read_error' });
@@ -908,18 +965,66 @@ function inspectAttributeSources(repoReal, dotGit, configInfo, candidatePaths) {
       hasReadableSource = true;
       if (src.key === 'core.attributesFile') resolvedAttributesFile = src.fullPath;
     } else if (res.reason === 'missing') {
-      sourceStates.push([src.key, 'missing']);
+      inspectIndexFallback(src);
     } else {
       sourceStates.push([src.key, 'unreadable', res.reason]);
       unreadableSources.push({ key: src.key, baseDir: src.baseDir, reason: res.reason });
     }
   }
 
+  if (pendingIndexAttrs.length > 0) {
+    let sizeMap = null;
+    try {
+      sizeMap = await readObjectSizesBatch(
+        repoReal,
+        pendingIndexAttrs.map((x) => x.oid),
+        configInfo,
+        signal,
+      );
+    } catch (err) {
+      if (err?.code === 'aborted') throw err;
+      for (const { src } of pendingIndexAttrs) {
+        sourceStates.push([src.key, 'unreadable', 'read_error']);
+        unreadableSources.push({ key: src.key, baseDir: src.baseDir, reason: 'read_error' });
+      }
+    }
+    if (sizeMap) {
+      for (const { src, oid } of pendingIndexAttrs) {
+        const meta = sizeMap.get(oid);
+        if (!meta || meta.missing || meta.type !== 'blob') {
+          sourceStates.push([src.key, 'unreadable', 'missing_object']);
+          unreadableSources.push({ key: src.key, baseDir: src.baseDir, reason: 'missing_object' });
+        } else if (meta.size > MAX_ATTR_BYTES) {
+          sourceStates.push([src.key, 'unreadable', 'too_large']);
+          unreadableSources.push({ key: src.key, baseDir: src.baseDir, reason: 'too_large' });
+        } else {
+          sourceStates.push([src.key, 'index_ok', oid, meta.size]);
+          hasReadableSource = true;
+        }
+      }
+    }
+  }
+
+  sourceStates.sort(([a], [b]) => a.localeCompare(b));
   return { sourceStates, unreadableSources, hasReadableSource, resolvedAttributesFile };
 }
 
-async function evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, candidatePaths, signal = null) {
-  const inspected = inspectAttributeSources(repoReal, dotGit, configInfo, candidatePaths);
+async function evaluateConversionRulesForPaths(
+  repoReal,
+  dotGit,
+  configInfo,
+  candidatePaths,
+  indexInfo = null,
+  signal = null,
+) {
+  const inspected = await inspectAttributeSources(
+    repoReal,
+    dotGit,
+    configInfo,
+    candidatePaths,
+    indexInfo,
+    signal,
+  );
   const rulesDetected = new Set();
   const affectedPaths = new Set();
   const unverifiedPaths = new Map(); // path -> rules array
@@ -1505,6 +1610,7 @@ async function computeSnapshotParts({
       dotGit,
       configInfo || { autocrlf: '', coreEol: '', fileModeTracked },
       [...candidateAttrPaths].sort(),
+      indexInfo,
       signal,
     );
     parts.conversion_rules = buildConversionRulesDigest(
@@ -1912,7 +2018,8 @@ export async function loadLocalGitReview(entry, opts = {}) {
     // Working-tree modes: 'unstaged' (Index -> Working) or 'working' (HEAD -> Working).
     const isWorkingMode = scopeMode === 'working';
     const conv =
-      t1.conv || (await evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, [], signal));
+      t1.conv ||
+      (await evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, [], t1.indexInfo, signal));
     rawByteComparison = {
       active: conv.active,
       rulesDetected: conv.rulesDetected,
