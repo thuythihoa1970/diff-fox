@@ -1,5 +1,6 @@
 import dagre from '@dagrejs/dagre';
-import { esc, $, ico, basename, states } from './ui.js';
+import { esc, $, ico, basename, getStates } from './ui.js';
+import { t } from '../src/i18n.mjs';
 
 const W = 213,
   H = 82,
@@ -34,7 +35,7 @@ function neighborhood(nodes, edges, focus) {
   return nodes.filter((n) => seen.has(n.id));
 }
 
-function drawEdge(e, g, hot, nodesById, privacy) {
+function drawEdge(e, g, hot, nodesById, privacy, lang = 'en') {
   const a = g.node(e.from),
     b = g.node(e.to);
   let x = a.x,
@@ -70,7 +71,7 @@ function drawEdge(e, g, hot, nodesById, privacy) {
     privacy?.isNodeExcluded?.(fromNode || e.from) || privacy?.isNodeExcluded?.(toNode || e.to),
   );
   const tip = isEdgeMasked
-    ? '[Đã che liên kết]'
+    ? t(lang, 'common.maskedLink')
     : (e.current || e.old)
         .map((s) => {
           const inv = privacy?.maskText ? privacy.maskText(s.invocation, fromNode?.path) : s.invocation;
@@ -93,15 +94,17 @@ function drawEdge(e, g, hot, nodesById, privacy) {
     </g>`;
 }
 
-function card(n, g, i, focus, hot, impact, privacy) {
+function card(n, g, i, focus, hot, impact, privacy, lang = 'en') {
   const p = g.node(n.id),
     info = n.current || n.old;
+  const stateLabels = getStates(lang);
   const masked = Boolean(privacy?.isNodeExcluded?.(n));
-  const displayName = masked ? '[Đã che]' : n.name;
-  const displayFile = masked ? '[Đã che]' : basename(n.path);
+  const maskedText = t(lang, 'common.masked');
+  const displayName = masked ? maskedText : n.name;
+  const displayFile = masked ? maskedText : basename(n.path);
   const tooltip = masked
-    ? `[Đã che] · ${states[n.state]}`
-    : `${n.name} · ${info.path}:${info.line} · ${states[n.state]}`;
+    ? `${maskedText} · ${stateLabels[n.state]}`
+    : `${n.name} · ${info.path}:${info.line} · ${stateLabels[n.state]}`;
   const glyph = n.kind === 'function' ? 'ƒ' : n.kind === 'module' ? '{}' : n.kind === 'type' ? 'T' : '=';
   const badge = { added: 'Plus', removed: 'Minus', modified: 'Pencil' }[n.state];
   return `<button class="vertex ${n.state} ${focus === n.id ? 'focused' : ''} ${hot ? '' : 'faded'}" data-action="node" data-i="${i}"
@@ -109,11 +112,25 @@ function card(n, g, i, focus, hot, impact, privacy) {
     title="${esc(tooltip)}" aria-label="${esc(tooltip)}">
     <span class="vtitle"><span class="fn">${glyph}</span><strong>${esc(displayName)}</strong></span>
     <span class="vmeta"><span>${esc(displayFile)}${masked ? '' : `<span class="ln">:${info.line}</span>`}</span>
-    ${badge ? ico(badge, 14) : impact ? `<span class="impact-dot" title="Có thể bị ảnh hưởng">${ico('Network', 16)}</span>` : ''}</span>
+    ${badge ? ico(badge, 14) : impact ? `<span class="impact-dot" title="${esc(t(lang, 'graph.impactDotTitle'))}">${ico('Network', 16)}</span>` : ''}</span>
     </button>`;
 }
 
-export function draw(model, mode, focus = '', highlight = [], privacy = null) {
+export function getViewport() {
+  return view ? { x: view.x, y: view.y, k: view.k } : null;
+}
+
+export function setViewport(vp) {
+  if (!vp || !Number.isFinite(vp.x) || !Number.isFinite(vp.y) || !Number.isFinite(vp.k) || vp.k <= 0) {
+    return false;
+  }
+  view = { x: vp.x, y: vp.y, k: vp.k };
+  transform();
+  return true;
+}
+
+export function draw(model, mode, focus = '', highlight = [], privacy = null, opts = {}) {
+  const lang = opts?.lang || 'en';
   const stage = $('#stage');
   const nodesById = new Map(model.nodes.map((n) => [n.id, n]));
   const all = model.nodes.filter((n) => mode === 'both' || n[mode]);
@@ -132,7 +149,7 @@ export function draw(model, mode, focus = '', highlight = [], privacy = null) {
   }
   for (const e of unique.values()) g.setEdge(e.from, e.to);
   if (!nodes.length) {
-    stage.innerHTML = `<div class="blank">${ico('Workflow', 34)}<b>Không có hàm trong góc nhìn này</b>Thử chế độ So sánh hoặc xem thay đổi ở thẻ Tệp.</div>`;
+    stage.innerHTML = `<div class="blank">${ico('Workflow', 34)}<b>${esc(t(lang, 'graph.emptyTitle'))}</b>${esc(t(lang, 'graph.emptyHint'))}</div>`;
     box = null;
     $('#percent').textContent = '–';
     return;
@@ -153,12 +170,12 @@ export function draw(model, mode, focus = '', highlight = [], privacy = null) {
     .join('');
   stage.innerHTML = `<div id="plane" style="width:${width}px;height:${height}px">
     <svg class="links" width="${width}" height="${height}"><defs>${markers}</defs>
-    ${[...unique.values()].map((e) => drawEdge(e, g, !hot.size || (hot.has(e.from) && hot.has(e.to)), nodesById, privacy)).join('')}</svg>
-    ${nodes.map((n) => card({ ...n, ...(mode !== 'both' ? { current: n[mode] } : {}) }, g, model.nodes.indexOf(n), focus, !hot.size || hot.has(n.id), impact.has(n.id), privacy)).join('')}</div>`;
+    ${[...unique.values()].map((e) => drawEdge(e, g, !hot.size || (hot.has(e.from) && hot.has(e.to)), nodesById, privacy, lang)).join('')}</svg>
+    ${nodes.map((n) => card({ ...n, ...(mode !== 'both' ? { current: n[mode] } : {}) }, g, model.nodes.indexOf(n), focus, !hot.size || hot.has(n.id), impact.has(n.id), privacy, lang)).join('')}</div>`;
   box = { width, height, center: ids.has(focus) ? g.node(focus) : null };
   $('#scope').textContent =
-    nodes.length < all.length ? nodes.length + ' / ' + all.length + ' nút · Tìm hàm để đổi vùng' : '';
-  fit();
+    nodes.length < all.length ? t(lang, 'graph.scopeCap', { shown: nodes.length, total: all.length }) : '';
+  if (!setViewport(opts?.viewport)) fit();
 }
 
 function transform() {

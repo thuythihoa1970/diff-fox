@@ -64,7 +64,7 @@ const licenses = [
   .join('\n\n');
 writeFileSync('THIRD_PARTY_NOTICES.txt', licenses);
 const html = `<!doctype html>
-<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer"><title>DiffFox · PR Review</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cpath fill='%236651e7' d='M2 2L14 10H26L38 2L35 24L20 38L5 24Z'/%3E%3C/svg%3E">
 <style>${fonts}${text('web/style.css')}</style></head>

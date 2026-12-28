@@ -1,30 +1,33 @@
 import { esc as h, ico, btn } from './ui.js';
 import { aiResult } from './ai.js';
 import { resolveCitationTarget } from './ai-state.js';
-import { tiers } from '../src/advice.mjs';
+import { getTiers } from '../src/advice.mjs';
+import { t } from '../src/i18n.mjs';
 
 const verdictIcon = { changes: 'CircleAlert', review: 'TriangleAlert', ready: 'CircleCheck' };
-const counts = (t) =>
+const counts = (c, lang) =>
   [
-    t.block && t.block + ' cần sửa',
-    t.check && t.check + ' cần xác minh',
-    t.tip && t.tip + ' cải thiện',
-    t.accepted && t.accepted + ' đã xác minh',
+    c.block && t(lang, 'advice.count.block', { count: c.block }),
+    c.check && t(lang, 'advice.count.check', { count: c.check }),
+    c.tip && t(lang, 'advice.count.tip', { count: c.tip }),
+    c.accepted && t(lang, 'advice.count.accepted', { count: c.accepted }),
   ]
     .filter(Boolean)
     .join(' · ');
 
-export function banner(result, compact = false) {
+export function banner(result, compact = false, lang = 'en') {
   const { status, reason, items, label } = result;
   const detail = items[0]?.rule === 'test' ? items[0].detail : reason;
+  const cta = items.length ? t(lang, 'advice.seeSuggestions', { count: items.length }) : t(lang, 'advice.seeReason');
   return `<button type="button" data-action="advice" class="verdict ${status} ${compact ? 'compact' : ''}">
     <span class="verdict-icon">${ico(verdictIcon[status], 22)}</span>
-    <span class="verdict-text"><strong>${label}</strong>
+    <span class="verdict-text"><strong>${h(label)}</strong>
       <span title="${h(detail)}">${h(detail)}</span></span>
-    <span class="see-suggestions">${items.length ? 'Xem đề xuất (' + items.length + ')' : 'Xem lý do'}${ico('ChevronRight', 16)}</span></button>`;
+    <span class="see-suggestions">${h(cta)}${ico('ChevronRight', 16)}</span></button>`;
 }
 
-function card(item, i, nodes, model) {
+function card(item, i, nodes, model, lang) {
+  const tierLabels = getTiers(lang);
   const files = model.files;
   const n = nodes.get(item.node);
   const file = files.findIndex((f) => item.location?.startsWith(f.path + ':'));
@@ -33,32 +36,36 @@ function card(item, i, nodes, model) {
   const canInspect = isAiCitation ? nav.ok : Boolean(item.row || n || file >= 0);
   const attribute = 'data-i="' + i + '"';
   const canReview = (item.kind === 'check' || item.rule === 'ai') && item.rule !== 'test';
+  const reasonText = item.reasoning ? t(lang, `advice.reasoning.${item.reasoning}`) : '';
+  const originText = item.origin === 'manual' ? t(lang, 'advice.originManual') : t(lang, 'advice.originApi');
+  const sideText = nav?.ok ? t(lang, nav.side === 'old' ? 'common.beforePr' : 'common.afterPr') : '';
   return `<article class="proposal tier-${item.tier}">
-    <div class="proposal-label"><span>${tiers[item.tier]}</span>
+    <div class="proposal-label"><span>${h(tierLabels[item.tier])}</span>
       <code>${h(item.location)}</code></div>
     <h3>${h(item.title)}</h3>
-    ${item.prior ? '<small>Bạn đã xác nhận vấn đề này ở lượt review trước.</small>' : ''}
-    ${item.quote ? `<p class="ai-trust">Khớp dòng mã · ${{ unverified: 'Chưa xác minh nội dung', confirmed: 'Reviewer xác nhận lỗi', dismissed: 'Reviewer đã chấp nhận thay đổi' }[item.reasoning]}<br>${item.origin === 'manual' ? 'Tự nhập' : 'API'} · ${h(item.provider)} · ${h(item.model)}${nav?.ok ? ` · Đích: ${h(nav.path)} (${nav.side === 'old' ? 'Trước PR' : 'Sau PR'} L${nav.line})` : ''}</p>` : ''}
+    ${item.prior ? `<small>${h(t(lang, 'advice.priorConfirmed'))}</small>` : ''}
+    ${item.quote ? `<p class="ai-trust">${h(t(lang, 'advice.matchedLine'))} · ${h(reasonText)}<br>${h(originText)} · ${h(item.provider)} · ${h(item.model)}${nav?.ok ? ` · ${h(t(lang, 'advice.target', { path: nav.path, side: sideText, line: nav.line }))}` : ''}</p>` : ''}
     ${item.quote ? '<pre class="ai-quote">' + h(item.quote) + '</pre>' : ''}
-    ${isAiCitation && !nav.ok ? `<p class="citation-invalid" role="status">Không thể điều hướng tới trích dẫn (${h(nav.reason)}): ${h(nav.message)}</p>` : ''}
+    ${isAiCitation && !nav.ok ? `<p class="citation-invalid" role="status">${h(t(lang, 'advice.citationInvalid', { reason: nav.reason, message: nav.message }))}</p>` : ''}
     <p>${h(item.detail)}</p>
-    ${(item.relatedCases || []).map((c) => `<p class="ai-compare">Đối chiếu ${h(c.test)} · Quan sát ${h(c.actual ?? 'chưa có')} · Kỳ vọng ${h(c.expected ?? 'chưa có')} · ${c.state === 'unknown' ? 'Cần kiểm tra' : c.state === 'pass' ? 'Đạt' : 'Vi phạm'}</p>`).join('')}
+    ${(item.relatedCases || []).map((c) => `<p class="ai-compare">${h(t(lang, 'advice.compare', { test: c.test, actual: c.actual ?? t(lang, 'advice.notAvailable'), expected: c.expected ?? t(lang, 'advice.notAvailable'), state: t(lang, c.state === 'unknown' ? 'advice.caseUnknown' : c.state === 'pass' ? 'advice.casePass' : 'advice.caseFail') }))}</p>`).join('')}
     <div class="suggestion">${ico('ListChecks', 19)}<span>${h(item.action)}</span></div>
-    ${item.note ? `<p><strong>Reviewer</strong> · ${h(item.note)}</p>` : ''}
+    ${item.note ? `<p><strong>${h(t(lang, 'advice.reviewerLabel'))}</strong> · ${h(item.note)}</p>` : ''}
     <div class="row wrap">
-      ${canInspect ? btn('inspect-advice', item.row ? 'Xem mục' : 'Xem mã', item.row ? 'Target' : 'CodeXml', 'outline', attribute) : ''}
-      ${btn('copy-advice', 'Sao chép nhận xét', 'Copy', 'outline', attribute)}
-      ${canReview ? btn('rate-advice', item.tier === 'check' ? 'Đánh giá' : 'Đổi đánh giá', 'ClipboardCheck', 'link', attribute) : ''}
+      ${canInspect ? btn('inspect-advice', h(t(lang, item.row ? 'advice.viewItem' : 'advice.viewCode')), item.row ? 'Target' : 'CodeXml', 'outline', attribute) : ''}
+      ${btn('copy-advice', h(t(lang, 'advice.copyComment')), 'Copy', 'outline', attribute)}
+      ${canReview ? btn('rate-advice', h(t(lang, item.tier === 'check' ? 'advice.rate' : 'advice.changeRate')), 'ClipboardCheck', 'link', attribute) : ''}
     </div>
   </article>`;
 }
 
-export function board(result, model, nodes, filter = 'all', page = 0, ai, importMeta = null) {
+export function board(result, model, nodes, filter = 'all', page = 0, ai, importMeta = null, lang = 'en') {
+  const tierLabels = getTiers(lang);
   const { counts: c, items, pending } = result;
   const groups = [
-    ['all', 'Tất cả', items.length],
-    ['ai', 'AI', items.filter((f) => f.rule === 'ai').length],
-    ...Object.keys(tiers).map((t) => [t, tiers[t], c[t]]),
+    ['all', t(lang, 'advice.filterAll'), items.length],
+    ['ai', t(lang, 'advice.filterAi'), items.filter((f) => f.rule === 'ai').length],
+    ...Object.keys(tierLabels).map((k) => [k, tierLabels[k], c[k]]),
   ].filter((g) => g[2]);
   const filtered = items
     .map((item, i) => ({ item, i }))
@@ -71,24 +78,28 @@ export function board(result, model, nodes, filter = 'all', page = 0, ai, import
     filtered.length <= size
       ? ''
       : `<div class="row wrap">
-  ${page ? btn('page-advice', 'Trang trước', '', 'outline', 'data-i="' + (page - 1) + '"') : ''}
-  <small>Trang ${page + 1} / ${Math.ceil(filtered.length / size)}</small>
-  ${(page + 1) * size < filtered.length ? btn('page-advice', 'Trang tiếp', '', 'outline', 'data-i="' + (page + 1) + '"') : ''}</div>`;
+  ${page ? btn('page-advice', h(t(lang, 'advice.prevPage')), '', 'outline', 'data-i="' + (page - 1) + '"') : ''}
+  <small>${h(t(lang, 'advice.pageOf', { page: page + 1, total: Math.ceil(filtered.length / size) }))}</small>
+  ${(page + 1) * size < filtered.length ? btn('page-advice', h(t(lang, 'advice.nextPage')), '', 'outline', 'data-i="' + (page + 1) + '"') : ''}</div>`;
   const checks = model.metadata.checks || [];
   const scope = checks.length
-    ? `${checks.filter((c) => c.status === 'passed').length}/${checks.length} test đạt · ${model.metadata.demo ? 'Dữ liệu chạy trên PR mẫu' : 'Kết quả từ báo cáo đính kèm'}`
-    : 'Chưa có kết quả test đính kèm. DiffFox không tự chạy code của PR.';
+    ? t(lang, 'advice.checksScope', {
+        passed: checks.filter((ck) => ck.status === 'passed').length,
+        total: checks.length,
+        source: t(lang, model.metadata.demo ? 'advice.checksDemo' : 'advice.checksAttached'),
+      })
+    : t(lang, 'advice.checksNone');
   const historyNotice =
     !ai && importMeta?.mode === 'readOnlyHistory' && importMeta?.verificationLimits?.length
-      ? `<div class="ai-block-banner" role="status"><b>Lịch sử chỉ đọc</b><ul>${importMeta.verificationLimits.map((lim) => `<li>${h(lim)}</li>`).join('')}</ul></div>`
+      ? `<div class="ai-block-banner" role="status"><b>${h(t(lang, 'advice.readOnlyHistory'))}</b><ul>${importMeta.verificationLimits.map((lim) => `<li>${h(lim)}</li>`).join('')}</ul></div>`
       : '';
   return `<div class="board">
-      <div class="row heading-${result.status}">${ico(verdictIcon[result.status], 22)}<strong>${result.label}</strong></div>
-      <p>${h(counts(c)) || h(result.reason)}</p>
+      <div class="row heading-${result.status}">${ico(verdictIcon[result.status], 22)}<strong>${h(result.label)}</strong></div>
+      <p>${h(counts(c, lang)) || h(result.reason)}</p>
       <small>${h(scope)}</small>${historyNotice}${aiResult(ai, model.files.length)}
-      ${items.length ? `<div class="filter-bar">${groups.map(([v, t, k]) => btn('filter-advice', t + ' ' + k, '', filter === v ? 'selected' : '', `data-val="${v}" aria-pressed="${filter === v}"`)).join('')}</div>` : ''}
-      <div class="proposals">${visible.map(({ item, i }) => card(item, i, nodes, model)).join('')}</div>${controls}
-      ${pending.length ? `<div class="remaining"><h3>Việc cần làm trước khi merge</h3><ul>${pending.map((p) => '<li>' + h(p) + '</li>').join('')}</ul></div>` : ''}
-      <p class="hint">Khuyến nghị dựa trên quy tắc phân tích mã, bằng chứng kiểm thử và kết quả bạn xác nhận. Gợi ý cải thiện không chặn merge.</p>
+      ${items.length ? `<div class="filter-bar">${groups.map(([v, label, k]) => btn('filter-advice', h(label) + ' ' + k, '', filter === v ? 'selected' : '', `data-val="${v}" aria-pressed="${filter === v}"`)).join('')}</div>` : ''}
+      <div class="proposals">${visible.map(({ item, i }) => card(item, i, nodes, model, lang)).join('')}</div>${controls}
+      ${pending.length ? `<div class="remaining"><h3>${h(t(lang, 'advice.pendingHeading'))}</h3><ul>${pending.map((p) => '<li>' + h(p) + '</li>').join('')}</ul></div>` : ''}
+      <p class="hint">${h(t(lang, 'advice.footerHint'))}</p>
   </div>`;
 }

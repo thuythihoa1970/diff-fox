@@ -18,8 +18,18 @@ import { replaceAI, importReview } from '../src/ai.mjs';
 import { banner, board } from './advice.js';
 import { assess, findings, commentFor } from '../src/advice.mjs';
 import { coverage } from '../src/coverage.mjs';
-import { esc as h, $, ico, btn, ib, basename, states, logo } from './ui.js';
-import { draw, bindStage, fit, zoom } from './graph.js';
+import {
+  GitHubPrError,
+  describeGitHubPrFetchPlan,
+  formatGitHubPrError,
+  formatGitHubScopeLine,
+  isGitHubScopeIncomplete,
+  loadPublicGitHubPr,
+  parseGitHubPrUrl,
+} from '../src/github-pr.mjs';
+import { formatLocationLabel, loadLocale, safeGetStorage, saveLocale, t } from '../src/i18n.mjs';
+import { esc as h, $, ico, btn, ib, basename, getStates, logo } from './ui.js';
+import { draw, bindStage, fit, zoom, getViewport } from './graph.js';
 import { checklist, locationOf, markdown } from '../src/review.mjs';
 import { fileDiff } from '../src/shared.mjs';
 import {
@@ -36,37 +46,63 @@ import {
 } from './flow-state.js';
 import {
   CLI_COMMAND_SNIPPET,
-  DATA_GUARANTEES,
-  SOURCE_CATALOG,
-  START_GUIDE_STEPS,
   createStartFlowController,
   formatDocumentTitle,
   formatSessionIdentity,
   getAvailableSources,
+  getDataGuarantees,
+  getSourceCatalog,
+  getStartGuideSteps,
   validateIncomingJsonPayload,
 } from './start-state.js';
+
+let currentLang = loadLocale(safeGetStorage);
+document.documentElement.lang = currentLang;
 
 let showAllCases = false,
   foldCases = false;
 const initial = JSON.parse($('#model').textContent);
 const smallReport = location.protocol === 'file:' && !$('#offline-engine');
-const startFlow = createStartFlowController({ initialModel: initial, smallReport });
+const startFlow = createStartFlowController({ initialModel: initial, smallReport, lang: currentLang });
 let model, meta, nodes, review, rows, key, mode, tab, panel, worker, toastTimer, temporary, observer;
 let noteDraft = null,
-  lastDialog = null,
+  lastDialog = -1,
   returnAnchor = null;
+let activeFetchAbort = null;
+let ghProgress = null;
+let lastStageSize = '';
+
+const L = (k, params) => t(currentLang, k, params);
+const stateText = (s) => getStates(currentLang)[s] || s;
+
+function abortActiveFetch() {
+  if (activeFetchAbort) {
+    activeFetchAbort.abort();
+    activeFetchAbort = null;
+  }
+  ghProgress = null;
+}
+
 function terminateWorker() {
   worker?.terminate();
   worker = null;
 }
+
+function renderLangSwitch() {
+  return `<div class="lang-switch" role="group" aria-label="${h(L('lang.aria'))}">
+    <button type="button" class="lang-btn ${currentLang === 'en' ? 'active' : ''}" data-action="set-lang" data-val="en" aria-pressed="${currentLang === 'en'}">${h(L('lang.en'))}</button>
+    <button type="button" class="lang-btn ${currentLang === 'vi' ? 'active' : ''}" data-action="set-lang" data-val="vi" aria-pressed="${currentLang === 'vi'}">${h(L('lang.vi'))}</button>
+  </div>`;
+}
+
 const flowIndex = () => buildFlowContextIndex(model, review);
-const safeNodeName = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? MASKED_NAME : n.name);
-const safeNodePath = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? MASKED_PATH : n.path);
+const safeNodeName = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? L('common.masked') : n.name);
+const safeNodePath = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? L('common.maskedPath') : n.path);
 const safeLocation = (n, idx = flowIndex()) =>
-  !n ? '' : idx.isNodeExcluded(n) ? MASKED_PATH : locationOf(n);
+  !n ? '' : idx.isNodeExcluded(n) ? L('common.maskedPath') : formatLocationLabel(locationOf(n), currentLang);
 const safeRowText = (r, idx = flowIndex()) =>
-  r?.kind === 'impact' && idx.isNodeExcluded(r.impact?.id) ? MASKED_NAME : r?.text || '';
-const redactedBox = (msg = 'Mục này thuộc phạm vi đã loại trừ (excluded_path). Nội dung và đường dẫn đã được che.') =>
+  r?.kind === 'impact' && idx.isNodeExcluded(r.impact?.id) ? L('common.masked') : r?.text || '';
+const redactedBox = (msg = L('review.redactedDefault')) =>
   `<div class="flow-redacted" role="status"><strong>${h(MASKED_NAME)} · excluded_path</strong>${h(msg)}</div>`;
 const at = (i) => 'data-i="' + i + '"';
 const total = (field) => model.files.reduce((n, f) => n + f[field], 0);
@@ -78,9 +114,9 @@ const colorCount = (f) => `<span class="counts"><b>+${f.added}</b><b>−${f.remo
 const flags = () => model.stats.diagnostics.length + (meta.skipped || []).length;
 const complete = () => rows.filter(resolved).length;
 const stateLabel = (n) =>
-  `<span class="badge ${n.state}">${n.rewired ? 'Đổi liên kết' : states[n.state]}</span>`;
+  `<span class="badge ${n.state}">${h(n.rewired ? L('review.rewired') : stateText(n.state))}</span>`;
 const buttons = (items, selected, action) =>
-  `<div class="switch">${items.map(([k, v]) => btn(action, v, '', k === selected ? 'active' : '', `data-val="${k}" aria-pressed="${k === selected}"`)).join('')}</div>`;
+  `<div class="switch">${items.map(([k, v]) => btn(action, h(v), '', k === selected ? 'active' : '', `data-val="${k}" aria-pressed="${k === selected}"`)).join('')}</div>`;
 function message(text) {
   clearTimeout(toastTimer);
   $('#toast').textContent = text;
@@ -89,9 +125,11 @@ function message(text) {
 }
 function save() {
   try {
-    localStorage.setItem(key, JSON.stringify(review));
+    const store = safeGetStorage();
+    if (!store) throw new Error('storage_blocked');
+    store.setItem(key, JSON.stringify(review));
   } catch {
-    if (!temporary) message('Trình duyệt chặn lưu. Hãy xuất review trước khi đóng.');
+    if (!temporary) message(L('toast.storageBlocked'));
     temporary = true;
   }
 }
@@ -134,15 +172,20 @@ function load(input, fixture = input === initial && !!initial.metadata.demo, { t
   if (token !== null && !startFlow.isCurrentLoad(token)) return false;
   const nextModel = imported.model;
   const dict = new Map(nextModel.nodes.map((n) => [n.id, n]));
-  const computed = findings(nextModel);
+  const computed = findings(nextModel, { lang: currentLang });
   const keys = sessionKeys(nextModel);
   let nextReview = imported.review;
   let nextTemp = false;
-  try {
-    nextReview = localReview(nextModel, nextReview, localStorage, keys);
-  } catch {
-    message('Không thể đọc tiến độ cũ. Bản lưu trước chưa bị thay đổi.');
+  const store = safeGetStorage();
+  if (!store) {
     nextTemp = true;
+  } else {
+    try {
+      nextReview = localReview(nextModel, nextReview, store, keys);
+    } catch {
+      message(L('toast.localReadError'));
+      nextTemp = true;
+    }
   }
   if (fixture) nextReview.importMeta = null;
   nextReview.fixture = fixture;
@@ -150,6 +193,7 @@ function load(input, fixture = input === initial && !!initial.metadata.demo, { t
   const commit = startFlow.commitLoadedSession(token, nextModel, nextReview.importMeta);
   if (!commit.committed) return false;
 
+  abortActiveFetch();
   terminateWorker();
   cancelAI();
   if (dialog.open) {
@@ -174,14 +218,14 @@ function load(input, fixture = input === initial && !!initial.metadata.demo, { t
   lastDialog = -1;
   activeAdvice = [];
   adviceFilter = 'all';
-  document.title = formatDocumentTitle('review', nextModel, nextReview.importMeta);
+  document.title = formatDocumentTitle('review', nextModel, nextReview.importMeta, currentLang);
   render();
   return true;
 }
 
 function renderIdentityStrip(report, importMeta = null) {
-  const id = formatSessionIdentity(report, importMeta);
-  return `<div class="id-strip" aria-label="Định danh phiên review">
+  const id = formatSessionIdentity(report, importMeta, currentLang);
+  return `<div class="id-strip" aria-label="${h(L('review.identityAria'))}">
     <span class="id-pill id-source">${h(id.sourceTag)}</span>
     <span class="id-pill id-repo" title="${h(id.repoDisplay)}">${ico('Github', 14)}<span>${h(id.repoDisplay)}</span></span>
     <span class="id-pill id-pr">${ico('GitPullRequest', 14)}<span>${h(id.prLabel)}</span></span>
@@ -190,69 +234,142 @@ function renderIdentityStrip(report, importMeta = null) {
   </div>`;
 }
 
+function renderGitHubTargetPreview(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    return { valid: false, html: `<div class="gh-target-line">${h(L('gh.idleHint'))}</div>` };
+  }
+  try {
+    const parsed = parseGitHubPrUrl(trimmed);
+    const plan = describeGitHubPrFetchPlan(parsed, currentLang);
+    return {
+      valid: true,
+      parsed,
+      html: `<div class="gh-target-line">${h(plan.summaryLine)}</div>`,
+    };
+  } catch (err) {
+    return {
+      valid: false,
+      html: `<div class="gh-target-line is-error" role="alert">${h(formatGitHubPrError(err, currentLang))}</div>`,
+    };
+  }
+}
+
+function formatGhProgressText(info) {
+  if (!info) return L('gh.loadingBtn');
+  switch (info.stage) {
+    case 'metadata':
+      return L('gh.step.metadata');
+    case 'merge_base':
+      return L('gh.step.merge_base');
+    case 'files':
+      return L('gh.step.files', { loaded: info.loaded ?? 0, expected: info.expected ?? '?' });
+    case 'sources':
+      return L('gh.step.sources', { done: info.done ?? 0, total: info.total ?? 0 });
+    case 'analyze':
+      return L('gh.step.analyze');
+    case 'reverify':
+      return L('gh.step.reverify');
+    default:
+      return L('gh.loadingBtn');
+  }
+}
+
+function updateGhProgressDom() {
+  const slot = $('#gh-progress-slot');
+  if (!slot) return;
+  const pending = startFlow.getState().pendingLoad?.kind === 'github_pr';
+  slot.innerHTML = pending
+    ? `<span class="gh-progress" role="status" aria-label="${h(L('gh.progressAria'))}">${h(formatGhProgressText(ghProgress))}</span>`
+    : '';
+}
+
 function startSourceForm(state) {
   const kind = state.sourceTab;
   const pending = Boolean(state.pendingLoad);
-  const workerBlocked = smallReport && (kind === 'paste' || kind === 'folders');
+  const workerBlocked = smallReport && ['github_pr', 'paste', 'folders'].includes(kind);
   const tabs = [
-    ['json', 'JSON / CI'],
-    ['cli', 'Git CLI'],
-    ['paste', 'Dán code (v0.5)'],
-    ['folders', 'Hai thư mục (v0.5)'],
+    ['github_pr', L('tab.github_pr')],
+    ['json', L('tab.json')],
+    ['cli', L('tab.cli')],
+    ['paste', L('tab.paste')],
+    ['folders', L('tab.folders')],
   ];
   let body = '';
-  if (kind === 'json') {
-    body = `<label class="start-field">Chọn tệp báo cáo DiffFox hoặc kết quả CI (.json)
+  if (kind === 'github_pr' && !workerBlocked) {
+    const urlDraft = state.drafts?.github_pr?.url || '';
+    const preview = renderGitHubTargetPreview(urlDraft);
+    const loadDisabled = pending || !preview.valid;
+    body = `<label class="start-field">${h(L('gh.urlLabel'))}
+        <input type="url" id="start-github-url" spellcheck="false" autocomplete="off" placeholder="${h(L('gh.urlPlaceholder'))}" value="${h(urlDraft)}">
+      </label>
+      <div id="gh-target-preview">${preview.html}</div>
+      <div class="row wrap start-actions">
+        ${btn('start-analyze', h(pending ? L('gh.loadingBtn') : L('gh.loadBtn')), 'GitPullRequest', 'primary', `data-val="github_pr"${loadDisabled ? ' disabled' : ''}`)}
+        <span id="start-cancel-slot">${pending ? btn('cancel-load', h(L('start.cancelLoad')), 'X', 'outline') : ''}</span>
+        <span id="gh-progress-slot">${pending ? `<span class="gh-progress" role="status" aria-label="${h(L('gh.progressAria'))}">${h(formatGhProgressText(ghProgress))}</span>` : ''}</span>
+      </div>
+      <details class="gh-tech-details" id="gh-tech-details">
+        <summary>${h(L('gh.techSummary'))}</summary>
+        <ul>
+          <li>${h(L('gh.techItem1'))}</li>
+          <li>${h(L('gh.techItem2'))}</li>
+          <li>${h(L('gh.techItem3'))}</li>
+          <li>${h(L('gh.techItem4'))}</li>
+        </ul>
+      </details>`;
+  } else if (kind === 'json') {
+    body = `<label class="start-field">${h(L('form.jsonLabel'))}
         <input type="file" accept=".json" id="start-json">
       </label>
-      <p>Mở báo cáo JSON đã xuất từ CLI, hoặc nhập kết quả CI <code>schema: 2</code> khớp đúng repo, thư mục và đầy đủ hai SHA của phiên đang mở.</p>
+      <p>${h(L('form.jsonHint'))}</p>
       <div class="row wrap start-actions">
-        ${btn('start-analyze', pending ? 'Đang mở…' : 'Mở báo cáo JSON', 'FolderOpen', 'primary', `data-val="json"${pending ? ' disabled' : ''}`)}
-        <span id="start-cancel-slot">${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}</span>
+        ${btn('start-analyze', h(pending ? L('form.jsonBusyBtn') : L('form.jsonOpenBtn')), 'FolderOpen', 'primary', `data-val="json"${pending ? ' disabled' : ''}`)}
+        <span id="start-cancel-slot">${pending ? btn('cancel-load', h(L('start.cancelLoad')), 'X', 'outline') : ''}</span>
       </div>`;
   } else if (kind === 'cli') {
-    body = `<p>Từ thư mục DiffFox, chạy lệnh chỉ đọc commit bên dưới (không chạy mã của PR, không gửi dữ liệu ra mạng):</p>
+    body = `<p>${h(L('form.cliIntro'))}</p>
       <div class="start-cli-box">
         <pre id="cli-snippet">${h(CLI_COMMAND_SNIPPET)}</pre>
-        ${btn('copy-cli', 'Sao chép lệnh CLI', 'Copy', 'outline tiny')}
+        ${btn('copy-cli', h(L('form.cliCopyBtn')), 'Copy', 'outline tiny')}
       </div>
-      <p>Mở tệp <code>review.html</code> để vào thẳng màn review v0.5, hoặc đổi đuôi sang <code>.json</code> và mở ở thẻ <b>JSON / CI</b>. Thêm <code>--repository owner/repo --evidence evidence.json</code> để đính kèm kết quả CI.</p>`;
+      <p>${h(L('form.cliHint'))}</p>`;
   } else if (workerBlocked) {
-    body = `<p>Bản HTML rút gọn mở qua <code>file://</code> không nhúng Web Worker phân tích cục bộ. Hãy chuyển sang thẻ <b>JSON / CI</b>, <b>Git CLI</b>, hoặc mở bản đầy đủ <code>release/DiffFox.html</code>.</p>`;
+    body = `<p>${h(L('form.noWorkerTabHint'))}</p>`;
   } else if (kind === 'paste') {
     const draft = state.drafts?.paste || { title: '', task: '', before: '', after: '' };
-    body = `<label class="start-field">Tiêu đề PR<input id="start-title" placeholder="Review thay đổi" maxlength="180" value="${h(draft.title)}"></label>
-      <label class="start-field">Yêu cầu task · mỗi dòng một tiêu chí<textarea id="start-requirements" rows="3" placeholder="Ví dụ: Giữ quy tắc làm tròn [calculateTotal]">${h(draft.task)}</textarea></label>
+    body = `<label class="start-field">${h(L('form.prTitleLabel'))}<input id="start-title" placeholder="${h(L('form.prTitlePlaceholder'))}" maxlength="180" value="${h(draft.title)}"></label>
+      <label class="start-field">${h(L('form.taskLabel'))}<textarea id="start-requirements" rows="3" placeholder="${h(L('form.taskPlaceholder'))}">${h(draft.task)}</textarea></label>
       <div class="pair">
-        <label class="start-field">Trước PR<textarea spellcheck="false" id="start-before" rows="7" placeholder="JavaScript hoặc TypeScript">${h(draft.before)}</textarea></label>
-        <label class="start-field">Sau PR<textarea spellcheck="false" id="start-after" rows="7" placeholder="JavaScript hoặc TypeScript">${h(draft.after)}</textarea></label>
+        <label class="start-field">${h(L('common.beforePr'))}<textarea spellcheck="false" id="start-before" rows="7" placeholder="${h(L('form.codePlaceholder'))}">${h(draft.before)}</textarea></label>
+        <label class="start-field">${h(L('common.afterPr'))}<textarea spellcheck="false" id="start-after" rows="7" placeholder="${h(L('form.codePlaceholder'))}">${h(draft.after)}</textarea></label>
       </div>
-      <p>Dán hai phiên bản của cùng một tệp. Phân tích tĩnh bằng Web Worker cục bộ trên máy.</p>
+      <p>${h(L('form.pasteHint'))}</p>
       <div class="row wrap start-actions">
-        ${btn('start-analyze', pending ? 'Đang phân tích…' : 'Phân tích mã', 'Workflow', 'primary', `data-val="paste"${pending ? ' disabled' : ''}`)}
-        <span id="start-cancel-slot">${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}</span>
+        ${btn('start-analyze', h(pending ? L('form.busyBtn') : L('form.pasteBtn')), 'Workflow', 'primary', `data-val="paste"${pending ? ' disabled' : ''}`)}
+        <span id="start-cancel-slot">${pending ? btn('cancel-load', h(L('start.cancelLoad')), 'X', 'outline') : ''}</span>
       </div>`;
   } else {
     const draft = state.drafts?.folders || { title: '', task: '' };
-    body = `<label class="start-field">Tiêu đề PR<input id="start-title" placeholder="Review thay đổi" maxlength="180" value="${h(draft.title)}"></label>
-      <label class="start-field">Yêu cầu task · mỗi dòng một tiêu chí<textarea id="start-requirements" rows="3" placeholder="Ví dụ: Giữ quy tắc làm tròn [calculateTotal]">${h(draft.task)}</textarea></label>
+    body = `<label class="start-field">${h(L('form.prTitleLabel'))}<input id="start-title" placeholder="${h(L('form.prTitlePlaceholder'))}" maxlength="180" value="${h(draft.title)}"></label>
+      <label class="start-field">${h(L('form.taskLabel'))}<textarea id="start-requirements" rows="3" placeholder="${h(L('form.taskPlaceholder'))}">${h(draft.task)}</textarea></label>
       <div class="pair">
-        <label class="start-field">Thư mục trước PR<input type="file" webkitdirectory multiple id="start-before"></label>
-        <label class="start-field">Thư mục sau PR<input type="file" webkitdirectory multiple id="start-after"></label>
+        <label class="start-field">${h(L('form.foldersBefore'))}<input type="file" webkitdirectory multiple id="start-before"></label>
+        <label class="start-field">${h(L('form.foldersAfter'))}<input type="file" webkitdirectory multiple id="start-after"></label>
       </div>
-      <p>Chọn hai thư mục gốc tương ứng. Chỉ đọc JS, TS và tsconfig.json. Không đối chiếu tệp ngoài phạm vi như CSS, SQL hay tài nguyên.</p>
+      <p>${h(L('form.foldersHint'))}</p>
       <div class="row wrap start-actions">
-        ${btn('start-analyze', pending ? 'Đang phân tích…' : 'Phân tích hai thư mục', 'Workflow', 'primary', `data-val="folders"${pending ? ' disabled' : ''}`)}
-        <span id="start-cancel-slot">${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}</span>
+        ${btn('start-analyze', h(pending ? L('form.busyBtn') : L('form.foldersBtn')), 'Workflow', 'primary', `data-val="folders"${pending ? ' disabled' : ''}`)}
+        <span id="start-cancel-slot">${pending ? btn('cancel-load', h(L('start.cancelLoad')), 'X', 'outline') : ''}</span>
       </div>`;
   }
 
-  return `<div class="start-tabs" role="tablist" aria-label="Chọn nguồn dữ liệu cục bộ">
+  return `<div class="start-tabs" role="tablist" aria-label="${h(L('start.tabListAria'))}">
       ${tabs
         .map(([id, label]) =>
           btn(
             'start-tab',
-            h(label) + (smallReport && (id === 'paste' || id === 'folders') ? ' · thiếu Worker' : ''),
+            h(label) + (smallReport && ['github_pr', 'paste', 'folders'].includes(id) ? h(L('start.workerSuffix')) : ''),
             '',
             kind === id ? 'active' : 'outline',
             `role="tab" aria-selected="${kind === id}" data-val="${id}"`,
@@ -265,14 +382,15 @@ function startSourceForm(state) {
 
 function renderStartFeedbackHtml(state) {
   const active = state.hasActiveSession ? state.activeModel : null;
+  const isDrift = state.error?.code === 'gh_snapshot_changed';
   const errorBox = state.error
     ? `<div class="start-alert" role="alert">
-        <div class="start-alert-head">${ico('CircleAlert', 18)}<strong>Không thể mở nguồn đã chọn</strong></div>
+        <div class="start-alert-head">${ico('CircleAlert', 18)}<strong>${h(isDrift ? L('gh.snapshotChangedTitle') : L('start.errorHeading'))}</strong></div>
         <p>${h(state.error.message)}</p>
         <div class="row wrap start-actions">
-          ${btn('retry-start', 'Thử lại', 'RotateCcw', 'outline tiny')}
-          ${initial.metadata?.demo ? btn('start-sample', 'Mở PR mẫu [MẪU]', 'FlaskConical', 'outline tiny') : ''}
-          ${active ? btn('cancel-switch', 'Quay lại phiên đang mở', 'Undo2', 'primary tiny') : ''}
+          ${isDrift ? btn('reload-github-pr', h(L('gh.reloadLatestBtn')), 'RotateCcw', 'primary tiny') : btn('retry-start', h(L('common.retry')), 'RotateCcw', 'outline tiny')}
+          ${initial.metadata?.demo ? btn('start-sample', h(L('start.openSampleBtn')), 'FlaskConical', 'outline tiny') : ''}
+          ${active ? btn('cancel-switch', h(L('start.backToActive')), 'Undo2', 'outline tiny') : ''}
         </div>
       </div>`
     : '';
@@ -282,8 +400,8 @@ function renderStartFeedbackHtml(state) {
         <div class="start-alert-head">${ico('Info', 18)}<span class="start-badge">${h(state.unavailableNotice.badge)}</span><strong>${h(state.unavailableNotice.title)}</strong></div>
         <p>${h(state.unavailableNotice.message)}</p>
         <div class="row wrap start-actions">
-          ${btn('start-tab', state.unavailableNotice.fallbackTab === 'cli' ? 'Mở hướng dẫn Git CLI' : 'Mở thẻ JSON / CI', 'ChevronRight', 'outline tiny', `data-val="${h(state.unavailableNotice.fallbackTab || 'cli')}"`)}
-          ${btn('dismiss-notice', 'Đã hiểu', 'Check', 'link tiny')}
+          ${btn('start-tab', h(state.unavailableNotice.fallbackTab === 'cli' ? L('start.openCliGuide') : L('start.openJsonTab')), 'ChevronRight', 'outline tiny', `data-val="${h(state.unavailableNotice.fallbackTab || 'cli')}"`)}
+          ${btn('dismiss-notice', h(L('start.dismissNotice')), 'Check', 'link tiny')}
         </div>
       </div>`
     : '';
@@ -299,22 +417,33 @@ function updateStartFeedback(pendingKind = null) {
   const pending = Boolean(state.pendingLoad);
   const submitBtn = $(`[data-action="start-analyze"][data-val="${kind}"]`);
   if (submitBtn) {
-    submitBtn.disabled = pending;
-    const idleLabel =
-      kind === 'json' ? 'Mở báo cáo JSON' : kind === 'paste' ? 'Phân tích mã' : 'Phân tích hai thư mục';
-    const busyLabel = kind === 'json' ? 'Đang mở…' : 'Đang phân tích…';
-    const icon = kind === 'json' ? 'FolderOpen' : 'Workflow';
-    submitBtn.innerHTML = ico(icon) + (pending ? busyLabel : idleLabel);
+    if (kind === 'github_pr') {
+      const valid = renderGitHubTargetPreview($('#start-github-url')?.value || '').valid;
+      submitBtn.disabled = pending || !valid;
+      submitBtn.innerHTML = ico('GitPullRequest') + h(pending ? L('gh.loadingBtn') : L('gh.loadBtn'));
+    } else {
+      submitBtn.disabled = pending;
+      const idleLabel =
+        kind === 'json' ? L('form.jsonOpenBtn') : kind === 'paste' ? L('form.pasteBtn') : L('form.foldersBtn');
+      const busyLabel = kind === 'json' ? L('form.jsonBusyBtn') : L('form.busyBtn');
+      const icon = kind === 'json' ? 'FolderOpen' : 'Workflow';
+      submitBtn.innerHTML = ico(icon) + h(pending ? busyLabel : idleLabel);
+    }
   }
   const cancelSlot = $('#start-cancel-slot');
   if (cancelSlot) {
-    cancelSlot.innerHTML = pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : '';
+    cancelSlot.innerHTML = pending ? btn('cancel-load', h(L('start.cancelLoad')), 'X', 'outline') : '';
   }
+  updateGhProgressDom();
 }
 
 function syncStartDraftFromDom() {
   const state = startFlow.getState();
-  if (state.sourceTab === 'paste') {
+  if (state.sourceTab === 'github_pr') {
+    startFlow.setSourceDraft('github_pr', {
+      url: $('#start-github-url')?.value || '',
+    });
+  } else if (state.sourceTab === 'paste') {
     startFlow.setSourceDraft('paste', {
       title: $('#start-title')?.value || '',
       task: $('#start-requirements')?.value || '',
@@ -329,67 +458,80 @@ function syncStartDraftFromDom() {
   }
 }
 
+function bindStartInputs() {
+  const urlInput = $('#start-github-url');
+  if (urlInput) {
+    urlInput.oninput = () => {
+      const val = urlInput.value;
+      startFlow.setSourceDraft('github_pr', { url: val });
+      const preview = renderGitHubTargetPreview(val);
+      const box = $('#gh-target-preview');
+      if (box) box.innerHTML = preview.html;
+      const submitBtn = $('[data-action="start-analyze"][data-val="github_pr"]');
+      if (submitBtn) submitBtn.disabled = Boolean(startFlow.getState().pendingLoad) || !preview.valid;
+    };
+  }
+  for (const id of ['#start-title', '#start-requirements', '#start-before', '#start-after']) {
+    const el = $(id);
+    if (!el || el.type === 'file') continue;
+    el.oninput = () => syncStartDraftFromDom();
+  }
+}
+
 function renderStartScreen() {
   observer?.disconnect();
   const state = startFlow.getState();
   const hasSample = initial.metadata?.demo === true;
   const active = state.hasActiveSession ? state.activeModel : null;
-  document.title = formatDocumentTitle('start', active, state.activeImportMeta);
+  document.title = formatDocumentTitle('start', active, state.activeImportMeta, currentLang);
 
-  const readySources = getAvailableSources({ hasSample, smallReport });
-  const unavailableSources = SOURCE_CATALOG.filter((item) => item.group === 'unavailable');
-  const guideSteps = hasSample
-    ? START_GUIDE_STEPS
-    : [
-        {
-          step: '1',
-          title: 'Chọn nguồn cục bộ khả dụng',
-          detail: smallReport
-            ? 'Mở báo cáo JSON / kết quả CI schema 2, hoặc chạy lệnh Git CLI chỉ đọc commit để xuất báo cáo.'
-            : 'Mở báo cáo JSON / kết quả CI schema 2, chạy Git CLI, hoặc dùng Dán code / Hai thư mục.',
-        },
-        ...START_GUIDE_STEPS.slice(1),
-      ];
+  const readySources = getAvailableSources({ hasSample, smallReport, lang: currentLang });
+  const unavailableSources = getSourceCatalog(currentLang, { hasSample }).filter((item) => item.group === 'unavailable');
+  const guideSteps = getStartGuideSteps(currentLang, { hasSample, smallReport });
+  const guarantees = getDataGuarantees(currentLang);
   const heroCopy = hasSample
-    ? `<div class="row wrap"><span class="start-badge">[BẮT ĐẦU · DF-602]</span><span class="start-badge">[MẪU] northstar/storefront #248</span></div>
-          <h1>Hiểu dữ liệu trước khi review, bắt đầu bản mẫu ngay</h1>
-          <p>Mở PR mẫu <code>northstar/storefront #248</code> (lỗi làm tròn <code>21,59 → 21,5892</code> tại <code>pricing.ts:6</code>) chỉ với 1 chạm — không cần token, dán mã nguồn hay chỉnh HTML.</p>
+    ? `<div class="row wrap"><span class="start-badge">${h(L('start.heroBadge'))}</span><span class="start-badge">${h(L('start.heroBadgeSample'))}</span></div>
+          <h1>${h(L('start.heroTitleSample'))}</h1>
+          <p>${h(L('start.heroDescSample'))}</p>
           <div class="row wrap start-actions">
-            ${btn('start-sample', 'Bắt đầu review mẫu ngay', 'FlaskConical', 'primary start-cta')}
-            ${btn('start-tab', 'Mở báo cáo JSON / CI', 'FolderOpen', 'outline', 'data-val="json"')}
-            ${btn('start-tab', 'Xem lệnh Git CLI', 'Terminal', 'outline', 'data-val="cli"')}
+            ${btn('start-sample', h(L('start.heroCtaSample')), 'FlaskConical', 'primary start-cta')}
+            ${!smallReport ? btn('start-tab', h(L('start.heroCtaGithub')), 'GitPullRequest', 'outline', 'data-val="github_pr"') : ''}
+            ${btn('start-tab', h(L('start.heroCtaJson')), 'FolderOpen', 'outline', 'data-val="json"')}
+            ${btn('start-tab', h(L('start.heroCtaCli')), 'Terminal', 'outline', 'data-val="cli"')}
           </div>
-          <small>Thiết lập ban đầu (mở file HTML hoặc chạy <code>npm ci &amp;&amp; npm start</code>) tách riêng khỏi số thao tác trong ứng dụng (vào mẫu: 1 thao tác).</small>`
-    : `<div class="row wrap"><span class="start-badge">[ĐỔI NGUỒN · BÁO CÁO HTML]</span></div>
-          <h1>Đổi nguồn review cục bộ trên bản báo cáo này</h1>
-          <p>Bản HTML do CLI xuất không nhúng PR mẫu. Hãy chọn báo cáo JSON, nhập kết quả CI <code>schema: 2</code>${smallReport ? ' hoặc chạy lệnh Git CLI chỉ đọc commit.' : ', chạy lệnh Git CLI chỉ đọc commit, hoặc dùng Dán code / Hai thư mục.'}</p>
+          <small>${h(L('start.heroFootSample'))}</small>`
+    : `<div class="row wrap"><span class="start-badge">${h(L('start.heroBadgeCli'))}</span></div>
+          <h1>${h(L('start.heroTitleCli'))}</h1>
+          <p>${h(L(smallReport ? 'start.heroDescCliNoWorker' : 'start.heroDescCliWorker'))}</p>
           <div class="row wrap start-actions">
-            ${btn('start-tab', 'Mở báo cáo JSON / CI', 'FolderOpen', 'primary start-cta', 'data-val="json"')}
-            ${btn('start-tab', 'Xem lệnh Git CLI', 'Terminal', 'outline', 'data-val="cli"')}
+            ${!smallReport ? btn('start-tab', h(L('start.heroCtaGithub')), 'GitPullRequest', 'primary start-cta', 'data-val="github_pr"') : ''}
+            ${btn('start-tab', h(L('start.heroCtaJson')), 'FolderOpen', smallReport ? 'primary start-cta' : 'outline', 'data-val="json"')}
+            ${btn('start-tab', h(L('start.heroCtaCli')), 'Terminal', 'outline', 'data-val="cli"')}
           </div>
-          <small>${smallReport ? 'Chế độ Dán code và Hai thư mục cần Web Worker nên chỉ dùng được trên bản đầy đủ release/DiffFox.html hoặc khi chạy npm start.' : 'Phiên đang mở chỉ bị thay thế sau khi nguồn mới nạp thành công hoàn toàn.'}</small>`;
+          <small>${h(L(smallReport ? 'start.heroFootCliNoWorker' : 'start.heroFootCliWorker'))}</small>`;
 
   const activeBanner = active
-    ? `<section class="card start-active-banner" aria-label="Phiên đang mở">
+    ? `<section class="card start-active-banner" aria-label="${h(L('start.activeBadge'))}">
         <div class="start-active-head">
-          <span class="start-badge">[PHIÊN ĐANG MỞ]</span>
-          <strong>${h(active.metadata?.title || 'Phiên review hiện tại')}</strong>
-          <small>${complete()}/${rows.length} đã kiểm tra · ${review.notes.length} ghi chú</small>
+          <span class="start-badge">${h(L('start.activeBadge'))}</span>
+          <strong>${h(active.metadata?.title || L('start.activeFallbackTitle'))}</strong>
+          <small>${h(L('start.activeStats', { done: complete(), total: rows.length, notes: review.notes.length }))}</small>
         </div>
         ${renderIdentityStrip(active, state.activeImportMeta)}
         <div class="row wrap start-actions">
-          ${btn('cancel-switch', 'Hủy & quay lại phiên đang mở (Esc)', 'Undo2', 'primary')}
-          <small>Chưa đổi nguồn cho tới khi nguồn mới nạp thành công hoàn toàn.</small>
+          ${btn('cancel-switch', h(L('start.cancelEsc')), 'Undo2', 'primary')}
+          <small>${h(L('start.activeNote'))}</small>
         </div>
       </section>`
     : '';
 
   $('#app').innerHTML = `<header><div class="top">
       <div class="brand">${logo}DiffFox</div><div class="sep"></div>
-      <span class="start-badge">[CỤC BỘ · 0 MẠNG · 0 TOKEN]</span>
+      <span class="start-badge">${h(L('start.headerBadge'))}</span>
       <div class="grow"></div>
-      ${ib('help', 'Hướng dẫn và phạm vi phân tích', 'CircleHelp')}
-      ${active ? btn('cancel-switch', 'Quay lại phiên đang mở', 'Undo2', 'outline') : ''}
+      ${renderLangSwitch()}
+      ${ib('help', L('start.helpTitle'), 'CircleHelp')}
+      ${active ? btn('cancel-switch', h(L('start.backToActive')), 'Undo2', 'outline') : ''}
     </div></header>
     <main class="start-main">
       ${activeBanner}
@@ -397,13 +539,13 @@ function renderStartScreen() {
         <div class="start-hero-copy">
           ${heroCopy}
         </div>
-        <div class="start-guarantees" aria-label="Cam kết minh bạch dữ liệu">
-          <h2>${ico('Info', 18)} Minh bạch dữ liệu &amp; giới hạn</h2>
-          <ul>${DATA_GUARANTEES.map((line) => `<li>${h(line)}</li>`).join('')}</ul>
+        <div class="start-guarantees" aria-label="${h(L('start.guaranteesTitle'))}">
+          <h2>${ico('Info', 18)} ${h(L('start.guaranteesTitle'))}</h2>
+          <ul>${guarantees.map((line) => `<li>${h(line)}</li>`).join('')}</ul>
         </div>
       </section>
 
-      <section class="card start-steps" aria-label="Hướng dẫn 3 bước">
+      <section class="card start-steps" aria-label="${h(L('modal.helpStartSteps'))}">
         ${guideSteps
           .map(
             (item) => `<div class="start-step">
@@ -418,8 +560,8 @@ function renderStartScreen() {
 
       <div class="start-grid">
         <section class="card start-card">
-          <h2>${ico('ListChecks', 19)} Nguồn dùng được ngay</h2>
-          <p>Chọn nguồn cục bộ để bắt đầu hoặc đổi sang dự án khác. Phiên cũ chỉ thay thế khi nguồn mới nạp thành công.</p>
+          <h2>${ico('ListChecks', 19)} ${h(L('start.readyTitle'))}</h2>
+          <p>${h(L('start.readyDesc'))}</p>
           <div class="start-source-list">
             ${readySources
               .map(
@@ -430,13 +572,13 @@ function renderStartScreen() {
               )
               .join('')}
           </div>
-          ${smallReport ? '<small>Lưu ý: Dán code và Hai thư mục cần Web Worker nên không khả dụng trên bản HTML rút gọn mở qua file://.</small>' : ''}
+          ${smallReport ? `<small>${h(L('start.smallReportNote'))}</small>` : ''}
           ${startSourceForm(state)}
         </section>
 
         <section class="card start-card is-unavailable-panel">
-          <h2>${ico('Unplug', 19)} Nguồn chưa tích hợp</h2>
-          <p>Các kết nối bên dưới bị khóa rõ trên bản này và <b>không thu token</b>. Bấm vào thẻ để xem hướng thay thế cục bộ.</p>
+          <h2>${ico('Unplug', 19)} ${h(L('start.unavailableTitle'))}</h2>
+          <p>${h(L('start.unavailableDesc'))}</p>
           <div class="start-source-list">
             ${unavailableSources
               .map(
@@ -444,7 +586,7 @@ function renderStartScreen() {
                   <span class="start-badge is-locked">${h(src.badge)}</span>
                   <strong>${h(src.title)}</strong>
                   <small>${h(src.description)}</small>
-                  <span class="start-unavailable-cta">Xem lý do &amp; hướng thay thế</span>
+                  <span class="start-unavailable-cta">${h(L('start.unavailableCta'))}</span>
                 </button>`,
               )
               .join('')}
@@ -452,95 +594,192 @@ function renderStartScreen() {
         </section>
       </div>
     </main>`;
+  bindStartInputs();
 }
 
 function openStartScreen(sourceTab) {
+  abortActiveFetch();
+  terminateWorker();
   startFlow.openStartScreen({ sourceTab });
   renderStartScreen();
 }
 
 function cancelSwitchSource() {
+  abortActiveFetch();
   terminateWorker();
   const next = startFlow.cancelToActiveSession();
   if (next.view === 'review' && model) {
-    document.title = formatDocumentTitle('review', model, review?.importMeta);
+    document.title = formatDocumentTitle('review', model, review?.importMeta, currentLang);
     render();
   } else {
     renderStartScreen();
   }
 }
 
+function switchLanguage(nextLang) {
+  const normalized = saveLocale(nextLang, safeGetStorage);
+  if (normalized === currentLang) return;
+  currentLang = normalized;
+  document.documentElement.lang = currentLang;
+  startFlow.setLocale(currentLang);
+
+  // Zero network calls, zero PR reloads, zero Worker termination.
+  if (startFlow.getState().view === 'start' || !model) {
+    syncStartDraftFromDom();
+    const techOpen = Boolean($('#gh-tech-details')?.open);
+    renderStartScreen();
+    if (techOpen && $('#gh-tech-details')) $('#gh-tech-details').open = true;
+    return;
+  }
+
+  const vp = getViewport();
+  const isExpanded = Boolean($('.workspace')?.classList.contains('expanded'));
+  const sideScrollTop = $('#side > .scroll')?.scrollTop || 0;
+  const winX = window.scrollX || 0;
+  const winY = window.scrollY || 0;
+  const fileQuery = $('#file-search')?.value || '';
+  const scopeOpen = Boolean($('#gh-scope-details')?.open);
+
+  signals = findings(model, { lang: currentLang });
+  document.title = formatDocumentTitle('review', model, review?.importMeta, currentLang);
+  render({ viewport: vp, expanded: isExpanded, scopeOpen });
+
+  if ($('#file-search') && fileQuery) {
+    $('#file-search').value = fileQuery;
+    $('#file-list').innerHTML = fileList(fileQuery);
+  }
+  const scrollBox = $('#side > .scroll');
+  if (scrollBox) scrollBox.scrollTop = sideScrollTop;
+  window.scrollTo({ left: winX, top: winY, behavior: 'instant' });
+}
+
 function showStartHelp() {
   const hasSample = initial.metadata?.demo === true;
-  const guideSteps = hasSample
-    ? START_GUIDE_STEPS
-    : [
-        {
-          step: '1',
-          title: 'Chọn nguồn cục bộ khả dụng',
-          detail: smallReport
-            ? 'Mở báo cáo JSON / kết quả CI schema 2, hoặc chạy lệnh Git CLI chỉ đọc commit.'
-            : 'Mở báo cáo JSON / kết quả CI schema 2, chạy Git CLI, hoặc dùng Dán code / Hai thư mục.',
-        },
-        ...START_GUIDE_STEPS.slice(1),
-      ];
+  const guideSteps = getStartGuideSteps(currentLang, { hasSample, smallReport });
+  const guarantees = getDataGuarantees(currentLang);
   modal(
-    'Hướng dẫn bắt đầu nhanh',
-    `<h3>3 bước ngắn</h3>
+    h(L('modal.helpStartTitle')),
+    `<h3>${h(L('modal.helpStartSteps'))}</h3>
     <ul>${guideSteps.map((s) => `<li><b>${h(s.step)}. ${h(s.title)}:</b> ${h(s.detail)}</li>`).join('')}</ul>
-    <h3>Minh bạch dữ liệu</h3>
-    <ul>${DATA_GUARANTEES.map((line) => `<li>${h(line)}</li>`).join('')}</ul>
-    <p>${hasSample ? 'Mở PR mẫu <code>[MẪU]</code> để trải nghiệm đầy đủ không cần token, hoặc dùng Git CLI / báo cáo JSON cho repo thật.' : 'Bản HTML do CLI xuất không nhúng PR mẫu. Hãy dùng báo cáo JSON / kết quả CI hoặc lệnh Git CLI chỉ đọc commit.'} Các nguồn GitHub PR live và Git local trực tiếp hiện ở trạng thái <code>[CHƯA TÍCH HỢP]</code>.</p>`,
-    btn('dismiss', 'Đã hiểu', 'Check', 'primary'),
+    <h3>${h(L('modal.helpStartTransparency'))}</h3>
+    <ul>${guarantees.map((line) => `<li>${h(line)}</li>`).join('')}</ul>
+    <p>${h(L(hasSample ? 'modal.helpStartFootSample' : 'modal.helpStartFootCli'))} ${h(L('modal.helpStartLocked'))}</p>`,
+    btn('dismiss', h(L('common.gotIt')), 'Check', 'primary'),
   );
 }
 
-function render() {
+function renderGitHubScopeStrip(scopeOpen = false) {
+  const gh = meta?.github;
+  if (!gh) return '';
+  const idx = flowIndex();
+  const incomplete = isGitHubScopeIncomplete(model);
+  const badgeText = L(incomplete ? 'ghScope.badgeIncomplete' : 'ghScope.badgeVerified');
+  const line = formatGitHubScopeLine(gh, currentLang);
+  const metaParts = [
+    L('ghScope.uniquePart', { unique: gh.uniqueFileCount ?? 0, expected: gh.expectedChangedFiles ?? 0 }),
+    gh.duplicateFileCount > 0 ? L('ghScope.dupPart', { count: gh.duplicateFileCount }) : '',
+    gh.baseAdvanced ? L('ghScope.baseAdvanced', { count: gh.behindBy || 0 }) : '',
+  ].filter(Boolean);
+  const safePath = (p) => (idx.isPathExcluded(p) ? L('common.maskedPath') : p);
+  const formatEntry = (entry, extra = '') => {
+    const label = entry.previousPath
+      ? `${safePath(entry.previousPath)} → ${safePath(entry.path)}`
+      : safePath(entry.path);
+    return `<li><code>${h(label)}</code>${extra ? ' · ' + h(extra) : ''}</li>`;
+  };
+  const cov = gh.coverage || { analyzed: [], skipped: [], unverified: [] };
+  const reasonLabel = (entry) =>
+    L(`ghScope.reason.${entry.reason}`, { cap: entry.cap ?? gh.maxSourceFiles ?? 150, status: entry.httpStatus ?? 'error' });
+
+  return `<section class="card gh-scope-bar ${incomplete ? 'is-incomplete' : ''}" aria-label="${h(L('md.githubScopeTitle'))}">
+    <div class="gh-scope-row">
+      <span class="gh-scope-badge ${incomplete ? 'is-incomplete' : ''}">${h(badgeText)}</span>
+      <strong>${h(line)}</strong>
+    </div>
+    <details class="gh-scope-details" id="gh-scope-details"${scopeOpen ? ' open' : ''}>
+      <summary>${h(L('ghScope.detailsSummary', { meta: metaParts.join(' · ') }))}</summary>
+      <div class="gh-scope-body">
+        <div class="gh-scope-shas">
+          <span>${h(L('ghScope.shaRow', { mergeBase: gh.mergeBaseSha || meta.baseSha || '', head: gh.headSha || meta.headSha || '' }))}</span>
+          ${gh.baseAdvanced ? `<span>${h(L('ghScope.baseTipRow', { baseTip: gh.baseTipSha || '', count: gh.behindBy || 0 }))}</span>` : ''}
+          ${gh.usedForkFallback ? `<span>${h(L('ghScope.forkFallbackNote'))}</span>` : ''}
+          <span>${h(L('ghScope.contextNote'))}</span>
+        </div>
+        ${gh.duplicateFileCount > 0 ? `<p class="gh-scope-warn">${h(L('ghScope.duplicateWarn', { count: gh.duplicateFileCount, paths: (gh.duplicatePaths || []).map(safePath).join(', ') }))}</p>` : ''}
+        ${gh.missingFileCount > 0 ? `<p class="gh-scope-warn">${h(L('ghScope.countMismatchMissing', { count: gh.missingFileCount, unique: gh.uniqueFileCount, expected: gh.expectedChangedFiles }))}</p>` : ''}
+        ${gh.extraFileCount > 0 ? `<p class="gh-scope-warn">${h(L('ghScope.countMismatchExtra', { unique: gh.uniqueFileCount, expected: gh.expectedChangedFiles }))}</p>` : ''}
+        ${cov.unverified?.length ? `<div class="gh-scope-group"><b>${h(L('ghScope.groupUnverified', { count: cov.unverified.length }))}</b><ul>${cov.unverified.map((e) => formatEntry(e, reasonLabel(e))).join('')}</ul></div>` : ''}
+        ${cov.skipped?.length ? `<div class="gh-scope-group"><b>${h(L('ghScope.groupSkipped', { count: cov.skipped.length }))}</b><ul>${cov.skipped.map((e) => formatEntry(e, reasonLabel(e))).join('')}</ul></div>` : ''}
+        ${cov.analyzed?.length ? `<div class="gh-scope-group"><b>${h(L('ghScope.groupAnalyzed', { count: cov.analyzed.length }))}</b><ul>${cov.analyzed.map((e) => {
+          const tags = [
+            e.previousPath ? L('ghScope.renamedTag') : '',
+            e.patchTruncated ? L('ghScope.patchTruncatedTag') : '',
+          ].filter(Boolean).join(', ');
+          return formatEntry(e, tags);
+        }).join('')}</ul></div>` : ''}
+      </div>
+    </details>
+  </section>`;
+}
+
+function render(opts = {}) {
   observer?.disconnect();
+  const isExpanded = Boolean(opts.expanded);
   $('#app').innerHTML = `<header><div class="top">
     <div class="brand">${logo}DiffFox</div><div class="sep"></div>
     <div class="repo">${ico('Github', 20)}<span>${h(meta.repo)}</span>
     ${meta.pr ? `<span class="pr">${ico('GitPullRequest', 14)} #${h(meta.pr)}</span>` : ''}</div>
     <div class="grow"></div>
-    ${meta.demo ? `<span class="demo">${ico('FlaskConical', 15)} [MẪU]</span>` : ''}
-    ${ib('help', 'Hướng dẫn và phạm vi phân tích', 'CircleHelp')}
-    ${btn('ai-review', '<span>AI review</span>', 'Sparkles', 'ai-launch', 'aria-label="AI review" title="AI review"')}
-    ${btn('switch-source', 'Đổi nguồn', 'FolderOpen', 'outline openbtn')}</div>
+    ${meta.demo ? `<span class="demo">${ico('FlaskConical', 15)} ${h(L('sourceTag.sample'))}</span>` : ''}
+    ${renderLangSwitch()}
+    ${ib('help', L('start.helpTitle'), 'CircleHelp')}
+    ${btn('ai-review', `<span>${h(L('review.aiReview'))}</span>`, 'Sparkles', 'ai-launch', `aria-label="${h(L('review.aiReview'))}" title="${h(L('review.aiReview'))}"`)}
+    ${btn('switch-source', h(L('review.switchSource')), 'FolderOpen', 'outline openbtn')}</div>
     ${renderIdentityStrip(model, review?.importMeta)}</header>
     <main><section class="intro"><div class="intro-text"><h1>${h(meta.title)}</h1>
       <div class="meta"><span class="refs" title="${h((meta.baseSha || '') + ' / ' + (meta.headSha || ''))}">
-        ${ico('GitBranch', 16)}<code>${h(meta.head)}</code> <span>vào</span> <code>${h(meta.base)}</code></span>
-        <i></i><button class="filecount" data-action="files">${ico('Files', 16)} ${model.files.length} tệp thay đổi</button>
+        ${ico('GitBranch', 16)}<code>${h(meta.head)}</code> <span>${h(L('review.into'))}</span> <code>${h(meta.base)}</code></span>
+        <i></i><button class="filecount" data-action="files">${ico('Files', 16)} ${h(L('review.filesChanged', { count: model.files.length }))}</button>
         ${colorCount({ added: total('added'), removed: total('removed') })}
-        ${flags() ? btn('help', flags() + ' cảnh báo', 'TriangleAlert', 'warning tiny') : ''}
+        ${flags() ? btn('help', h(L('review.warnings', { count: flags() })), 'TriangleAlert', 'warning tiny') : ''}
       </div></div><div class="intro-actions"><div id="progress"></div>
-      ${btn('export', 'Tổng kết review', 'ClipboardCheck', 'primary')}</div></section>
+      ${btn('export', h(L('review.exportSummary')), 'ClipboardCheck', 'primary')}</div></section>
     <div id="verdict" aria-live="polite"></div>
-    <section class="card" id="cases" aria-label="Đối chiếu hành vi"></section>
-    <div class="workspace">
+    <section class="card" id="cases" aria-label="${h(L('ev.title'))}"></section>
+    ${renderGitHubScopeStrip(Boolean(opts.scopeOpen))}
+    <div class="workspace${isExpanded ? ' expanded' : ''}">
       <section class="canvas card"><div class="bar">
-        <h2>${ico('Workflow', 20)} Sơ đồ luồng</h2>
+        <h2>${ico('Workflow', 20)} ${h(L('review.flowDiagram'))}</h2>
         <div id="modes"></div>
-        <div class="actions">${ib('search', 'Tìm hàm hoặc tệp (/)', 'Search')}${ib('expand', 'Phóng to sơ đồ', 'Expand')}</div>
+        <div class="actions">${ib('search', L('review.searchTitle'), 'Search')}${ib('expand', L(isExpanded ? 'review.collapseTitle' : 'review.expandTitle'), isExpanded ? 'Shrink' : 'Expand')}</div>
       </div>
       <div class="field"><div id="stage"></div><span id="scope"></span>
-        <div class="zoom">${ib('minus', 'Thu nhỏ', 'Minus')}<button id="percent" data-action="fit" title="Thu gọn vừa khung">100%</button>${ib('plus', 'Phóng to', 'Plus')}<div class="sep"></div>${ib('fit', 'Vừa khung', 'Scan')}</div>
+        <div class="zoom">${ib('minus', L('review.zoomOut'), 'Minus')}<button id="percent" data-action="fit" title="${h(L('review.fitTitle'))}">100%</button>${ib('plus', L('review.zoomIn'), 'Plus')}<div class="sep"></div>${ib('fit', L('review.fit'), 'Scan')}</div>
       </div>
-      <footer>${['modified', 'added', 'removed', 'same'].map((state) => `<span class="${state}"><i></i>${states[state]}</span>`).join('')}
-      <div class="grow"></div>${ib('help', 'Cách đọc sơ đồ', 'Info')}</footer></section>
+      <footer>${['modified', 'added', 'removed', 'same'].map((state) => `<span class="${state}"><i></i>${h(stateText(state))}</span>`).join('')}
+      <div class="grow"></div>${ib('help', L('review.howToRead'), 'Info')}</footer></section>
       <aside class="card" id="side"></aside></div>
     </main>`;
   bindStage();
-  refresh();
-  observer = new ResizeObserver(fit);
-  observer.observe($('#stage'));
+  refresh({ viewport: opts.viewport || null });
+  const stage = $('#stage');
+  lastStageSize = stage ? `${stage.clientWidth}x${stage.clientHeight}` : '';
+  observer = new ResizeObserver(() => {
+    const s = $('#stage');
+    if (!s) return;
+    const size = `${s.clientWidth}x${s.clientHeight}`;
+    if (size === lastStageSize) return;
+    lastStageSize = size;
+    fit();
+  });
+  if (stage) observer.observe(stage);
 }
-function refresh() {
+function refresh(opts = {}) {
   $('#modes').innerHTML = buttons(
     [
-      ['old', 'Trước PR'],
-      ['current', 'Sau PR'],
-      ['both', 'So sánh'],
+      ['old', L('common.beforePr')],
+      ['current', L('common.afterPr')],
+      ['both', L('common.compare')],
     ],
     mode,
     'mode',
@@ -549,11 +788,18 @@ function refresh() {
     n = rows.length;
   const idx = flowIndex();
   $('#progress').innerHTML =
-    `<span class="ring" style="--p:${n ? (360 * k) / n : 0}deg"></span><span><b>${k}/${n}</b> đã kiểm tra</span>`;
-  draw(model, mode, panel?.node || '', panel?.row != null && rows[panel.row] ? rows[panel.row].ids : [], {
-    isNodeExcluded: (node) => idx.isNodeExcluded(node),
-    maskText: (text, path) => idx.maskLine(text, path),
-  });
+    `<span class="ring" style="--p:${n ? (360 * k) / n : 0}deg"></span><span>${h(L('review.checkedCount', { done: k, total: n }))}</span>`;
+  draw(
+    model,
+    mode,
+    panel?.node || '',
+    panel?.row != null && rows[panel.row] ? rows[panel.row].ids : [],
+    {
+      isNodeExcluded: (node) => idx.isNodeExcluded(node),
+      maskText: (text, path) => idx.maskLine(text, path),
+    },
+    { lang: currentLang, viewport: opts.viewport || null },
+  );
   side();
 }
 function side() {
@@ -562,14 +808,14 @@ function side() {
   if (panel) area.innerHTML = inspector();
   else {
     area.innerHTML = `<nav>${[
-      ['checks', 'Kiểm tra', 'ListChecks'],
-      ['files', 'Tệp', 'Files'],
-      ['notes', 'Ghi chú', 'MessageSquare'],
+      ['checks', L('review.tabChecks'), 'ListChecks'],
+      ['files', L('review.tabFiles'), 'Files'],
+      ['notes', L('review.tabNotes'), 'MessageSquare'],
     ]
       .map(([id, title, icon]) =>
         btn(
           'tab',
-          title + (id === 'notes' && review.notes.length ? ' (' + review.notes.length + ')' : ''),
+          h(title) + (id === 'notes' && review.notes.length ? ' (' + review.notes.length + ')' : ''),
           icon,
           tab === id ? 'selected' : '',
           `data-val="${id}"`,
@@ -606,7 +852,7 @@ function rowButton(r) {
     ${
       r.kind === 'impact'
         ? `<small>${h(safeNodePath(first, idx))} · ${h(safeNodeName(last, idx))}${idx.isNodeExcluded(last) ? '' : '()'}</small>${flowStatus ? `<span class="flow-status-tag">${h(flowStatus.summaryText)}</span>` : ''}`
-        : `<small>${first ? `<code>${h(safeNodeName(first, idx))}${first.kind === 'function' && !idx.isNodeExcluded(first) ? '()' : ''}</code>${r.ids.length > 1 ? ' +' + (r.ids.length - 1) : ''}` : 'Chưa liên kết mã'}</small>`
+        : `<small>${first ? `<code>${h(safeNodeName(first, idx))}${first.kind === 'function' && !idx.isNodeExcluded(first) ? '()' : ''}</code>${r.ids.length > 1 ? ' +' + (r.ids.length - 1) : ''}` : h(L('review.unlinkedCode'))}</small>`
     }
     </span>${ico('ChevronRight', 16)}</button>`;
 }
@@ -616,13 +862,13 @@ function checks() {
     risks = rows.filter((r) => r.kind === 'impact');
   const tests = model.impacts.filter((i) => i.test);
   return `<section class="group"><div class="group-head"><span class="purple">${ico('Target', 19)}</span>
-    <h3>Yêu cầu task</h3><span class="num">${tasks.length}</span><div class="grow"></div>${ib('edit', 'Sửa yêu cầu', 'Pencil')}</div>
-    ${tasks.length ? tasks.map(rowButton).join('') : btn('edit', 'Nhập yêu cầu task', 'Plus', 'outline wide')}</section>
+    <h3>${h(L('review.taskReqs'))}</h3><span class="num">${tasks.length}</span><div class="grow"></div>${ib('edit', L('review.editReqs'), 'Pencil')}</div>
+    ${tasks.length ? tasks.map(rowButton).join('') : btn('edit', h(L('review.addTaskReqs')), 'Plus', 'outline wide')}</section>
     <section class="group"><div class="group-head"><span class="orange">${ico('Network', 19)}</span>
-    <h3>Luồng có thể bị ảnh hưởng</h3><span class="num">${risks.length}</span></div>
-    ${risks.length ? risks.map(rowButton).join('') : '<p>Chưa tìm được luồng gọi từ điểm vào không đổi. Vẫn cần kiểm tra thủ công.</p>'}</section>
-    ${tests.length ? `<section class="group"><h3>Kiểm thử có đường gọi</h3>${tests.map((t) => btn('node', h(safeNodePath(byId(t.id), idx)), 'FlaskConical', 'link', at(indexOf(t.id)))).join('')}</section>` : ''}
-    <button class="limits" data-action="help">${ico('Info', 16)}<span>Phân tích tĩnh · ${h(model.stats.headFiles)} tệp JS/TS sau PR</span>${ico('ChevronRight', 14)}</button>`;
+    <h3>${h(L('review.impactFlows'))}</h3><span class="num">${risks.length}</span></div>
+    ${risks.length ? risks.map(rowButton).join('') : `<p>${h(L('review.noImpacts'))}</p>`}</section>
+    ${tests.length ? `<section class="group"><h3>${h(L('review.testsWithPath'))}</h3>${tests.map((t) => btn('node', h(safeNodePath(byId(t.id), idx)), 'FlaskConical', 'link', at(indexOf(t.id)))).join('')}</section>` : ''}
+    <button class="limits" data-action="help">${ico('Info', 16)}<span>${h(L('review.staticFoot', { count: model.stats.headFiles }))}</span>${ico('ChevronRight', 14)}</button>`;
 }
 function fileList(q = '') {
   const idx = flowIndex();
@@ -637,11 +883,11 @@ function fileList(q = '') {
     paths
       .map((f) => {
         const excluded = idx.isPathExcluded(f.path);
-        const label = excluded ? MASKED_PATH : f.path;
+        const label = excluded ? L('common.maskedPath') : f.path;
         return `<button data-action="file" ${at(model.files.indexOf(f))} class="file-row" aria-label="${h(label)}">
     ${ico(review.viewed.includes(f.path) ? 'CircleCheck' : 'FileDiff')}<span>${h(label)}</span>${excluded ? '<span class="flow-status-tag">excluded_path</span>' : colorCount(f)}</button>`;
       })
-      .join('') || '<p>Không có tệp phù hợp.</p>'
+      .join('') || `<p>${h(L('review.noMatchingFiles'))}</p>`
   );
 }
 function extraChecks() {
@@ -663,30 +909,31 @@ function extraChecks() {
       'link tiny',
       at(indexOf(e.from)),
     );
-  const group = (title, data, render) =>
+  const group = (title, data, renderItem) =>
     data.length
-      ? `<details><summary>${title} (${data.length})</summary>
-      ${data.map(render).join('')}</details>`
+      ? `<details><summary>${h(title)} (${data.length})</summary>
+      ${data.map(renderItem).join('')}</details>`
       : '';
-  return `<section class="group"><h3>Đối chiếu phạm vi</h3>
-    <p>${changed.length - unlinked.length}/${changed.length} khai báo thay đổi đã được liên kết trực tiếp với yêu cầu. Kiểm tra phần còn lại để tìm thay đổi ngoài dự kiến.</p>
-    ${group('Chưa liên kết với task', unlinked, item)}
-    ${group('Lời gọi đã mất', removed, edge)}
-    ${group('Thay đổi điều kiện gọi', conditions, edge)}</section>`;
+  return `<section class="group"><h3>${h(L('review.coverageCheck'))}</h3>
+    <p>${h(L('review.coverageText', { linked: changed.length - unlinked.length, total: changed.length }))}</p>
+    ${group(L('review.unlinkedToTask'), unlinked, item)}
+    ${group(L('review.removedCalls'), removed, edge)}
+    ${group(L('review.changedGuards'), conditions, edge)}</section>`;
 }
 function files() {
-  return `<section class="group"><h3>Đã xem ${review.viewed.length}/${model.files.length} tệp</h3>
-    <input id="file-search" type="search" placeholder="Tìm theo đường dẫn" aria-label="Tìm theo đường dẫn">
+  return `<section class="group"><h3>${h(L('review.viewedFiles', { done: review.viewed.length, total: model.files.length }))}</h3>
+    <input id="file-search" type="search" placeholder="${h(L('review.searchPath'))}" aria-label="${h(L('review.searchPath'))}">
     <div id="file-list">${fileList()}</div>
-    <p>${model.files.filter((f) => f.test).length} tệp kiểm thử thay đổi. Kiểm tra cả phần ngoài sơ đồ như cấu hình, import và biến toàn cục.</p>
-    ${btn('help', 'Phạm vi phân tích', 'Info', 'link')}</section>${extraChecks()}`;
+    <p>${h(L('review.testFilesChanged', { count: model.files.filter((f) => f.test).length }))}</p>
+    ${btn('help', h(L('review.analysisScope')), 'Info', 'link')}</section>${extraChecks()}`;
 }
 function notes() {
   const idx = flowIndex();
   const inline = review.notes.map((n, i) => {
     const excluded = idx.isLocationExcluded(n.location);
-    return `<article><div class="row"><b>${h(excluded ? MASKED_PATH : n.location)}</b><div class="grow"></div>
-    ${excluded ? '' : ib('edit-note', 'Sửa ghi chú', 'Pencil', at(i))}${ib('remove-note', 'Xoá ghi chú', 'Trash2', at(i))}</div><p>${h(excluded ? MASKED_NOTE : n.text)}</p></article>`;
+    const displayLoc = excluded ? L('common.maskedPath') : formatLocationLabel(n.location, currentLang);
+    return `<article><div class="row"><b>${h(displayLoc)}</b><div class="grow"></div>
+    ${excluded ? '' : ib('edit-note', L('review.editNote'), 'Pencil', at(i))}${ib('remove-note', L('review.deleteNote'), 'Trash2', at(i))}</div><p>${h(excluded ? L('common.maskedNote') : n.text)}</p></article>`;
   });
   const feedback = rows
     .filter((r) => review.results[r.key]?.note)
@@ -695,11 +942,10 @@ function notes() {
       return `<article>
     ${btn('row', h(safeRowText(r, idx)), 'MessageSquare', 'link', at(rows.indexOf(r)))}<p>${h(noteState.displayText)}</p></article>`;
     });
-  return `<section class="group"><h3>Nhận xét của bạn</h3>${
-    [...inline, ...feedback].join('') ||
-    '<p>Mở một hàm hoặc tệp rồi chọn dòng code để ghi chú. Bạn có thể chọn kèm ghi chú khi xuất báo cáo.</p>'
+  return `<section class="group"><h3>${h(L('review.yourNotes'))}</h3>${
+    [...inline, ...feedback].join('') || `<p>${h(L('review.emptyNotes'))}</p>`
   }
-    ${btn('note', 'Thêm ghi chú chung', 'Plus', 'outline wide')}</section>`;
+    ${btn('note', h(L('review.addGeneralNote')), 'Plus', 'outline wide')}</section>`;
 }
 
 function sourceLines(
@@ -724,13 +970,13 @@ function sourceLines(
     for (let i = 0; i < lines.length; i++) {
       if (skip && i === 5) {
         const size = lines.length - 10;
-        text += `<span class="gap">… ${size} dòng không đổi …</span>`;
+        text += `<span class="gap">${h(L('review.unchangedGap', { count: size }))}</span>`;
         a += size;
         b += size;
         i += size - 1;
         continue;
       }
-      if (++count > 2800) return text + '<span class="gap">Đã rút gọn. Xem tiếp trong IDE.</span>';
+      if (++count > 2800) return text + `<span class="gap">${h(L('review.truncatedDiff'))}</span>`;
       const old = c.added || !sidePresence.hasOld ? null : a++,
         current = c.removed || !sidePresence.hasCurrent ? null : b++;
       const highlighted =
@@ -740,7 +986,8 @@ function sourceLines(
       const oldSide = c.removed || (highlighted && citation.side === 'old');
       const lineNo = oldSide ? old : current;
       const location = path + ':' + lineNo + (oldSide ? ' (trước PR)' : '');
-      text += `<button class="line ${highlighted ? 'cited ' : ''}${c.added ? 'ins' : c.removed ? 'del' : ''}" data-action="line" data-loc="${h(location)}" title="Thêm nhận xét tại ${h(location)}"><i>${old ?? ''}</i><i>${current ?? ''}</i><em>${c.added ? '+' : c.removed ? '−' : ' '}</em><code>${h(lines[i]) || ' '}</code></button>`;
+      const displayLocation = formatLocationLabel(location, currentLang);
+      text += `<button class="line ${highlighted ? 'cited ' : ''}${c.added ? 'ins' : c.removed ? 'del' : ''}" data-action="line" data-loc="${h(location)}" title="${h(L('review.addNoteAt', { location: displayLocation }))}"><i>${old ?? ''}</i><i>${current ?? ''}</i><em>${c.added ? '+' : c.removed ? '−' : ' '}</em><code>${h(lines[i]) || ' '}</code></button>`;
     }
   }
   return text;
@@ -748,22 +995,21 @@ function sourceLines(
 function citationHeader(f) {
   if (!f) return '';
   const idx = flowIndex();
-  const masked =
-    idx.isPathExcluded(f.file || f.path) || idx.isLocationExcluded(f.location);
-  const loc = masked ? MASKED_PATH : f.location;
-  const quote = masked ? '[Đã che trích dẫn]' : f.quote;
+  const masked = idx.isPathExcluded(f.file || f.path) || idx.isLocationExcluded(f.location);
+  const loc = masked ? L('common.maskedPath') : formatLocationLabel(f.location, currentLang);
+  const quote = masked ? L('common.maskedQuote') : f.quote;
   if (f.evidence)
     return `<div class="ai-citation"><b>${h(f.title)}</b><code>${h(loc)} · ${h(quote)}</code></div>`;
   return `<div class="ai-citation"><b>${ico('Sparkles', 15)} ${h(f.title)}</b>
     <code>${h(loc)} · ${h(quote)}</code>
-    ${btn('filter-advice', 'Trở lại nhận xét AI', 'ChevronRight', 'link tiny', 'data-val="ai"')}</div>`;
+    ${btn('filter-advice', h(L('review.backToAi')), 'ChevronRight', 'link tiny', 'data-val="ai"')}</div>`;
 }
 function diff(n) {
   const idx = flowIndex();
   if (idx.isNodeExcluded(n)) return redactedBox();
   const a = n.old,
     b = n.current;
-  if (n.kind === 'module') return '<p>Xem toàn tệp để xác định dòng thực thi ở cấp mô-đun.</p>';
+  if (n.kind === 'module') return `<p>${h(L('ins.moduleHint'))}</p>`;
   return `<div class="codebox">${sourceLines(idx.maskCode(a?.code, n.path), idx.maskCode(b?.code, n.path), a?.line, b?.line, n.path, false, panel.citation, { hasOld: Boolean(a), hasCurrent: Boolean(b) })}</div>`;
 }
 function logic(n) {
@@ -774,9 +1020,9 @@ function logic(n) {
       .filter((side) => n[side])
       .map((side) => {
         const v = n[side];
-        return `<h4>${side === 'old' ? 'Trước PR' : 'Sau PR'}</h4><div class="steps">${v.steps.map((s) => `<div><i>${ico(s.kind === 'branch' ? 'Split' : s.kind === 'return' ? 'Undo2' : 'CodeXml', 14)}</i><div><small>Dòng ${h(s.line)}${s.guard ? ' · ' + h(idx.maskLine(s.guard, n.path)) : ''}</small><code>${h(idx.maskLine(s.text, n.path))}</code></div></div>`).join('') || '<p>Xem khai báo trong diff.</p>'}</div>`;
+        return `<h4>${h(L(side === 'old' ? 'common.beforePr' : 'common.afterPr'))}</h4><div class="steps">${v.steps.map((s) => `<div><i>${ico(s.kind === 'branch' ? 'Split' : s.kind === 'return' ? 'Undo2' : 'CodeXml', 14)}</i><div><small>${h(L('ins.line', { line: s.line }))}${s.guard ? ' · ' + h(idx.maskLine(s.guard, n.path)) : ''}</small><code>${h(idx.maskLine(s.text, n.path))}</code></div></div>`).join('') || `<p>${h(L('ins.noSteps'))}</p>`}</div>`;
       })
-      .join('') + '<p>Các câu lệnh theo vị trí trong mã. Nhánh điều kiện có thể bỏ qua các bước.</p>'
+      .join('') + `<p>${h(L('ins.stepsHint'))}</p>`
   );
 }
 function pathView(p) {
@@ -784,7 +1030,7 @@ function pathView(p) {
   return ['old', 'current']
     .map(
       (side) =>
-        `<div class="path"><small>${side === 'old' ? 'Trước PR' : 'Sau PR'}</small>${p[side]?.map((id) => btn('related', h(safeNodeName(byId(id), idx)), '', 'chip', at(indexOf(id)))).join(ico('ChevronRight', 13)) || 'Không tìm thấy đường gọi'}</div>`,
+        `<div class="path"><small>${h(L(side === 'old' ? 'common.beforePr' : 'common.afterPr'))}</small>${p[side]?.map((id) => btn('related', h(safeNodeName(byId(id), idx)), '', 'chip', at(indexOf(id)))).join(ico('ChevronRight', 13)) || h(L('ins.noPath'))}</div>`,
     )
     .join('');
 }
@@ -800,26 +1046,28 @@ function connections(n) {
           targetNode = byId(target),
           fromNode = byId(e.from),
           targetExcluded = idx.isNodeExcluded(targetNode || target);
-        const label =
-          e.kind === 'ref' ? (outgoing ? 'Tham chiếu' : 'Được dùng bởi') : outgoing ? 'Gọi' : 'Được gọi bởi';
-        return `<div class="connection"><small>${label} · ${states[e.state]}</small>
+        const label = L(
+          e.kind === 'ref' ? (outgoing ? 'ins.refOut' : 'ins.refIn') : outgoing ? 'ins.callOut' : 'ins.callIn',
+        );
+        return `<div class="connection"><small>${h(label)} · ${h(stateText(e.state))}</small>
       ${btn('related', h(safeNodeName(targetNode, idx)), 'Route', 'link', at(indexOf(target)))}
       ${['old', 'current']
         .filter((side) => e[side] && (side === 'current' || e.state !== 'same'))
         .map((side) =>
           e[side]
             .map((s) => {
+              const sideName = L(side === 'old' ? 'common.before' : 'common.after');
               if (targetExcluded) {
-                return `<code>${side === 'old' ? 'Trước' : 'Sau'} · [Đã che liên kết]</code>`;
+                return `<code>${h(sideName)} · ${h(L('common.maskedLink'))}</code>`;
               }
-              const guard = s.guard ? 'Nếu ' + idx.maskLine(s.guard, fromNode?.path) + ' · ' : '';
-              return `<code>${side === 'old' ? 'Trước' : 'Sau'} L${h(s.line)} · ${h(guard)}${h(idx.maskLine(s.invocation, fromNode?.path))}</code>`;
+              const guard = s.guard ? L('ins.if', { guard: idx.maskLine(s.guard, fromNode?.path) }) : '';
+              return `<code>${h(sideName)} L${h(s.line)} · ${h(guard)}${h(idx.maskLine(s.invocation, fromNode?.path))}</code>`;
             })
             .join(''),
         )
         .join('')}</div>`;
       })
-      .join('') || '<p>Không có liên kết khác trong phạm vi.</p>'
+      .join('') || `<p>${h(L('ins.noLinks'))}</p>`
   );
 }
 function inspector() {
@@ -834,7 +1082,7 @@ function inspector() {
   const flowStatus = r ? idx.getRowStatus(r, panel.node) : n ? idx.getNodeStatus(n.id) : null;
   const noteState = r ? formatRowNoteState(r, result.note, idx) : null;
   return `<div class="ins-title">${ico(r ? (r.impact ? 'Network' : 'Target') : 'SquareFunction', 18)}
-    <b>${r ? (r.impact ? 'Ảnh hưởng tiềm ẩn' : 'Kiểm tra yêu cầu') : 'Chi tiết mã'}</b><div class="grow"></div>${ib('close-ins', 'Đóng chi tiết', 'X')}</div>
+    <b>${h(L(r ? (r.impact ? 'ins.impactTitle' : 'ins.reqTitle') : 'ins.codeTitle'))}</b><div class="grow"></div>${ib('close-ins', L('ins.closeTitle'), 'X')}</div>
     <div class="scroll detail">${citationHeader(panel.citation)}
     ${renderFlowStatusHtml(flowStatus, h)}
     ${
@@ -845,35 +1093,35 @@ function inspector() {
           ? pathView(r.impact)
           : `<div class="row wrap">
         ${r.ids.map((id) => btn('related', h(safeNodeName(byId(id), idx)), '', 'chip ' + (panel.node === id ? 'chosen' : ''), at(indexOf(id)))).join('')}
-        ${btn('link', 'Liên kết mã', 'Plus', 'link tiny')}</div>
-        <p>${r.manual ? 'Liên kết do bạn chọn.' : r.ids.length ? 'Khớp tên trong task. Cần xác minh hành vi.' : 'Chưa khớp tên hàm. Chọn mã liên quan để đối chiếu.'}</p>`
+        ${btn('link', h(L('ins.linkCode')), 'Plus', 'link tiny')}</div>
+        <p>${h(L(r.manual ? 'ins.linkManual' : r.ids.length ? 'ins.linkAuto' : 'ins.linkNone'))}</p>`
       }
-      ${proof ? `<div class="evidence"><b>Ví dụ đã chạy trên PR mẫu</b><code>${h(proof.call)}</code>Trước ${h(proof.before)} · Sau ${h(proof.after)}</div>` : ''}`
+      ${proof ? `<div class="evidence"><b>${h(L('ins.sampleExample'))}</b><code>${h(proof.call)}</code>${h(L('common.before'))} ${h(proof.before)} · ${h(L('common.after'))} ${h(proof.after)}</div>` : ''}`
         : ''
     }
     ${
       n
         ? `<div class="detail-head"><h3>${h(safeNodeName(n, idx))}</h3>${stateLabel(n)}</div>
     <div class="row wrap"><small>${h(safeLocation(n, idx))}</small><div class="grow"></div>
-    ${file >= 0 ? ib('file', 'Xem diff toàn tệp', 'FileDiff', at(file)) : ''}${nodeExcluded ? '' : ib('node-note', 'Ghi chú hàm', 'MessageSquarePlus')}</div>
+    ${file >= 0 ? ib('file', L('ins.fullFileDiff'), 'FileDiff', at(file)) : ''}${nodeExcluded ? '' : ib('node-note', L('ins.nodeNote'), 'MessageSquarePlus')}</div>
     ${buttons(
       [
-        ['diff', 'Diff'],
-        ['logic', 'Logic'],
-        ['calls', 'Liên kết'],
+        ['diff', L('ins.viewDiff')],
+        ['logic', L('ins.viewLogic')],
+        ['calls', L('ins.viewCalls')],
       ],
       panel.view,
       'view',
     )}
     ${panel.view === 'diff' ? diff(n) : panel.view === 'logic' ? logic(n) : connections(n)}
-    ${!nodeExcluded && current?.unresolved ? `<p>${h(current.unresolved)} lời gọi chưa truy ra đích · ${current.examples.map((e) => h(idx.maskLine(e.name, n.path)) + ' L' + h(e.line)).join(', ')}</p>` : ''}
+    ${!nodeExcluded && current?.unresolved ? `<p>${h(L('ins.unresolved', { count: current.unresolved, examples: current.examples.map((e) => idx.maskLine(e.name, n.path) + ' L' + e.line).join(', ') }))}</p>` : ''}
     ${
       !r
-        ? `<h4>Liên quan</h4>${
+        ? `<h4>${h(L('ins.related'))}</h4>${
             rows
               .filter((row) => row.ids.includes(n.id))
               .map(rowButton)
-              .join('') || '<p>Chưa gắn với mục nào.</p>'
+              .join('') || `<p>${h(L('ins.notLinkedItem'))}</p>`
           }`
         : ''
     }`
@@ -882,18 +1130,18 @@ function inspector() {
     ${
       r
         ? noteState.readOnly
-          ? `<label>Nhận xét<textarea id="result-note" rows="3" readonly disabled aria-label="Nhận xét đã che thuộc phạm vi bị loại" placeholder="${h(MASKED_NOTE)}">${h(noteState.inputValue)}</textarea></label>`
-          : `<label>Nhận xét<textarea id="result-note" rows="3" placeholder="Bằng chứng, ca kiểm thử hoặc vấn đề cần sửa…">${h(noteState.inputValue)}</textarea></label>`
+          ? `<label>${h(L('ins.commentLabel'))}<textarea id="result-note" rows="3" readonly disabled aria-label="${h(L('common.maskedNote'))}" placeholder="${h(MASKED_NOTE)}">${h(noteState.inputValue)}</textarea></label>`
+          : `<label>${h(L('ins.commentLabel'))}<textarea id="result-note" rows="3" placeholder="${h(L('ins.commentPlaceholder'))}">${h(noteState.inputValue)}</textarea></label>`
         : ''
     }
-    </div>${r ? `<div class="verify">${result.status ? ib('reset-row', 'Bỏ kết quả', 'RotateCcw') : ''}${btn('fail', 'Có vấn đề', 'CircleAlert', 'danger ' + (result.status === 'fail' ? 'on' : ''))}${btn('pass', 'Đã xác nhận', 'Check', 'primary')}</div>` : ''}`;
+    </div>${r ? `<div class="verify">${result.status ? ib('reset-row', L('ins.resetResult'), 'RotateCcw') : ''}${btn('fail', h(L('ins.markFail')), 'CircleAlert', 'danger ' + (result.status === 'fail' ? 'on' : ''))}${btn('pass', h(L('ins.markPass')), 'Check', 'primary')}</div>` : ''}`;
 }
 
 const dialog = $('#dialog');
 function modal(title, body, actions = '', wide = false) {
   if (dialog.classList.contains('ai-dialog')) dialog.onclick = null;
   dialog.className = wide ? 'wide-dialog' : '';
-  dialog.innerHTML = `<div class="modal-top"><h2 id="modal-title">${title}</h2>${ib('dismiss', 'Đóng', 'X')}</div>
+  dialog.innerHTML = `<div class="modal-top"><h2 id="modal-title">${title}</h2>${ib('dismiss', L('common.close'), 'X')}</div>
     <div class="modal-body">${body}</div>${actions ? `<div class="modal-foot">${actions}</div>` : ''}`;
   if (!dialog.open) dialog.showModal();
   else if (!dialog.contains(document.activeElement)) dialog.querySelector('button')?.focus();
@@ -908,44 +1156,41 @@ function close() {
 dialog.oncancel = () => close();
 const editTask = () =>
   modal(
-    'Yêu cầu của task',
-    `<p>Mỗi dòng là một tiêu chí bắt buộc. Có thể thêm mã ở đầu như [REQ-01], thêm [design] cho tiêu chí thiết kế và ghi tên hàm cuối dòng, ví dụ <code>[calculateTotal]</code>. Đổi task sẽ yêu cầu xác minh lại bằng chứng. Các ghi chú được giữ trong phiên.</p>
-  <textarea rows="9" id="task" aria-label="Yêu cầu">${h(review.task)}</textarea>`,
-    btn('save-task', 'Lưu yêu cầu', 'Check', 'primary'),
+    h(L('modal.taskTitle')),
+    `<p>${h(L('modal.taskDesc'))}</p>
+  <textarea rows="9" id="task" aria-label="${h(L('modal.taskTitle'))}">${h(review.task)}</textarea>`,
+    btn('save-task', h(L('modal.saveTask')), 'Check', 'primary'),
   );
 function openPR(kind = smallReport ? 'json' : 'paste') {
   const options = [
-    ['paste', 'Dán code'],
-    ['folders', 'Hai thư mục'],
-    ['json', 'JSON'],
-    ['cli', 'Git CLI'],
+    ['paste', L('tab.paste')],
+    ['folders', L('tab.folders')],
+    ['json', L('tab.json')],
+    ['cli', L('tab.cli')],
   ];
   const browser = kind === 'folders' || kind === 'paste';
   const content = browser
-    ? `<label>Tiêu đề PR<input id="title" placeholder="Review thay đổi" maxlength="180"></label>
-    <label>Yêu cầu task · mỗi dòng một tiêu chí<textarea id="requirements" rows="3" placeholder="Ví dụ: Giữ quy tắc làm tròn [calculateTotal]"></textarea></label>
+    ? `<label>${h(L('form.prTitleLabel'))}<input id="title" placeholder="${h(L('form.prTitlePlaceholder'))}" maxlength="180"></label>
+    <label>${h(L('form.taskLabel'))}<textarea id="requirements" rows="3" placeholder="${h(L('form.taskPlaceholder'))}"></textarea></label>
     <div class="pair">${['before', 'after']
       .map(
         (id, i) =>
-          `<label>${i ? 'Sau PR' : 'Trước PR'}${
+          `<label>${h(L(i ? 'common.afterPr' : 'common.beforePr'))}${
             kind === 'paste'
-              ? `<textarea spellcheck="false" id="${id}" rows="9" placeholder="JavaScript hoặc TypeScript"></textarea>`
+              ? `<textarea spellcheck="false" id="${id}" rows="9" placeholder="${h(L('form.codePlaceholder'))}"></textarea>`
               : `<input type="file" webkitdirectory multiple id="${id}">`
           }</label>`,
       )
       .join('')}</div>
-    <p>${kind === 'paste' ? 'Dán hai phiên bản của cùng một tệp. Với PR nhiều tệp, dùng hai thư mục hoặc CLI.' : 'Chọn hai thư mục gốc tương ứng. Chỉ đọc JS, TS và tsconfig.json. Không đối chiếu tệp ngoài phạm vi như CSS, SQL hay tài nguyên.'} Phân tích tĩnh trên máy. Chỉ gửi mã cho nhà cung cấp khi bạn chủ động chạy AI review.</p>`
+    <p>${h(L(kind === 'paste' ? 'form.pasteHint' : 'form.foldersHint'))}</p>`
     : kind === 'json'
-      ? `<label>Báo cáo DiffFox hoặc bằng chứng CI (.json)<input type="file" accept=".json" id="json"></label>
-      <p>Mở báo cáo hoặc nhập kết quả CI v2 cho đúng phiên bản đang xem. Kết quả review gắn với trình duyệt và phiên bản mã.</p>`
-      : `<p>Từ thư mục DiffFox đã giải nén, chạy các lệnh sau. Thay đường dẫn repo, nhánh và tệp yêu cầu cho phù hợp.</p>
-      <pre>npm ci
-node bin/difffox.mjs --repo ../project \\
-  --base main --head HEAD \\
-  --task task.md --out review.html</pre>
-      <p>Mở báo cáo HTML để review offline, hoặc đổi đuôi thành .json và mở ở thẻ JSON. Mặc định so sánh từ merge base. Thêm <code>--repository owner/repo --evidence evidence.json</code> để đối chiếu lần chạy CI theo từng tiêu chí. Chỉ đọc commit, không chạy code của PR.</p>`;
+      ? `<label>${h(L('form.jsonLabel'))}<input type="file" accept=".json" id="json"></label>
+      <p>${h(L('form.jsonHint'))}</p>`
+      : `<p>${h(L('form.cliIntro'))}</p>
+      <pre>${h(CLI_COMMAND_SNIPPET)}</pre>
+      <p>${h(L('form.cliHint'))}</p>`;
   modal(
-    'Mở thay đổi',
+    h(L('review.switchSource')),
     buttons(
       options.filter(([k]) => !smallReport || ['json', 'cli'].includes(k)),
       kind,
@@ -953,12 +1198,12 @@ node bin/difffox.mjs --repo ../project \\
     ) +
       content +
       '<div class="error" id="error" role="alert"></div>',
-    (initial.metadata.demo ? btn('demo', 'PR mẫu', 'FlaskConical', 'link') : '') +
-      btn('json-out', 'Lưu JSON hiện tại', 'Download', 'outline') +
+    (initial.metadata.demo ? btn('demo', h(L('sourceTag.sample')), 'FlaskConical', 'link') : '') +
+      btn('json-out', h(L('modal.jsonOutSave')), 'Download', 'outline') +
       (kind !== 'cli'
         ? btn(
             'analyze',
-            browser ? 'Phân tích' : 'Mở báo cáo',
+            h(browser ? L('form.pasteBtn') : L('form.jsonOpenBtn')),
             'Workflow',
             'primary',
             'data-val="' + kind + '"',
@@ -977,21 +1222,21 @@ async function run(kind, button) {
     if (error.isConnected) error.textContent = text;
     if (button.isConnected) {
       button.disabled = false;
-      button.textContent = 'Thử lại';
+      button.textContent = L('common.retry');
     }
     terminateWorker();
   };
   const finish = (result) => {
     if (token !== null && !startFlow.isCurrentLoad(token)) return;
     if (!result.files?.length && !result.metadata?.skipped?.length)
-      throw new Error('Không tìm thấy thay đổi trong tệp hỗ trợ.');
+      throw new Error(L('jsonErr.noChanges'));
     const loaded = load(result, false, { token });
     if (loaded && dialog.open) close();
   };
   try {
     if (kind === 'json') {
       const file = $('#json').files[0];
-      if (!file) throw new Error('Chọn một báo cáo JSON.');
+      if (!file) throw new Error(L('jsonErr.pickFile'));
       token = startFlow.beginLoad('json', file.name || 'json');
       const rawText = await file.text();
       if (!startFlow.isCurrentLoad(token) || !dialog.open || !button.isConnected) return;
@@ -1000,6 +1245,7 @@ async function run(kind, button) {
         activeReview: review,
         hasActiveSession: startFlow.getState().hasActiveSession,
         hasSample: startFlow.getState().hasSample,
+        lang: currentLang,
       });
       if (validated.kind === 'evidence') {
         const blocked = recommendation()
@@ -1011,13 +1257,13 @@ async function run(kind, button) {
         startFlow.commitEvidenceAttached(token);
         close();
         refresh();
-        message('Đã nhập kết quả. Hãy kiểm tra nguồn từng lượt chạy.');
+        message(L('toast.ciImported'));
         return;
       }
       if (dialog.open && button.isConnected) {
         finish(validated.raw);
         if (review.importMeta?.mode === 'readOnlyHistory') {
-          message('Đã nhập ở chế độ lịch sử chỉ đọc. Hãy kiểm tra giới hạn xác minh.');
+          message(L('toast.readOnlyImported'));
         }
       }
       return;
@@ -1027,13 +1273,12 @@ async function run(kind, button) {
     const before = get('#before'),
       after = get('#after');
     if (paste ? !(before.trim() || after.trim()) : !(before.length && after.length))
-      throw new Error('Hãy cung cấp mã nguồn để so sánh.');
-    if (before.length + after.length > 300000 && paste)
-      throw new Error('Với tệp lớn hãy dùng CLI hoặc hai thư mục.');
+      throw new Error(L('jsonErr.provideCode'));
+    if (before.length + after.length > 300000 && paste) throw new Error(L('jsonErr.tooLargePaste'));
     terminateWorker();
-    token = startFlow.beginLoad(kind, $('#title').value.trim() || 'Review thay đổi');
+    token = startFlow.beginLoad(kind, $('#title').value.trim() || L('form.prTitlePlaceholder'));
     button.disabled = true;
-    button.textContent = 'Đang phân tích…';
+    button.textContent = L('form.busyBtn');
     const embedded = $('#offline-engine');
     if (embedded) {
       const data = Uint8Array.from(atob(embedded.textContent), (c) => c.charCodeAt(0));
@@ -1043,7 +1288,7 @@ async function run(kind, button) {
     } else worker = new Worker('./analyzer.js');
     worker.onerror = () => {
       if (!startFlow.isCurrentLoad(token)) return;
-      fail('Không khởi động được bộ phân tích. Hãy dùng Git CLI.');
+      fail(L('jsonErr.workerStart'));
     };
     worker.onmessage = ({ data }) => {
       if (!startFlow.isCurrentLoad(token)) return;
@@ -1059,7 +1304,7 @@ async function run(kind, button) {
       after,
       paste,
       metadata: {
-        title: $('#title').value.trim() || 'Review thay đổi',
+        title: $('#title').value.trim() || L('form.prTitlePlaceholder'),
         base: 'base',
         head: 'head',
         repo: paste ? 'review.tsx' : after[0].webkitRelativePath.split('/')[0],
@@ -1072,19 +1317,130 @@ async function run(kind, button) {
   }
 }
 
+function createWorker() {
+  const embedded = $('#offline-engine');
+  if (embedded) {
+    const data = Uint8Array.from(atob(embedded.textContent), (c) => c.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([data], { type: 'text/javascript' }));
+    const w = new Worker(url);
+    URL.revokeObjectURL(url);
+    return w;
+  }
+  return new Worker('./analyzer.js');
+}
+
+function runWorkerWithEntries(prepared, token, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted || !startFlow.isCurrentLoad(token)) {
+      reject(new GitHubPrError('aborted'));
+      return;
+    }
+    terminateWorker();
+    const w = createWorker();
+    worker = w;
+    let settled = false;
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (worker === w) terminateWorker();
+      reject(new GitHubPrError('aborted'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    w.onerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (worker === w) terminateWorker();
+      reject(new GitHubPrError('worker_error', { reason: 'Worker failed to start' }));
+    };
+    w.onmessage = ({ data }) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (worker === w) terminateWorker();
+      if (signal?.aborted || !startFlow.isCurrentLoad(token)) {
+        reject(new GitHubPrError('aborted'));
+        return;
+      }
+      if (data.error) reject(new GitHubPrError('worker_error', { reason: data.error }));
+      else resolve(data.result);
+    };
+    w.postMessage({
+      entries: { before: prepared.beforeEntries, after: prepared.afterEntries },
+      metadata: prepared.metadata,
+    });
+  });
+}
+
 async function runStartAnalysis(kind, button) {
   let token = null;
-  const fail = (text) => {
+  const fail = (text, code = 'load_error', details = null) => {
     if (token !== null && !startFlow.isCurrentLoad(token)) return;
+    abortActiveFetch();
     terminateWorker();
-    startFlow.failLoad(token, text);
+    startFlow.failLoad(token, text, code, details);
     if (startFlow.getState().view === 'start') updateStartFeedback(kind);
   };
   try {
+    if (kind === 'github_pr') {
+      const url = ($('#start-github-url')?.value || startFlow.getState().drafts?.github_pr?.url || '').trim();
+      startFlow.setSourceDraft('github_pr', { url });
+      let parsed;
+      try {
+        parsed = parseGitHubPrUrl(url);
+      } catch (err) {
+        const msg = formatGitHubPrError(err, currentLang);
+        startFlow.failLoad(null, msg, 'gh_' + err.code, err.details);
+        updateStartFeedback('github_pr');
+        return;
+      }
+      abortActiveFetch();
+      terminateWorker();
+      const controller = new AbortController();
+      activeFetchAbort = controller;
+      token = startFlow.beginLoad('github_pr', `${parsed.fullRepo} #${parsed.prNumber}`);
+      ghProgress = { stage: 'metadata' };
+      updateStartFeedback('github_pr');
+      try {
+        const result = await loadPublicGitHubPr(url, {
+          fetcher: globalThis.fetch.bind(globalThis),
+          signal: controller.signal,
+          onProgress: (info) => {
+            if (!startFlow.isCurrentLoad(token) || controller.signal.aborted) return;
+            ghProgress = info;
+            updateGhProgressDom();
+          },
+          runAnalyze: (prepared) => runWorkerWithEntries(prepared, token, controller.signal),
+        });
+        // Check loadToken & abort signal strictly AFTER T5 await before committing.
+        if (!startFlow.isCurrentLoad(token) || controller.signal.aborted) return;
+        load(result.model, false, { token });
+      } catch (err) {
+        if (!startFlow.isCurrentLoad(token)) return;
+        if (err?.code === 'aborted' || controller.signal.aborted) return;
+        if (err instanceof GitHubPrError) {
+          fail(formatGitHubPrError(err, currentLang), 'gh_' + err.code, err.details);
+        } else {
+          fail(formatGitHubPrError({ code: 'unknown' }, currentLang), 'gh_unknown');
+        }
+      } finally {
+        if (activeFetchAbort === controller) {
+          activeFetchAbort = null;
+          ghProgress = null;
+        }
+      }
+      return;
+    }
+
     if (kind === 'json') {
       const input = $('#start-json');
       const file = input?.files?.[0];
-      if (!file) throw new Error('Chọn một báo cáo DiffFox hoặc kết quả CI (.json) trước khi mở.');
+      if (!file) throw new Error(L('jsonErr.pickFile'));
+      abortActiveFetch();
       terminateWorker();
       token = startFlow.beginLoad('json', file.name || 'json');
       updateStartFeedback('json');
@@ -1096,6 +1452,7 @@ async function runStartAnalysis(kind, button) {
         activeReview: review,
         hasActiveSession: state.hasActiveSession,
         hasSample: state.hasSample,
+        lang: currentLang,
       });
       if (validated.kind === 'evidence') {
         const blocked = recommendation()
@@ -1106,20 +1463,20 @@ async function runStartAnalysis(kind, button) {
         save();
         const committed = startFlow.commitEvidenceAttached(token);
         if (!committed.committed) return;
-        document.title = formatDocumentTitle('review', model, review?.importMeta);
+        document.title = formatDocumentTitle('review', model, review?.importMeta, currentLang);
         render();
-        message('Đã nhập kết quả CI. Hãy kiểm tra nguồn từng lượt chạy.');
+        message(L('toast.ciImported'));
         return;
       }
       const loaded = load(validated.raw, false, { token });
       if (loaded && review.importMeta?.mode === 'readOnlyHistory') {
-        message('Đã nhập ở chế độ lịch sử chỉ đọc. Hãy kiểm tra giới hạn xác minh.');
+        message(L('toast.readOnlyImported'));
       }
       return;
     }
 
     const paste = kind === 'paste';
-    const title = $('#start-title')?.value.trim() || 'Review thay đổi';
+    const title = $('#start-title')?.value.trim() || L('form.prTitlePlaceholder');
     const task = $('#start-requirements')?.value || '';
     const before = paste ? $('#start-before')?.value || '' : Array.from($('#start-before')?.files || []);
     const after = paste ? $('#start-after')?.value || '' : Array.from($('#start-after')?.files || []);
@@ -1129,24 +1486,18 @@ async function runStartAnalysis(kind, button) {
       startFlow.setSourceDraft('folders', { title, task });
     }
     if (paste ? !(before.trim() || after.trim()) : !(before.length && after.length))
-      throw new Error('Hãy cung cấp đầy đủ mã nguồn hoặc hai thư mục trước/sau PR.');
-    if (paste && before.length + after.length > 300000)
-      throw new Error('Với tệp lớn hãy dùng lệnh Git CLI hoặc hai thư mục.');
+      throw new Error(L('jsonErr.provideCode'));
+    if (paste && before.length + after.length > 300000) throw new Error(L('jsonErr.tooLargePaste'));
 
+    abortActiveFetch();
     terminateWorker();
     token = startFlow.beginLoad(kind, title);
     if (button) button.disabled = true;
     updateStartFeedback(kind);
-    const embedded = $('#offline-engine');
-    if (embedded) {
-      const data = Uint8Array.from(atob(embedded.textContent), (c) => c.charCodeAt(0));
-      const url = URL.createObjectURL(new Blob([data], { type: 'text/javascript' }));
-      worker = new Worker(url);
-      URL.revokeObjectURL(url);
-    } else worker = new Worker('./analyzer.js');
+    worker = createWorker();
     worker.onerror = () => {
       if (!startFlow.isCurrentLoad(token)) return;
-      fail('Không khởi động được bộ phân tích cục bộ (Worker). Hãy dùng lệnh Git CLI.');
+      fail(L('jsonErr.workerStart'));
     };
     worker.onmessage = ({ data }) => {
       if (!startFlow.isCurrentLoad(token)) return;
@@ -1154,7 +1505,7 @@ async function runStartAnalysis(kind, button) {
         if (data.error) fail(data.error);
         else {
           if (!data.result?.files?.length && !data.result?.metadata?.skipped?.length)
-            throw new Error('Không tìm thấy thay đổi trong tệp JS/TS hỗ trợ.');
+            throw new Error(L('jsonErr.noChanges'));
           load(data.result, false, { token });
         }
       } catch (e) {
@@ -1181,34 +1532,35 @@ async function runStartAnalysis(kind, button) {
 function help() {
   const idx = flowIndex();
   const s = model.stats,
-    skipped = (meta.skipped || []).map((p) => (idx.isPathExcluded(p) ? MASKED_PATH : p));
+    skipped = (meta.skipped || []).map((p) => (idx.isPathExcluded(p) ? L('common.maskedPath') : p));
+  const unresolvedCount = model.nodes.reduce((a, n) => a + Number(n.current?.unresolved || 0), 0);
   modal(
-    'Cách đọc báo cáo',
-    `<h3>1. Bắt đầu từ yêu cầu</h3>
-    <p>Chọn một tiêu chí để đối chiếu với mã, xem điều kiện và thêm ghi chú. Chỉ xác nhận sau khi kiểm tra. Bấm vào hàm để xem các nơi sử dụng.</p>
-    <h3>2. Theo đường gọi</h3>
-    <p>Đường nối đi từ bên gọi đến nơi được gọi. Dấu cộng là liên kết mới, nét đứt có dấu trừ là liên kết đã mất. Nét chấm là tham chiếu, có thể không thực thi. Màu tím biểu thị thay đổi. Chế độ So sánh chồng hai phiên bản, hãy chọn từng phiên bản để theo luồng thực tế.</p>
-    <p>Kéo nền để di chuyển, dùng Ctrl/⌘ và con lăn để thu phóng. Nhấn / để tìm hàm, Esc để quay lại. Với đồ thị lớn, chọn kết quả tìm kiếm để đổi vùng 35 nút.</p>
-    <h3>3. Xem cả các luồng cũ</h3>
-    <p>Đường ngắn nhất từ một điểm vào không đổi đến mã thay đổi là gợi ý cần xem lại. Đây là phân tích tĩnh, có thể bỏ sót callback, kiểu động, thư viện, dữ liệu, đường dẫn đặc biệt và tác động ngoài JS/TS. DiffFox không tự chạy kiểm thử hoặc thao tác GitHub.</p>
-    <h3>4. Đối chiếu cùng AI nếu cần</h3>
-    <p>Chọn AI review, chọn nhà cung cấp, model và tệp. Xem trước tiêu chí, mã trước và sau PR của tệp đã chọn và chỉ những đoạn ngữ cảnh bạn duyệt tường minh. Xác nhận kế hoạch rồi bấm chạy mới gửi dữ liệu. Bạn có thể sao chép prompt và nhập JSON thủ công. Mở từng trích dẫn để kiểm tra lập luận của model. Chỉ reviewer quyết định việc merge.</p>
-    <h3>Phạm vi lần này</h3>
-    <p>${h(meta.dir || meta.repo)} · ${h(s.baseFiles)} tệp trước, ${h(s.headFiles)} tệp sau · ${h(s.total)} khai báo sau PR. ${model.nodes.reduce((a, n) => a + Number(n.current?.unresolved || 0), 0)} lời gọi chưa phân giải trong các nút sau PR, gồm cả hàm thư viện.</p>
+    h(L('modal.helpTitle')),
+    `<h3>${h(L('modal.help1Title'))}</h3>
+    <p>${h(L('modal.help1Text'))}</p>
+    <h3>${h(L('modal.help2Title'))}</h3>
+    <p>${h(L('modal.help2Text'))}</p>
+    <p>${h(L('modal.help2Keys'))}</p>
+    <h3>${h(L('modal.help3Title'))}</h3>
+    <p>${h(L('modal.help3Text'))}</p>
+    <h3>${h(L('modal.help4Title'))}</h3>
+    <p>${h(L('modal.help4Text'))}</p>
+    <h3>${h(L('modal.helpScopeTitle'))}</h3>
+    <p>${h(L('modal.helpScopeStats', { target: meta.dir || meta.repo, before: s.baseFiles, after: s.headFiles, total: s.total, unresolved: unresolvedCount }))}</p>
     ${meta.baseSha ? `<p>Base · ${h(meta.baseSha)}<br>Head · ${h(meta.headSha)}</p>` : ''}
-    ${meta.scope ? '<p>Chỉ phân tích đầu vào JS/TS đã chọn. Không có thông tin đầy đủ về thay đổi ngoài phạm vi.</p>' : ''}
-    ${s.diagnostics.map((d) => `<p class="error">${d.side === 'old' ? 'Trước' : 'Sau'} · ${h(idx.isPathExcluded(d.path) ? MASKED_PATH : d.path)}:${h(d.line)} · ${h(idx.isPathExcluded(d.path) ? 'Đã che chi tiết thuộc phạm vi bị loại.' : d.text)}</p>`).join('')}
-    ${skipped.length ? `<h4>Tệp thay đổi ngoài phân tích</h4><pre>${h(skipped.join('\n'))}</pre>` : ''}
-    <p>Nhận xét và tiến độ nằm trong bộ nhớ cục bộ của trình duyệt. Tệp HTML và JSON chứa mã nguồn. Chỉ chia sẻ với người có quyền xem mã.</p>`,
-    btn('reset', 'Xoá tiến độ báo cáo này', 'Trash2', 'danger') +
-      btn('dismiss', 'Đã hiểu', 'Check', 'primary'),
+    ${meta.scope ? `<p>${h(L('modal.helpScopePartial'))}</p>` : ''}
+    ${s.diagnostics.map((d) => `<p class="error">${h(L(d.side === 'old' ? 'common.before' : 'common.after'))} · ${h(idx.isPathExcluded(d.path) ? L('common.maskedPath') : d.path)}:${h(d.line)} · ${h(idx.isPathExcluded(d.path) ? L('common.masked') : d.text)}</p>`).join('')}
+    ${skipped.length ? `<h4>${h(L('modal.helpSkippedTitle'))}</h4><pre>${h(skipped.join('\n'))}</pre>` : ''}
+    <p>${h(L('modal.helpStorageNote'))}</p>`,
+    btn('reset', h(L('modal.resetBtn')), 'Trash2', 'danger') +
+      btn('dismiss', h(L('common.gotIt')), 'Check', 'primary'),
   );
 }
 function search(link = false) {
   const idx = flowIndex();
   modal(
-    link ? 'Gắn mã với yêu cầu' : 'Tìm hàm hoặc đường dẫn',
-    `<input type="search" id="query" placeholder="Tên hàm, lớp hoặc tệp…" aria-label="Tìm hàm"><div id="results"></div>`,
+    h(L(link ? 'modal.searchLinkTitle' : 'modal.searchTitle')),
+    `<input type="search" id="query" placeholder="${h(L('modal.searchPlaceholder'))}" aria-label="${h(L('modal.searchTitle'))}"><div id="results"></div>`,
   );
   const update = () => {
     const query = $('#query').value.trim().toLowerCase();
@@ -1220,7 +1572,7 @@ function search(link = false) {
       });
     const ids = link ? rows[panel.row].ids : [];
     $('#results').innerHTML =
-      `<p>${list.length} kết quả${list.length > 80 ? ' · Hiển thị 80 mục đầu' : ''}</p>` +
+      `<p>${h(L('modal.searchResults', { count: list.length }))}${list.length > 80 ? h(L('modal.searchResultsCap')) : ''}</p>` +
       list
         .slice(0, 80)
         .map(
@@ -1245,33 +1597,33 @@ function showFile(i, citation) {
         hasCurrent: Boolean(f.current),
       });
   modal(
-    h(excluded ? MASKED_PATH : f.path),
+    h(excluded ? L('common.maskedPath') : f.path),
     excluded
       ? redactedBox()
-      : `<div class="row">${colorCount(f)}<small>Chọn dòng để ghi nhận xét</small></div>
+      : `<div class="row">${colorCount(f)}<small>${h(L('modal.clickLineToNote'))}</small></div>
     ${citationHeader(citation)}<div class="codebox full">${code}</div>`,
-    (i > 0 ? btn('file', 'Tệp trước', '', 'outline', at(i - 1)) : '') +
-      (i < model.files.length - 1 ? btn('file', 'Tệp tiếp', '', 'outline', at(i + 1)) : '') +
+    (i > 0 ? btn('file', h(L('modal.prevFile')), '', 'outline', at(i - 1)) : '') +
+      (i < model.files.length - 1 ? btn('file', h(L('modal.nextFile')), '', 'outline', at(i + 1)) : '') +
       (excluded
         ? ''
-        : btn('viewed', viewed ? 'Bỏ đánh dấu' : 'Đã xem tệp', viewed ? 'Undo2' : 'Check', 'primary', at(i))),
+        : btn('viewed', h(L(viewed ? 'modal.unmarkViewed' : 'modal.markViewed')), viewed ? 'Undo2' : 'Check', 'primary', at(i))),
     true,
   );
   if (!excluded && citation) document.querySelector('#dialog .line.cited')?.scrollIntoView({ block: 'nearest' });
 }
-function note(location = 'Chung', i = -1) {
+function note(location = L('modal.generalNote'), i = -1) {
   const idx = flowIndex();
   const excluded = idx.isLocationExcluded(location);
   const existing = typeof review.notes[i]?.text === 'string' ? review.notes[i].text : '';
   noteDraft = { location, i };
   modal(
-    'Ghi chú review',
-    `<p>${h(excluded ? MASKED_PATH : location)}</p>${
+    h(L('modal.noteTitle')),
+    `<p>${h(excluded ? L('common.maskedPath') : formatLocationLabel(location, currentLang))}</p>${
       excluded
-        ? `<textarea rows="5" id="note" readonly disabled aria-label="Ghi chú đã che thuộc phạm vi bị loại" placeholder="${h(MASKED_NOTE)}">${h(existing ? MASKED_NOTE : '')}</textarea>`
-        : `<textarea rows="5" id="note" aria-label="Ghi chú">${h(existing)}</textarea>`
+        ? `<textarea rows="5" id="note" readonly disabled aria-label="${h(L('common.maskedNote'))}" placeholder="${h(MASKED_NOTE)}">${h(existing ? MASKED_NOTE : '')}</textarea>`
+        : `<textarea rows="5" id="note" aria-label="${h(L('modal.noteTitle'))}">${h(existing)}</textarea>`
     }`,
-    excluded ? '' : btn('save-note', 'Lưu ghi chú', 'Check', 'primary'),
+    excluded ? '' : btn('save-note', h(L('modal.saveNote')), 'Check', 'primary'),
   );
   if (!excluded) $('#note').focus();
 }
@@ -1287,17 +1639,17 @@ let signals = [],
   activeAdvice = [],
   adviceFilter = 'all';
 function recommendation() {
-  return assess(model, rows, review, signals);
+  return assess(model, rows, review, signals, { lang: currentLang });
 }
 function refreshAdvice() {
   const result = recommendation();
-  $('#verdict').innerHTML = banner(result);
+  $('#verdict').innerHTML = banner(result, false, currentLang);
   if (!$('#export-advice')) {
     const prevOffset = $('#cases .ev-grid')?.scrollTop;
-    $('#cases').innerHTML = dashboard(result, model, review, showAllCases, foldCases);
+    $('#cases').innerHTML = dashboard(result, model, review, showAllCases, foldCases, currentLang);
     if (prevOffset && $('#cases .ev-grid')) $('#cases .ev-grid').scrollTop = prevOffset;
   }
-  if ($('#export-advice')) $('#export-advice').innerHTML = banner(result, true);
+  if ($('#export-advice')) $('#export-advice').innerHTML = banner(result, true, currentLang);
 }
 function showAdvice(filter = 'all', page = 0) {
   const result = recommendation();
@@ -1306,55 +1658,56 @@ function showAdvice(filter = 'all', page = 0) {
     ? filter
     : 'all';
   modal(
-    'Đề xuất trước khi merge',
-    board(result, model, nodes, adviceFilter, page, review.ai, review.importMeta),
-    btn('dismiss', 'Quay lại review', '', 'outline') +
-      btn('export', 'Tổng kết review', 'ClipboardCheck', 'primary'),
+    h(L('advice.modalTitle')),
+    board(result, model, nodes, adviceFilter, page, review.ai, review.importMeta, currentLang),
+    btn('dismiss', h(L('advice.backToReview')), '', 'outline') +
+      btn('export', h(L('review.exportSummary')), 'ClipboardCheck', 'primary'),
   );
   dialog.classList.add('advice-dialog');
 }
 function rateAdvice(i) {
   const item = activeAdvice[i];
   modal(
-    'Đánh giá phát hiện',
+    h(L('advice.rateTitle')),
     `<h3>${h(item.title)}</h3><p>${h(item.detail)}</p>
     <div class="suggestion">${h(item.action)}</div>
-    <label>Lý do hoặc bằng chứng<textarea id="basis" rows="4" placeholder="Ví dụ, đã thử dữ liệu ở cả hai phía ngưỡng…">${h(item.note)}</textarea></label>
-    <p>Ghi lý do khi xác nhận thay đổi hợp lệ. Nếu phát hiện lỗi, chọn Cần sửa để đưa vào tổng kết.</p>
+    <label>${h(L('advice.rateReasonLabel'))}<textarea id="basis" rows="4" placeholder="${h(L('advice.ratePlaceholder'))}">${h(item.note)}</textarea></label>
+    <p>${h(L('advice.rateHint'))}</p>
     <div id="rate-error" class="error" role="alert"></div>`,
-    btn('advice', 'Trở lại', '', 'link') +
+    btn('advice', h(L('common.back')), '', 'link') +
       (item.tier !== 'check'
-        ? btn('resolve', 'Bỏ đánh giá', '', 'outline', at(i) + ' data-val="reset"')
+        ? btn('resolve', h(L('advice.rateClear')), '', 'outline', at(i) + ' data-val="reset"')
         : '') +
-      btn('resolve', 'Cần sửa', 'CircleAlert', 'danger', at(i) + ' data-val="fail"') +
-      btn('resolve', 'Đã xác minh', 'Check', 'primary', at(i) + ' data-val="pass"'),
+      btn('resolve', h(L('advice.tier.block')), 'CircleAlert', 'danger', at(i) + ' data-val="fail"') +
+      btn('resolve', h(L('advice.tier.accepted')), 'Check', 'primary', at(i) + ' data-val="pass"'),
   );
 }
 
 function exportReview() {
   const left = rows.length - complete();
   modal(
-    'Tổng kết review',
-    `<div id="export-advice"></div><div class="totals">${complete()}/${rows.length} đã kiểm tra · <span id="block-count"></span> cần sửa · ${review.viewed.length}/${model.files.length} tệp đã xem</div>
-    <p>${!taskRows().length ? 'Chưa nhập yêu cầu. ' : ''}${left ? 'Còn ' + left + ' mục chưa xác nhận. ' : ''}${flags() ? 'Có tệp ngoài phân tích hoặc lỗi cú pháp. ' : ''}Mỗi yêu cầu phải có bằng chứng đạt. Để đồng ý merge, cần xử lý các đề xuất bắt buộc, xác nhận mọi mục, xem các tệp và kiểm tra phạm vi.</p>
+    h(L('modal.exportTitle')),
+    `<div id="export-advice"></div><div class="totals">${h(L('modal.exportTotals', { done: complete(), total: rows.length, blocks: '', viewed: review.viewed.length, files: model.files.length })).replace(' ·  ', ' · <span id="block-count"></span> ')}</div>
+    <p>${!taskRows().length ? h(L('modal.exportNoTask')) : ''}${left ? h(L('modal.exportLeft', { count: left })) : ''}${flags() ? h(L('modal.exportFlags')) : ''}${h(L('modal.exportHint'))}</p>
     ${
       meta.skipped?.length
-        ? `<details><summary>${meta.skipped.length} tệp thay đổi ngoài phân tích</summary><pre>${h(meta.skipped.join('\n'))}</pre></details>
-      <label class="tick"><input type="checkbox" id="outside" ${review.outside ? 'checked' : ''}>Tôi đã tự xem các tệp bị bỏ qua ở trên.</label>`
+        ? `<details><summary>${h(L('modal.exportSkippedSummary', { count: meta.skipped.length }))}</summary><pre>${h(meta.skipped.join('\n'))}</pre></details>
+      <label class="tick"><input type="checkbox" id="outside" ${review.outside ? 'checked' : ''}>${h(L('modal.exportOutsideTick'))}</label>`
         : ''
     }
     <div class="ev-pending">${recommendation()
       .cases.filter((c) => c.state !== 'pass')
       .map((c) => '<p>' + h(c.row.requirementId) + ' · ' + h(c.reason) + '</p>')
       .join('')}</div>
-    <label class="tick"><input type="checkbox" id="test-fail" ${review.testsFailed ? 'checked' : ''}>Tôi phát hiện test thất bại trên phiên bản này.</label>
-    <label class="tick"><input type="checkbox" id="confirm" ${review.confirm ? 'checked' : ''}>Tôi đã kiểm tra kết quả test và các tác động ngoài sơ đồ.</label>
-    <label>Kết luận của bạn<select id="decision"><option value="comment">Bình luận</option><option value="changes">Yêu cầu thay đổi</option><option id="approve" value="approve" disabled>Đồng ý merge</option></select></label>
-    <label class="tick"><input type="checkbox" id="share-notes">Kèm ghi chú riêng và lý do của reviewer trong Markdown</label>
-    <label>Nhận xét chung<textarea id="summary" rows="3" placeholder="Điều kiện cần đáp ứng trước khi merge…">${h(review.summary)}</textarea></label>
-    <details><summary>Xem bản Markdown</summary><pre id="preview"></pre></details>
-    <p>Bản nháp chỉ được sao chép hoặc tải về. Không gửi bình luận, duyệt hoặc merge trên GitHub.</p>`,
-    btn('download', 'Tải .md', 'Download', 'outline') + btn('copy', 'Sao chép review', 'Copy', 'primary'),
+    <label class="tick"><input type="checkbox" id="test-fail" ${review.testsFailed ? 'checked' : ''}>${h(L('modal.exportTestFailTick'))}</label>
+    <label class="tick"><input type="checkbox" id="confirm" ${review.confirm ? 'checked' : ''}>${h(L('modal.exportConfirmTick'))}</label>
+    <label>${h(L('modal.exportDecisionLabel'))}<select id="decision"><option value="comment">${h(L('modal.decision.comment'))}</option><option value="changes">${h(L('modal.decision.changes'))}</option><option id="approve" value="approve" disabled>${h(L('modal.decision.approve'))}</option></select></label>
+    <label class="tick"><input type="checkbox" id="share-notes">${h(L('modal.exportShareNotes'))}</label>
+    <label>${h(L('modal.exportSummaryLabel'))}<textarea id="summary" rows="3" placeholder="${h(L('modal.exportSummaryPlaceholder'))}">${h(review.summary)}</textarea></label>
+    <details><summary>${h(L('modal.exportPreview'))}</summary><pre id="preview"></pre></details>
+    <p>${h(L('modal.exportLocalOnly'))}</p>`,
+    btn('download', h(L('modal.exportDownloadMd')), 'Download', 'outline') +
+      btn('copy', h(L('modal.exportCopyMd')), 'Copy', 'primary'),
   );
   const update = () => {
     review.testsFailed = $('#test-fail').checked;
@@ -1366,7 +1719,8 @@ function exportReview() {
     save();
     refreshAdvice();
     const result = recommendation();
-    $('#block-count').textContent = result.counts.block;
+    const bc = $('#block-count');
+    if (bc) bc.textContent = result.counts.block;
     $('#approve').disabled = result.status !== 'ready';
     if ($('#approve').disabled && $('#decision').value === 'approve')
       $('#decision').value = result.status === 'changes' ? 'changes' : 'comment';
@@ -1377,6 +1731,7 @@ function exportReview() {
       $('#decision').value,
       review.summary,
       signals,
+      { lang: currentLang },
     );
   };
   if (recommendation().status === 'changes') $('#decision').value = 'changes';
@@ -1461,7 +1816,7 @@ function closeInspector() {
 function expand() {
   const full = $('.workspace').classList.toggle('expanded');
   $('[data-action="expand"]').innerHTML = ico(full ? 'Shrink' : 'Expand');
-  $('[data-action="expand"]').title = full ? 'Thu gọn' : 'Phóng to sơ đồ';
+  $('[data-action="expand"]').title = L(full ? 'review.collapseTitle' : 'review.expandTitle');
   requestAnimationFrame(fit);
 }
 
@@ -1473,7 +1828,11 @@ document.addEventListener('click', async (e) => {
   const r = rows?.[panel?.row],
     n = model?.nodes?.[i];
   switch (action) {
+    case 'set-lang':
+      switchLanguage(val);
+      break;
     case 'start-sample':
+      abortActiveFetch();
       terminateWorker();
       startFlow.invalidatePendingLoad();
       load(initial, true);
@@ -1485,18 +1844,23 @@ document.addEventListener('click', async (e) => {
       cancelSwitchSource();
       break;
     case 'cancel-load':
+      abortActiveFetch();
       terminateWorker();
       startFlow.cancelPendingLoad();
       renderStartScreen();
-      message('Đã hủy thao tác tải. Phiên hiện tại được giữ nguyên.');
+      message(L('start.cancelledToast'));
       break;
     case 'start-tab':
+      abortActiveFetch();
       terminateWorker();
       startFlow.selectSourceTab(val);
       renderStartScreen();
       break;
     case 'start-analyze':
       await runStartAnalysis(val, b);
+      break;
+    case 'reload-github-pr':
+      await runStartAnalysis('github_pr', b);
       break;
     case 'unavailable-source':
       startFlow.inspectUnavailableSource(val);
@@ -1510,17 +1874,17 @@ document.addEventListener('click', async (e) => {
       syncStartDraftFromDom();
       startFlow.clearError();
       updateStartFeedback();
-      ($('#start-json') || $('#start-before') || $('#start-title'))?.focus();
+      ($('#start-github-url') || $('#start-json') || $('#start-before') || $('#start-title'))?.focus();
       break;
     case 'copy-cli':
       try {
         await navigator.clipboard.writeText(CLI_COMMAND_SNIPPET);
-        b.textContent = 'Đã sao chép lệnh';
+        b.textContent = L('form.cliCopiedBtn');
       } catch {
         modal(
-          'Sao chép lệnh Git CLI',
-          `<textarea id="cli-copy-draft" aria-label="Lệnh Git CLI" rows="5" readonly>${h(CLI_COMMAND_SNIPPET)}</textarea><p>Nhấn Ctrl hoặc Cmd + C để sao chép.</p>`,
-          btn('dismiss', 'Đóng', '', 'outline'),
+          h(L('form.cliCopyTitle')),
+          `<textarea id="cli-copy-draft" aria-label="${h(L('form.cliCopyTitle'))}" rows="5" readonly>${h(CLI_COMMAND_SNIPPET)}</textarea><p>${h(L('form.cliCopyHint'))}</p>`,
+          btn('dismiss', h(L('common.close')), '', 'outline'),
         );
         $('#cli-copy-draft')?.select();
       }
@@ -1550,17 +1914,24 @@ document.addEventListener('click', async (e) => {
       break;
     case 'evidence': {
       const c = recommendation().cases[i];
-      showEvidence(c, i, model, modal, (p) => {
-        review.proofs[c.key] = p;
-        review.confirm = false;
-        const related = recommendation().cases.filter((item) => item.row === c.row);
-        if (related.every((v) => v.state === 'pass') && review.results[c.row.key]?.status !== 'fail')
-          (review.results[c.row.key] ??= {}).status = 'pass';
-        save();
-        close();
-        refresh();
-        message('Đã ghi bằng chứng cho ' + c.row.requirementId + '.');
-      });
+      showEvidence(
+        c,
+        i,
+        model,
+        modal,
+        (p) => {
+          review.proofs[c.key] = p;
+          review.confirm = false;
+          const related = recommendation().cases.filter((item) => item.row === c.row);
+          if (related.every((v) => v.state === 'pass') && review.results[c.row.key]?.status !== 'fail')
+            (review.results[c.row.key] ??= {}).status = 'pass';
+          save();
+          close();
+          refresh();
+          message(L('toast.evidenceSaved', { req: c.row.requirementId }));
+        },
+        currentLang,
+      );
       break;
     }
     case 'evidence-row': {
@@ -1621,7 +1992,7 @@ document.addEventListener('click', async (e) => {
       if (citation) {
         const nav = resolveCitationTarget(model, item);
         if (!nav.ok) {
-          message('Không thể điều hướng: ' + nav.message);
+          message(L('toast.navFailed', { msg: nav.message }));
           break;
         }
         const targetCitation = { ...item, side: nav.side, line: nav.line };
@@ -1631,7 +2002,7 @@ document.addEventListener('click', async (e) => {
         } else if (nav.fileIndex >= 0) {
           showFile(nav.fileIndex, targetCitation);
         } else {
-          message('Không tìm thấy nguồn tệp cho trích dẫn.');
+          message(L('toast.noSourceForCitation'));
         }
         break;
       }
@@ -1657,7 +2028,7 @@ document.addEventListener('click', async (e) => {
       const item = activeAdvice[i],
         note = $('#basis').value.trim();
       if (val === 'pass' && !note) {
-        $('#rate-error').textContent = 'Thêm bằng chứng trước khi xác nhận.';
+        $('#rate-error').textContent = L('advice.rateNeedBasis');
         $('#basis').focus();
         break;
       }
@@ -1670,15 +2041,15 @@ document.addEventListener('click', async (e) => {
       break;
     }
     case 'copy-advice': {
-      const text = commentFor(activeAdvice[i]);
+      const text = commentFor(activeAdvice[i], { lang: currentLang });
       try {
         await navigator.clipboard.writeText(text);
-        b.textContent = 'Đã sao chép';
+        b.textContent = L('common.copied');
       } catch {
         modal(
-          'Sao chép nhận xét',
-          `<textarea id="draft" aria-label="Bản nháp" rows="7" readonly>${h(text)}</textarea><p>Nhấn Ctrl hoặc Cmd + C để sao chép.</p>`,
-          btn('advice', 'Trở lại', '', 'outline'),
+          h(L('advice.copyComment')),
+          `<textarea id="draft" aria-label="${h(L('advice.copyComment'))}" rows="7" readonly>${h(text)}</textarea><p>${h(L('form.cliCopyHint'))}</p>`,
+          btn('advice', h(L('common.back')), '', 'outline'),
         );
         $('#draft').select();
       }
@@ -1696,6 +2067,7 @@ document.addEventListener('click', async (e) => {
       await run(val, b);
       break;
     case 'demo':
+      abortActiveFetch();
       terminateWorker();
       startFlow.invalidatePendingLoad();
       if (dialog.open) close();
@@ -1704,16 +2076,17 @@ document.addEventListener('click', async (e) => {
     case 'json-out': {
       const renderExportDesc = (withNotes) => {
         const desc = describeExportPayload(model, review, recommendation(), withNotes);
-        return `<p><b>Dữ liệu đưa vào tệp:</b></p><ul>${desc.included.map((x) => `<li>${h(x)}</li>`).join('')}</ul>
-          <p><b>Dữ liệu bị loại / khử tự động:</b></p><ul>${desc.excluded.map((x) => `<li>${h(x)}</li>`).join('')}</ul>
+        return `<p><b>${h(L('modal.jsonOutIncluded'))}</b></p><ul>${desc.included.map((x) => `<li>${h(x)}</li>`).join('')}</ul>
+          <p><b>${h(L('modal.jsonOutExcluded'))}</b></p><ul>${desc.excluded.map((x) => `<li>${h(x)}</li>`).join('')}</ul>
           <small>${h(desc.redactedSummary)}</small>`;
       };
       modal(
-        'Xuất báo cáo JSON',
-        `<p>Tệp chứa mã nguồn (trừ vùng đã thu hồi), task, dữ liệu CI, trạng thái gói và vấn đề chưa đóng. Người nhận cần tự xác minh lại; nhập tệp không tự cấp quyền hay gọi mạng.</p>
+        h(L('modal.jsonOutTitle')),
+        `<p>${h(L('modal.jsonOutDesc'))}</p>
         <div id="json-export-summary">${renderExportDesc(false)}</div>
-        <label class="tick"><input id="share-json" type="checkbox">Kèm ghi chú riêng và các bước tái hiện của reviewer (ngoài vùng đã thu hồi)</label>`,
-        btn('dismiss', 'Huỷ', '', 'outline') + btn('download-json', 'Lưu JSON', 'Download', 'primary'),
+        <label class="tick"><input id="share-json" type="checkbox">${h(L('modal.jsonOutShareNotes'))}</label>`,
+        btn('dismiss', h(L('common.cancel')), '', 'outline') +
+          btn('download-json', h(L('modal.jsonOutSave')), 'Download', 'primary'),
       );
       if ($('#share-json')) {
         $('#share-json').onchange = (ev) => {
@@ -1737,9 +2110,10 @@ document.addEventListener('click', async (e) => {
       break;
     case 'reset':
       modal(
-        'Xoá tiến độ?',
-        '<p>Xoá ghi chú, kết quả kiểm tra và liên kết bạn đã tạo cho báo cáo này.</p>',
-        btn('dismiss', 'Huỷ', '', 'outline') + btn('clear', 'Xoá tiến độ', 'Trash2', 'danger'),
+        h(L('modal.resetTitle')),
+        `<p>${h(L('modal.resetDesc'))}</p>`,
+        btn('dismiss', h(L('common.cancel')), '', 'outline') +
+          btn('clear', h(L('modal.resetBtn')), 'Trash2', 'danger'),
       );
       break;
     case 'clear': {
@@ -1767,7 +2141,7 @@ document.addEventListener('click', async (e) => {
       }
       if (review.ai && review.task !== $('#task').value) {
         replaceAI(review, null, model);
-        message('Đã thay đổi task. Hãy chạy lại AI review. Các lỗi đã xác nhận được giữ lại.');
+        message(L('toast.taskChangedAi'));
       }
       updateTask($('#task').value);
       review.confirm = false;
@@ -1851,7 +2225,7 @@ document.addEventListener('click', async (e) => {
       review.confirm = false;
       save();
       closeInspector();
-      message(action === 'pass' ? 'Đã xác nhận' : action === 'fail' ? 'Đã ghi nhận vấn đề' : 'Đã bỏ kết quả');
+      message(L(action === 'pass' ? 'toast.confirmed' : action === 'fail' ? 'toast.issueRecorded' : 'toast.resultCleared'));
       break;
     case 'file':
       showFile(i);
@@ -1898,7 +2272,7 @@ document.addEventListener('click', async (e) => {
       side();
       if (lastDialog >= 0) showFile(lastDialog);
       else close();
-      message('Đã lưu ghi chú');
+      message(L('modal.noteSaved'));
       break;
     }
     case 'remove-note':
@@ -1915,7 +2289,7 @@ document.addEventListener('click', async (e) => {
     case 'copy':
       try {
         await navigator.clipboard.writeText($('#preview').textContent);
-        b.textContent = 'Đã sao chép';
+        b.textContent = L('common.copied');
       } catch {
         $('#preview').closest('details').open = true;
         const range = document.createRange();
@@ -1923,7 +2297,7 @@ document.addEventListener('click', async (e) => {
         const selection = getSelection();
         selection.removeAllRanges();
         selection.addRange(range);
-        b.textContent = 'Nhấn Ctrl/Cmd + C';
+        b.textContent = L('modal.exportPressCopy');
       }
       break;
   }

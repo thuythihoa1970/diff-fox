@@ -1388,6 +1388,7 @@ test('DF-514 · v0.5 doc/help wording and CLI --out HTML/JSON privacy regression
   const readmeVi = readFileSync('README.vi.md', 'utf8');
   const readmeEn = readFileSync('README.md', 'utf8');
   const webMain = readFileSync('web/main.js', 'utf8');
+  const i18nSrc = readFileSync('src/i18n.mjs', 'utf8');
   const distHtml = readFileSync('dist/index.html', 'utf8');
   const distHtmlDecoded = decodeJsEscapes(distHtml);
 
@@ -1414,10 +1415,11 @@ test('DF-514 · v0.5 doc/help wording and CLI --out HTML/JSON privacy regression
   );
 
   assert.equal(webMain.includes('cùng tên các hàm liên quan'), false, 'web/main.js still has legacy v0.4 help text');
+  assert.equal(i18nSrc.includes('cùng tên các hàm liên quan'), false, 'src/i18n.mjs still has legacy v0.4 help text');
   assert.equal(
-    webMain.includes('chỉ những đoạn ngữ cảnh bạn duyệt tường minh'),
+    i18nSrc.includes('chỉ những đoạn ngữ cảnh bạn duyệt tường minh'),
     true,
-    'web/main.js missing updated v0.5 help text',
+    'src/i18n.mjs missing updated v0.5 help text',
   );
 
   assert.equal(distHtmlDecoded.includes('cùng tên các hàm liên quan'), false, 'dist/index.html still has legacy v0.4 help text');

@@ -1564,6 +1564,40 @@ function sanitizeModelCore(
         }
       }
     }
+    if (isPlainObject(target.metadata.github)) {
+      const gh = target.metadata.github;
+      if (Array.isArray(gh.duplicatePaths)) {
+        gh.duplicatePaths = gh.duplicatePaths.map((p) => {
+          if (typeof p === 'string' && isPathInRevokedScope(p, effectiveScope)) {
+            redactions.push({ kind: 'github_coverage', reason: 'revoked_scope' });
+            return redactPathToken(p);
+          }
+          return typeof p === 'string' ? redactSecrets(p, redactOpts) : p;
+        });
+      }
+      if (isPlainObject(gh.coverage)) {
+        for (const groupKey of ['analyzed', 'skipped', 'unverified']) {
+          if (!Array.isArray(gh.coverage[groupKey])) continue;
+          for (const entry of gh.coverage[groupKey]) {
+            if (!isPlainObject(entry)) continue;
+            if (typeof entry.path === 'string' && isPathInRevokedScope(entry.path, effectiveScope)) {
+              entry.path = redactPathToken(entry.path);
+              redactions.push({ kind: 'github_coverage', reason: 'revoked_scope' });
+            }
+            if (
+              typeof entry.previousPath === 'string' &&
+              isPathInRevokedScope(entry.previousPath, effectiveScope)
+            ) {
+              entry.previousPath = redactPathToken(entry.previousPath);
+              redactions.push({ kind: 'github_coverage', reason: 'revoked_scope' });
+            }
+            if (typeof entry.detail === 'string') {
+              entry.detail = redactSecrets(entry.detail, redactOpts);
+            }
+          }
+        }
+      }
+    }
   }
 
   // 6. Strip path/line on evidence scenarios pointing inside revoked scope.
