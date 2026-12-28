@@ -35,43 +35,102 @@
     return pr.versions[versionId] || pr.versions.v1;
   }
 
-  function buildInitialAlertStates(data) {
-    var pr = getPrById(data, 'pr-482');
-    var map = {};
-    for (var i = 0; i < pr.alerts.length; i++) {
-      var a = pr.alerts[i];
-      map[a.id] = {
+  function createPrDraft(pr) {
+    var alertStates = {};
+    var alerts = (pr && pr.alerts) || [];
+    for (var i = 0; i < alerts.length; i++) {
+      var a = alerts[i];
+      alertStates[a.id] = {
         conclusion: a.defaultConclusionV1,
         conclusionLabel: a.defaultConclusionLabelV1,
+        conclusionVersion: 'v1',
         note: a.defaultNoteV1,
-        savedAtVersion: 'v1',
+        noteVersion: 'v1',
         status: 'active',
         invalidReason: null,
       };
     }
-    return map;
-  }
 
-  function buildInitialViewedFiles(data) {
-    var pr = getPrById(data, 'pr-482');
-    var viewed = {};
-    for (var i = 0; i < pr.files.length; i++) {
-      var f = pr.files[i];
-      if (f.defaultViewedV1) {
-        viewed[f.id] = true;
+    var viewedFiles = {};
+    var files = (pr && pr.files) || [];
+    for (var f = 0; f < files.length; f++) {
+      if (files[f].defaultViewedV1) {
+        viewedFiles[files[f].id] = true;
       }
     }
-    return viewed;
+
+    var codeDecisions = {};
+    var cmps = (pr && pr.codeComparisons) || [];
+    for (var c = 0; c < cmps.length; c++) {
+      codeDecisions[cmps[c].id] = { choice: 'pending', reason: '' };
+    }
+
+    return {
+      version: 'v1',
+      simulateMissingIssueCi: false,
+      summaryDecision: 'request_changes', // request_changes | needs_more_check
+      summaryComment: '',
+      activeAlertId: alerts.length ? alerts[0].id : null,
+      activeCodeId: cmps.length ? cmps[0].id : null,
+      codeDecisions: codeDecisions,
+      alertStates: alertStates,
+      viewedFiles: viewedFiles,
+    };
+  }
+
+  function buildPrDrafts(data) {
+    var drafts = {};
+    var list = (data && data.prs) || [];
+    for (var i = 0; i < list.length; i++) {
+      drafts[list[i].id] = createPrDraft(list[i]);
+    }
+    return drafts;
+  }
+
+  function getPrDraft(state, prId, data) {
+    if (state && state.prDrafts && state.prDrafts[prId]) {
+      return state.prDrafts[prId];
+    }
+    var pr = getPrById(data || getData(), prId);
+    return createPrDraft(pr);
+  }
+
+  function getActiveDraft(state, data) {
+    return getPrDraft(state, state.activePrId, data);
+  }
+
+  function ensureDraft(state, prId, data) {
+    if (!state.prDrafts) state.prDrafts = {};
+    if (!state.prDrafts[prId]) {
+      state.prDrafts[prId] = createPrDraft(getPrById(data, prId));
+    }
+    return state.prDrafts[prId];
+  }
+
+  function syncActiveDraftMirrors(state, data) {
+    var draft = ensureDraft(state, state.activePrId, data);
+    state.version = draft.version;
+    state.simulateMissingIssueCi = draft.simulateMissingIssueCi;
+    state.summaryDecision = draft.summaryDecision;
+    state.summaryComment = draft.summaryComment;
+    state.activeAlertId = draft.activeAlertId;
+    state.activeCodeId = draft.activeCodeId;
+    state.codeDecisions = draft.codeDecisions;
+    state.alertStates = draft.alertStates;
+    state.viewedFiles = draft.viewedFiles;
   }
 
   function createInitialState(data) {
     var d = data || getData();
-    return {
+    var prDrafts = buildPrDrafts(d);
+    var firstPrId = d.prs && d.prs.length ? d.prs[0].id : 'pr-482';
+    var state = {
       screen: 'start',
       connectionId: 'url-pr-482',
       connected: false,
       edgeMode: 'none', // none | missing_permission | load_error
-      activePrId: 'pr-482',
+      activePrId: firstPrId,
+      prDrafts: prDrafts,
       version: 'v1',
       queueFilter: 'all',
       overviewFilter: 'all',
@@ -81,17 +140,13 @@
       diagramType: 'dataflow', // dataflow | sequence | lifecycle
       diagramView: 'compare', // before | after | compare
       selectedDiagramNodeId: null,
-      activeCodeId: 'cmp-adapter-47',
-      codeDecisions: {
-        'cmp-adapter-47': { choice: 'pending', reason: '' },
-        'cmp-reconcile': { choice: 'pending', reason: '' },
-        'cmp-flags': { choice: 'pending', reason: '' },
-      },
-      activeAlertId: 'ALERT-01',
+      activeCodeId: null,
+      codeDecisions: {},
+      activeAlertId: null,
       traceFilter: 'all',
-      alertStates: buildInitialAlertStates(d),
-      viewedFiles: buildInitialViewedFiles(d),
-      summaryDecision: 'request_changes', // request_changes | needs_more_check
+      alertStates: {},
+      viewedFiles: {},
+      summaryDecision: 'request_changes',
       summaryComment: '',
       returnStack: [],
       metrics: {
@@ -103,38 +158,52 @@
       lastScrollY: 0,
       toast: '',
     };
+    syncActiveDraftMirrors(state, d);
+    return state;
   }
 
-  function getAlertStatusInVersion(state, alert) {
+  function getAlertStatusInVersion(state, alert, data) {
     if (!alert) return { status: 'missing', label: 'Không tìm thấy' };
-    var entry = state.alertStates[alert.id] || {
+    var d = data || getData();
+    var draft = getActiveDraft(state, d);
+    var version = draft.version || state.version || 'v1';
+    var entry = (draft.alertStates && draft.alertStates[alert.id]) || {
       conclusion: 'open',
       conclusionLabel: 'Chưa kết luận',
+      conclusionVersion: version,
       note: '',
-      savedAtVersion: state.version,
+      noteVersion: version,
       status: 'active',
       invalidReason: null,
     };
-    if (state.version === 'v2' && alert.changedInV2 && entry.savedAtVersion === 'v1') {
+    var conclusionVer = entry.conclusionVersion || 'v1';
+    var noteVer = entry.noteVersion || conclusionVer;
+
+    // Invalidation depends solely on conclusionVersion, never on noteVersion.
+    if (version === 'v2' && alert.changedInV2 && conclusionVer !== 'v2') {
       return {
         status: 'invalidated',
         label: 'Mất hiệu lực do HEAD đổi (v1 → v2)',
         reason:
           'Tệp ' +
           alert.file +
-          ' đã thay đổi ở commit v2 (e7b3f80). Kết luận và ghi chú cũ của v1 không còn hiệu lực tự động.',
+          ' đã thay đổi ở commit v2 (e7b3f80). Kết luận cũ ở ' +
+          conclusionVer +
+          ' không còn hiệu lực tự động.',
         note: entry.note,
-        savedAtVersion: entry.savedAtVersion,
+        noteVersion: noteVer,
+        conclusionVersion: conclusionVer,
         conclusionLabel: entry.conclusionLabel,
       };
     }
-    if (state.version === 'v2' && !alert.changedInV2) {
+    if (version === 'v2' && !alert.changedInV2) {
       return {
         status: 'preserved',
         label: 'Còn hiệu lực (tệp không đổi ở v2)',
         reason: 'Mã nguồn của tệp này giống hệt giữa v1 và v2 — tiến độ và ghi chú được giữ nguyên.',
         note: entry.note,
-        savedAtVersion: entry.savedAtVersion,
+        noteVersion: noteVer,
+        conclusionVersion: conclusionVer,
         conclusionLabel: entry.conclusionLabel,
       };
     }
@@ -143,7 +212,8 @@
       label: entry.conclusionLabel || 'Đang mở',
       reason: entry.invalidReason,
       note: entry.note,
-      savedAtVersion: entry.savedAtVersion,
+      noteVersion: noteVer,
+      conclusionVersion: conclusionVer,
       conclusionLabel: entry.conclusionLabel,
     };
   }
@@ -151,26 +221,32 @@
   function computeSummaryGate(state, data) {
     var d = data || getData();
     var pr = getActivePr(state, d);
-    var version = getActiveVersionObj(pr, state.version);
+    var draft = getActiveDraft(state, d);
+    var versionId = draft.version || 'v1';
+    var version = getActiveVersionObj(pr, versionId);
     var blockers = [];
     var invalidated = [];
     var preserved = [];
-    var missingIssue = pr.missingIssue || state.simulateMissingIssueCi;
-    var missingCi = pr.missingCi || state.simulateMissingIssueCi || version.ciStatus === 'pending' || version.ciStatus === 'missing';
+    var missingIssue = pr.missingIssue || draft.simulateMissingIssueCi;
+    var missingCi =
+      pr.missingCi ||
+      draft.simulateMissingIssueCi ||
+      version.ciStatus === 'pending' ||
+      version.ciStatus === 'missing';
 
     if (missingIssue) {
       blockers.push('Thiếu Issue/nguồn yêu cầu nghiệp vụ.');
     }
     if (missingCi) {
-      blockers.push('Thiếu kết quả CI hợp lệ cho phiên bản ' + state.version + ' (' + version.sha + ').');
+      blockers.push('Thiếu kết quả CI hợp lệ cho phiên bản ' + versionId + ' (' + version.sha + ').');
     }
     if (version.ciStatus === 'failed') {
-      blockers.push('CI thất bại ở ' + state.version + ' (' + version.sha + ').');
+      blockers.push('CI thất bại ở ' + versionId + ' (' + version.sha + ').');
     }
 
     for (var i = 0; i < (pr.alerts || []).length; i++) {
       var a = pr.alerts[i];
-      var st = getAlertStatusInVersion(state, a);
+      var st = getAlertStatusInVersion(state, a, d);
       if (st.status === 'invalidated') {
         invalidated.push({ alert: a, state: st });
         blockers.push(a.id + ' (' + a.file + '): kết luận cũ mất hiệu lực do HEAD đổi sang v2.');
@@ -196,17 +272,19 @@
       missingIssue: missingIssue,
       missingCi: missingCi,
       sha: version.sha,
-      versionId: state.version,
+      versionId: versionId,
     };
   }
 
   function generateSummaryMarkdown(state, data) {
     var d = data || getData();
     var pr = getActivePr(state, d);
-    var ver = getActiveVersionObj(pr, state.version);
+    var draft = getActiveDraft(state, d);
+    var versionId = draft.version || 'v1';
+    var ver = getActiveVersionObj(pr, versionId);
     var gate = computeSummaryGate(state, d);
     var decisionText =
-      state.summaryDecision === 'request_changes'
+      draft.summaryDecision === 'request_changes'
         ? 'Yêu cầu sửa trước khi merge'
         : 'Cần kiểm chứng thêm (chưa đủ bằng chứng)';
 
@@ -214,7 +292,17 @@
     lines.push('## Tổng kết review PR #' + pr.number + ' — ' + pr.title);
     lines.push('');
     lines.push('> **[DỮ LIỆU MÔ PHỎNG — DiffFox v0.6 Prototype]** Không tự approve, không đăng lên GitHub.');
-    lines.push('- **Repo:** `' + pr.repo + '` · **Phiên bản:** `' + state.version + '` (`' + ver.sha + '` trên base `' + pr.baseSha + '`)');
+    lines.push(
+      '- **Repo:** `' +
+        pr.repo +
+        '` · **Phiên bản:** `' +
+        versionId +
+        '` (`' +
+        ver.sha +
+        '` trên base `' +
+        pr.baseSha +
+        '`)'
+    );
     lines.push('- **Quyết định của reviewer:** **' + decisionText + '**');
     lines.push('- **Tự động approve:** Tắt tuyệt đối (con người quyết định cuối cùng)');
     lines.push('');
@@ -232,7 +320,7 @@
       lines.push('### Quyết định so sánh 3 tầng (Gốc / Hiện tại / Đề xuất)');
       for (var c = 0; c < pr.codeComparisons.length; c++) {
         var cmp = pr.codeComparisons[c];
-        var dec = state.codeDecisions[cmp.id] || { choice: 'pending', reason: '' };
+        var dec = (draft.codeDecisions && draft.codeDecisions[cmp.id]) || { choice: 'pending', reason: '' };
         var label =
           dec.choice === 'accept_suggestion'
             ? 'Áp dụng đề xuất'
@@ -247,33 +335,28 @@
 
     if (pr.alerts && pr.alerts.length) {
       lines.push('');
-      lines.push('### Trạng thái cảnh báo theo phiên bản `' + state.version + '`');
+      lines.push('### Trạng thái cảnh báo theo phiên bản `' + versionId + '`');
       for (var i = 0; i < pr.alerts.length; i++) {
         var a = pr.alerts[i];
-        var st = getAlertStatusInVersion(state, a);
-        lines.push(
-          '- **' +
-            a.id +
-            '** (`' +
-            a.file +
-            ':' +
-            a.highlightLineNumber +
-            '`): ' +
-            st.label +
-            (st.note ? ' — Ghi chú: ' + st.note : '')
-        );
+        var st = getAlertStatusInVersion(state, a, d);
+        var noteTag = st.note
+          ? ' — Ghi chú (' + st.noteVersion + '): ' + st.note
+          : '';
+        lines.push('- **' + a.id + '** (`' + a.file + ':' + a.highlightLineNumber + '`): ' + st.label + noteTag);
       }
     }
 
-    if (state.summaryComment && state.summaryComment.trim()) {
+    if (draft.summaryComment && draft.summaryComment.trim()) {
       lines.push('');
       lines.push('### Nhận xét bổ sung của reviewer');
-      lines.push(state.summaryComment.trim());
+      lines.push(draft.summaryComment.trim());
     }
 
     lines.push('');
     lines.push('---');
-    lines.push('_Phạm vi bỏ sót: ' + (pr.coverageGaps || []).length + ' mục (tệp ngoài JS/TS, gọi động, hoặc thiếu Issue/CI)._');
+    lines.push(
+      '_Phạm vi bỏ sót: ' + (pr.coverageGaps || []).length + ' mục (tệp ngoài JS/TS, gọi động, hoặc thiếu Issue/CI)._'
+    );
     return lines.join('\n');
   }
 
@@ -297,6 +380,7 @@
   function pushReturnPoint(state, scrollY) {
     state.returnStack.push({
       screen: state.screen,
+      activePrId: state.activePrId,
       scrollY: typeof scrollY === 'number' ? scrollY : state.lastScrollY || 0,
       overviewFilter: state.overviewFilter,
       traceFilter: state.traceFilter,
@@ -310,6 +394,7 @@
   function reduceState(prevState, action, data) {
     var d = data || getData();
     var state = clone(prevState);
+    if (!state.prDrafts) state.prDrafts = buildPrDrafts(d);
     var type = action && action.type;
 
     if (type === 'SELECT_CONNECTION') {
@@ -352,12 +437,19 @@
     if (type === 'START_PR_REVIEW') {
       var targetPr = getPrById(d, action.prId || state.activePrId);
       state.activePrId = targetPr.id;
-      if (!targetPr.versions[state.version]) {
-        state.version = 'v1';
+      var targetDraft = ensureDraft(state, targetPr.id, d);
+      if (!targetPr.versions[targetDraft.version]) {
+        targetDraft.version = 'v1';
       }
+      state.overviewFilter = 'all';
+      state.traceFilter = 'all';
+      state.repExpanded = false;
+      state.repSearch = '';
+      state.selectedDiagramNodeId = null;
       state.screen = 'overview';
       state.edgeMode = 'none';
       state.connected = true;
+      syncActiveDraftMirrors(state, d);
       // Count actions after simulated connect (1 click on "Bắt đầu review" from queue).
       state.metrics.lastConnectToOverviewSteps = state.metrics.connectActions ? 1 : 2;
       state.toast = 'Đã mở tổng quan PR #' + targetPr.number + ' (' + targetPr.files.length + ' tệp).';
@@ -375,19 +467,21 @@
 
     if (type === 'OPEN_ALERT_TRACE') {
       pushReturnPoint(state, action.scrollY);
-      state.activePrId = 'pr-482';
-      if (action.alertId) state.activeAlertId = action.alertId;
+      var alertDraft = ensureDraft(state, state.activePrId, d);
+      if (action.alertId) alertDraft.activeAlertId = action.alertId;
       state.screen = 'trace';
+      syncActiveDraftMirrors(state, d);
       state.metrics.lastAlertToLineSteps = action.steps || 1;
-      state.toast = 'Đã nhảy thẳng tới dòng code tô sáng & test của ' + state.activeAlertId + '.';
+      state.toast = 'Đã nhảy thẳng tới dòng code tô sáng & test của ' + (alertDraft.activeAlertId || '') + '.';
       return state;
     }
 
     if (type === 'OPEN_CODE_3WAY') {
       pushReturnPoint(state, action.scrollY);
-      state.activePrId = 'pr-482';
-      if (action.codeId) state.activeCodeId = action.codeId;
+      var codeDraft = ensureDraft(state, state.activePrId, d);
+      if (action.codeId) codeDraft.activeCodeId = action.codeId;
       state.screen = 'code3way';
+      syncActiveDraftMirrors(state, d);
       return state;
     }
 
@@ -397,6 +491,9 @@
         return state;
       }
       var back = state.returnStack.pop();
+      if (back.activePrId) {
+        state.activePrId = getPrById(d, back.activePrId).id;
+      }
       state.screen = back.screen;
       state.lastScrollY = back.scrollY;
       state.overviewFilter = back.overviewFilter;
@@ -405,6 +502,7 @@
       state.repExpanded = back.repExpanded;
       state.diagramType = back.diagramType;
       state.diagramView = back.diagramView;
+      syncActiveDraftMirrors(state, d);
       state.toast =
         'Đã quay lại màn "' +
         back.screen +
@@ -435,8 +533,10 @@
     }
 
     if (type === 'TOGGLE_MISSING_ISSUE_CI') {
-      state.simulateMissingIssueCi = !state.simulateMissingIssueCi;
-      state.toast = state.simulateMissingIssueCi
+      var missDraft = ensureDraft(state, state.activePrId, d);
+      missDraft.simulateMissingIssueCi = !missDraft.simulateMissingIssueCi;
+      syncActiveDraftMirrors(state, d);
+      state.toast = missDraft.simulateMissingIssueCi
         ? 'Đã bật mô phỏng ca biên: Thiếu Issue & CI.'
         : 'Đã tắt mô phỏng thiếu Issue & CI.';
       return state;
@@ -460,16 +560,20 @@
     }
 
     if (type === 'SELECT_CODE_ITEM') {
-      state.activeCodeId = action.codeId;
+      var selCodeDraft = ensureDraft(state, state.activePrId, d);
+      selCodeDraft.activeCodeId = action.codeId;
+      syncActiveDraftMirrors(state, d);
       return state;
     }
 
     if (type === 'SET_CODE_DECISION') {
-      var prevDec = state.codeDecisions[action.codeId] || { choice: 'pending', reason: '' };
-      state.codeDecisions[action.codeId] = {
+      var decDraft = ensureDraft(state, state.activePrId, d);
+      var prevDec = decDraft.codeDecisions[action.codeId] || { choice: 'pending', reason: '' };
+      decDraft.codeDecisions[action.codeId] = {
         choice: action.choice != null ? action.choice : prevDec.choice,
         reason: action.reason != null ? action.reason : prevDec.reason,
       };
+      syncActiveDraftMirrors(state, d);
       if (action.choice === 'keep_current') {
         state.toast = 'Đã lưu lựa chọn "Giữ nguyên hiện tại" kèm lý do vào bản tổng kết.';
       } else if (action.choice === 'accept_suggestion') {
@@ -486,62 +590,106 @@
     }
 
     if (type === 'SELECT_ALERT') {
-      state.activeAlertId = action.alertId;
+      var selAlertDraft = ensureDraft(state, state.activePrId, d);
+      selAlertDraft.activeAlertId = action.alertId;
+      syncActiveDraftMirrors(state, d);
       return state;
     }
 
     if (type === 'SAVE_ALERT_NOTE') {
-      var entry = state.alertStates[action.alertId] || {
-        conclusion: 'open',
-        conclusionLabel: 'Đã ghi chú',
-        note: '',
-        savedAtVersion: state.version,
-        status: 'active',
-        invalidReason: null,
-      };
-      entry.note = action.note;
-      entry.savedAtVersion = state.version;
-      entry.status = 'active';
-      entry.invalidReason = null;
-      state.alertStates[action.alertId] = entry;
-      state.toast = 'Đã lưu ghi chú cho ' + action.alertId + ' tại phiên bản ' + state.version + '.';
+      var activePr = getActivePr(state, d);
+      var noteDraft = ensureDraft(state, activePr.id, d);
+      var existing = noteDraft.alertStates[action.alertId];
+      if (!existing) {
+        existing = {
+          conclusion: 'open',
+          conclusionLabel: 'Chưa kết luận',
+          conclusionVersion: noteDraft.version,
+          note: '',
+          noteVersion: noteDraft.version,
+          status: 'active',
+          invalidReason: null,
+        };
+        noteDraft.alertStates[action.alertId] = existing;
+      }
+      // Saving a note MUST NOT update conclusionVersion or clear invalidation.
+      existing.note = action.note;
+      existing.noteVersion = noteDraft.version;
+      syncActiveDraftMirrors(state, d);
+
+      var targetAlert = null;
+      var prAlerts = activePr.alerts || [];
+      for (var ai = 0; ai < prAlerts.length; ai++) {
+        if (prAlerts[ai].id === action.alertId) {
+          targetAlert = prAlerts[ai];
+          break;
+        }
+      }
+      var alertSt = targetAlert ? getAlertStatusInVersion(state, targetAlert, d) : null;
+      if (alertSt && alertSt.status === 'invalidated') {
+        state.toast =
+          'Đã lưu ghi chú cho ' +
+          action.alertId +
+          ' tại ' +
+          noteDraft.version +
+          ' — kết luận vẫn mất hiệu lực; bấm "Xác nhận đã kiểm tra lại trên v2" để gỡ.';
+      } else {
+        state.toast = 'Đã lưu ghi chú cho ' + action.alertId + ' tại phiên bản ' + noteDraft.version + '.';
+      }
       return state;
     }
 
     if (type === 'RECONFIRM_ALERT') {
-      var prevEntry = state.alertStates[action.alertId] || { note: '' };
-      state.alertStates[action.alertId] = {
+      var recDraft = ensureDraft(state, state.activePrId, d);
+      var prevEntry = recDraft.alertStates[action.alertId] || {
+        note: '',
+        noteVersion: recDraft.version,
+      };
+      recDraft.alertStates[action.alertId] = {
         conclusion: action.conclusion || 'reverified',
-        conclusionLabel: action.conclusionLabel || 'Đã xác minh lại trên v2',
-        note: prevEntry.note,
-        savedAtVersion: state.version,
+        conclusionLabel: action.conclusionLabel || 'Đã xác minh lại trên ' + recDraft.version,
+        conclusionVersion: recDraft.version,
+        note: prevEntry.note || '',
+        noteVersion: prevEntry.noteVersion || recDraft.version,
         status: 'active',
         invalidReason: null,
       };
-      state.toast = 'Đã xác nhận lại ' + action.alertId + ' cho HEAD ' + state.version + '.';
+      syncActiveDraftMirrors(state, d);
+      state.toast = 'Đã xác nhận lại ' + action.alertId + ' cho HEAD ' + recDraft.version + '.';
       return state;
     }
 
     if (type === 'SWITCH_VERSION') {
+      var prForVer = getActivePr(state, d);
       var nextVer = action.version === 'v2' ? 'v2' : 'v1';
-      state.version = nextVer;
-      state.activePrId = 'pr-482';
+      if (!prForVer.versions || !prForVer.versions[nextVer]) {
+        state.toast = 'PR #' + prForVer.number + ' chưa có phiên bản ' + nextVer + ' trong dữ liệu mẫu.';
+        return state;
+      }
+      var verDraft = ensureDraft(state, prForVer.id, d);
+      verDraft.version = nextVer;
+      syncActiveDraftMirrors(state, d);
       if (nextVer === 'v2') {
         state.toast =
           'HEAD đổi sang v2 (e7b3f80): mất hiệu lực 2 cảnh báo đã sửa & CI v1; giữ nguyên tiến độ 91 tệp lặp & ghi chú ở tệp không đổi.';
       } else {
-        state.toast = 'Đã chuyển về đối chiếu phiên bản v1 (9a4c1d2).';
+        state.toast = 'Đã chuyển về đối chiếu phiên bản v1 (' + prForVer.versions.v1.sha + ').';
       }
       return state;
     }
 
     if (type === 'SET_SUMMARY_DECISION') {
-      state.summaryDecision = action.value === 'needs_more_check' ? 'needs_more_check' : 'request_changes';
+      var sumDecDraft = ensureDraft(state, state.activePrId, d);
+      sumDecDraft.summaryDecision =
+        action.value === 'needs_more_check' ? 'needs_more_check' : 'request_changes';
+      syncActiveDraftMirrors(state, d);
       return state;
     }
 
     if (type === 'SET_SUMMARY_COMMENT') {
-      state.summaryComment = action.value || '';
+      var sumComDraft = ensureDraft(state, state.activePrId, d);
+      sumComDraft.summaryComment = action.value || '';
+      syncActiveDraftMirrors(state, d);
       return state;
     }
 
@@ -568,14 +716,18 @@
     }
     var next = clone(state);
     var d = data || getData();
+    if (!next.prDrafts) next.prDrafts = buildPrDrafts(d);
     var validScreens = {};
     for (var s = 0; s < d.screens.length; s++) validScreens[d.screens[s].id] = true;
 
     if (params.pr) {
       next.activePrId = getPrById(d, params.pr).id;
     }
+    var activePr = getActivePr(next, d);
+    var activeDraft = ensureDraft(next, activePr.id, d);
+
     if (params.ver === 'v1' || params.ver === 'v2') {
-      next.version = params.ver;
+      activeDraft.version = activePr.versions && activePr.versions[params.ver] ? params.ver : 'v1';
     }
     if (params.edge === 'missing_permission' || params.edge === 'load_error') {
       next.edgeMode = params.edge;
@@ -587,13 +739,13 @@
       next.diagramView = params.diagramView;
     }
     if (params.alert) {
-      next.activeAlertId = params.alert;
+      activeDraft.activeAlertId = params.alert;
     }
     if (params.code) {
-      next.activeCodeId = params.code;
+      activeDraft.activeCodeId = params.code;
     }
     if (params.missing === '1') {
-      next.simulateMissingIssueCi = true;
+      activeDraft.simulateMissingIssueCi = true;
     }
     if (params.rep === '1') {
       next.repExpanded = true;
@@ -610,39 +762,11 @@
         next.metrics.lastAlertToLineSteps = 1;
       }
     }
+    syncActiveDraftMirrors(next, d);
     return next;
   }
 
-  var API = {
-    createInitialState: createInitialState,
-    reduceState: reduceState,
-    getActivePr: getActivePr,
-    getActiveVersionObj: getActiveVersionObj,
-    getAlertStatusInVersion: getAlertStatusInVersion,
-    computeSummaryGate: computeSummaryGate,
-    generateSummaryMarkdown: generateSummaryMarkdown,
-    getActionMetrics: getActionMetrics,
-    applyQueryParams: applyQueryParams,
-  };
-
-  root.DIFFFOX_V06_APP = API;
-
-  if (typeof document === 'undefined' || !document.getElementById) {
-    return;
-  }
-
-  // ---------- Browser UI Layer ----------
-  var DATA = getData();
-  var state = applyQueryParams(createInitialState(DATA), window.location ? window.location.search : '', DATA);
-  var pendingRestoreScroll = null;
-
-  function brandSvg() {
-    return (
-      '<svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">' +
-      '<path fill="#5b45e0" d="M2 2L14 10H26L38 2L35 24L20 38L5 24Z"/></svg>'
-    );
-  }
-
+  // ---------- Pure Screen Rendering Helpers ----------
   function riskBadge(level, text) {
     var cls =
       level === 'critical'
@@ -657,96 +781,43 @@
     return '<span class="badge ' + cls + '">' + prefix + esc(text) + '</span>';
   }
 
-  function renderHeader() {
-    var pr = getActivePr(state, DATA);
-    var ver = getActiveVersionObj(pr, state.version);
-    var metrics = getActionMetrics(state);
-    var m1 =
-      metrics.connectToOverviewSteps == null
-        ? 'chưa đo'
-        : metrics.connectToOverviewSteps + ' thao tác (≤3)';
-    var m2 =
-      metrics.alertToLineSteps == null
-        ? 'chưa đo'
-        : metrics.alertToLineSteps + ' thao tác (≤2)';
-
-    var navHtml = '';
-    for (var i = 0; i < DATA.screens.length; i++) {
-      var s = DATA.screens[i];
-      var active = state.screen === s.id ? ' active' : '';
-      navHtml +=
-        '<button type="button" class="step-btn' +
-        active +
-        '" data-nav="' +
-        esc(s.id) +
-        '" aria-current="' +
-        (state.screen === s.id ? 'page' : 'false') +
-        '"><span class="step-num">' +
-        s.step +
-        '</span><span>' +
-        esc(s.label) +
-        '</span></button>';
-    }
-
+  function renderPrEmptyState(pr, heading, message, state) {
     var backBtn =
-      state.returnStack.length > 0
+      state && state.returnStack && state.returnStack.length > 0
         ? '<button type="button" class="btn btn-sm" data-action="go-back">← Quay lại (Esc)</button>'
         : '';
-
     return (
-      '<div class="sim-banner" role="region" aria-label="Thông báo dữ liệu mô phỏng">' +
-      '<div><span class="sim-pill">[' +
-      esc(DATA.simulationShort) +
-      ']</span> ' +
-      esc(DATA.simulationLabel) +
-      '</div>' +
-      '<div class="metrics-strip">' +
-      '<span>Chọn PR → Tổng quan: <strong>' +
-      esc(m1) +
-      '</strong></span>' +
-      '<span>Cảnh báo → Dòng code: <strong>' +
-      esc(m2) +
-      '</strong></span>' +
-      '</div></div>' +
-      '<header class="topbar">' +
-      '<div class="topbar-inner">' +
-      '<div class="brand">' +
-      brandSvg() +
-      '<span>DiffFox</span><span class="brand-ver">v0.6 Prototype</span></div>' +
-      '<div class="context-chip"><strong>' +
-      esc(pr.repo) +
-      '</strong> · PR #' +
+      '<section class="page-head"><div>' +
+      '<h1>' +
+      esc(heading) +
+      '</h1>' +
+      '<p class="page-sub">PR #' +
       pr.number +
-      ' · <code>' +
-      esc(state.version) +
-      ' (' +
-      esc(ver.sha) +
-      ')</code> · ' +
-      pr.files.length +
-      ' tệp</div>' +
-      '<div class="grow"></div>' +
-      '<div class="header-actions">' +
+      ': ' +
+      esc(pr.title) +
+      '</p>' +
+      '</div></section>' +
+      '<section class="card empty-state">' +
+      '<h3>Chưa có dữ liệu mô phỏng cho PR #' +
+      pr.number +
+      '</h3>' +
+      '<p style="margin-top:8px">' +
+      esc(message) +
+      '</p>' +
+      '<div class="btn-row" style="justify-content:center;margin-top:14px">' +
       backBtn +
-      (pr.id === 'pr-482'
-        ? '<button type="button" class="btn btn-sm' +
-          (state.version === 'v2' ? ' btn-warn' : '') +
-          '" data-action="switch-version" data-ver="' +
-          (state.version === 'v1' ? 'v2' : 'v1') +
-          '">' +
-          (state.version === 'v1' ? 'Mô phỏng push v2 (HEAD đổi)' : 'Quay lại v1 (9a4c1d2)') +
-          '</button>'
-        : '') +
-      '</div></div>' +
-      '<nav class="step-nav" aria-label="Kịch bản 9 màn hình">' +
-      navHtml +
-      '</nav></header>'
+      '<button type="button" class="btn btn-primary btn-sm" data-nav="overview">← Về Tổng quan PR #' +
+      pr.number +
+      '</button>' +
+      '<button type="button" class="btn btn-sm" data-nav="queue">Mở Danh sách PR</button>' +
+      '</div></section>'
     );
   }
 
-  function renderStartScreen() {
+  function renderStartScreen(state, data) {
     var optionsHtml = '';
-    for (var i = 0; i < DATA.sampleConnections.length; i++) {
-      var c = DATA.sampleConnections[i];
+    for (var i = 0; i < data.sampleConnections.length; i++) {
+      var c = data.sampleConnections[i];
       var selected = state.connectionId === c.id;
       optionsHtml +=
         '<button type="button" class="pr-option' +
@@ -816,7 +887,7 @@
     );
   }
 
-  function renderQueueScreen() {
+  function renderQueueScreen(state, data) {
     var filters = [
       ['all', 'Tất cả PR'],
       ['critical', 'Nghiêm trọng'],
@@ -836,11 +907,12 @@
     }
 
     var cards = '';
-    for (var i = 0; i < DATA.prs.length; i++) {
-      var pr = DATA.prs[i];
+    for (var i = 0; i < data.prs.length; i++) {
+      var pr = data.prs[i];
       if (state.queueFilter === 'critical' && pr.riskLevel !== 'critical') continue;
       if (state.queueFilter === 'missing' && !(pr.missingIssue || pr.missingCi)) continue;
-      var ver = getActiveVersionObj(pr, pr.id === state.activePrId ? state.version : 'v1');
+      var prDraft = getPrDraft(state, pr.id, data);
+      var ver = getActiveVersionObj(pr, prDraft.version || 'v1');
       cards +=
         '<article class="item-card' +
         (pr.id === state.activePrId ? ' outlier-card' : '') +
@@ -894,26 +966,31 @@
     );
   }
 
-  function renderOverviewScreen() {
-    var pr = getActivePr(state, DATA);
-    var ver = getActiveVersionObj(pr, state.version);
+  function renderOverviewScreen(state, data) {
+    var pr = getActivePr(state, data);
+    var draft = getActiveDraft(state, data);
+    var ver = getActiveVersionObj(pr, draft.version || 'v1');
     var rep = pr.repetitiveSummary;
     var viewedCount = 0;
     for (var vi = 0; vi < pr.files.length; vi++) {
-      if (state.viewedFiles[pr.files[vi].id]) viewedCount++;
+      if (draft.viewedFiles && draft.viewedFiles[pr.files[vi].id]) viewedCount++;
     }
 
-    var filterBtns = [
-      ['all', 'Tất cả (' + pr.files.length + ')'],
-      ['outlier', 'Ngoại lệ trong nhóm lặp (1)'],
-      ['gaps', 'Phạm vi bỏ sót (' + (pr.coverageGaps || []).length + ')'],
-    ];
+    var filterBtns = [['all', 'Tất cả (' + pr.files.length + ')']];
+    if (rep) {
+      filterBtns.push(['outlier', 'Ngoại lệ trong nhóm lặp (' + rep.outlierCount + ')']);
+    }
+    filterBtns.push(['gaps', 'Phạm vi bỏ sót (' + (pr.coverageGaps || []).length + ')']);
+
+    var activeFilter = state.overviewFilter;
+    if (activeFilter === 'outlier' && !rep) activeFilter = 'all';
+
     var fHtml = '';
     for (var fi = 0; fi < filterBtns.length; fi++) {
       var fb = filterBtns[fi];
       fHtml +=
         '<button type="button" class="btn btn-sm' +
-        (state.overviewFilter === fb[0] ? ' btn-active' : '') +
+        (activeFilter === fb[0] ? ' btn-active' : '') +
         '" data-action="overview-filter" data-val="' +
         fb[0] +
         '">' +
@@ -922,12 +999,12 @@
     }
 
     var outlierCard = '';
-    if (rep && state.overviewFilter !== 'gaps') {
+    if (rep && activeFilter !== 'gaps') {
       outlierCard =
         '<article class="item-card outlier-card">' +
         '<div class="item-top">' +
         '<div class="btn-row">' +
-        riskBadge('critical', 'NGOẠI LỆ TRONG 92 TỆP LẶP') +
+        riskBadge('critical', 'NGOẠI LỆ TRONG ' + rep.totalCount + ' TỆP LẶP') +
         '<code>' +
         esc(rep.outlierPath) +
         '</code></div>' +
@@ -938,12 +1015,12 @@
     }
 
     var repSection = '';
-    if (rep && state.overviewFilter === 'all') {
+    if (rep && activeFilter === 'all') {
       var listHtml = '';
       if (state.repExpanded) {
         var q = (state.repSearch || '').toLowerCase();
         var repFiles = pr.files.filter(function (f) {
-          if (f.group !== 'repetitive-adapters') return false;
+          if (f.group !== rep.groupId) return false;
           if (!q) return true;
           return f.path.toLowerCase().indexOf(q) >= 0 || (f.isOutlier && 'ngoại lệ'.indexOf(q) >= 0);
         });
@@ -961,13 +1038,19 @@
             '</code></span>' +
             '<span>' +
             (rf.isOutlier
-              ? '<button type="button" class="btn btn-danger btn-sm" data-action="open-alert" data-alert="ALERT-01">Mở ALERT-01</button>'
+              ? '<button type="button" class="btn btn-danger btn-sm" data-action="open-alert" data-alert="' +
+                esc(rf.alertId || 'ALERT-01') +
+                '">Mở ' +
+                esc(rf.alertId || 'ALERT-01') +
+                '</button>'
               : '<span>+' + rf.added + '/−' + rf.removed + ' · Đã gom mẫu</span>') +
             '</span></div>';
         }
         listHtml =
           '<div style="margin-top:10px">' +
-          '<input id="rep-search" class="text-input" type="search" placeholder="Lọc trong 92 tệp lặp (vd: adapter-47)..." value="' +
+          '<input id="rep-search" class="text-input" type="search" placeholder="Lọc trong ' +
+          rep.totalCount +
+          ' tệp lặp..." value="' +
           esc(state.repSearch) +
           '" style="margin-bottom:8px" />' +
           '<div class="rep-file-list">' +
@@ -984,21 +1067,32 @@
         esc(rep.patternSummary) +
         '</p></div>' +
         '<button type="button" class="btn btn-sm" data-action="toggle-rep">' +
-        (state.repExpanded ? 'Thu gọn 92 tệp' : 'Mở rộng 92 tệp') +
+        (state.repExpanded ? 'Thu gọn ' + rep.totalCount + ' tệp' : 'Mở rộng ' + rep.totalCount + ' tệp') +
         '</button></div>' +
         '<div class="btn-row">' +
-        '<span class="badge badge-low">91 tệp đồng nhất (thu gọn mặc định)</span>' +
-        '<span class="badge badge-critical">1 ngoại lệ rủi ro cao đã tách nổi</span>' +
+        '<span class="badge badge-low">' +
+        rep.homogeneousCount +
+        ' tệp đồng nhất (thu gọn mặc định)</span>' +
+        '<span class="badge badge-critical">' +
+        rep.outlierCount +
+        ' ngoại lệ rủi ro cao đã tách nổi</span>' +
         '</div>' +
         listHtml +
         '</section>';
     }
 
     var alertsHtml = '';
-    if (state.overviewFilter !== 'gaps' && pr.alerts && pr.alerts.length) {
+    if (activeFilter !== 'gaps' && pr.alerts && pr.alerts.length) {
       for (var ai = 0; ai < pr.alerts.length; ai++) {
         var a = pr.alerts[ai];
-        var st = getAlertStatusInVersion(state, a);
+        var st = getAlertStatusInVersion(state, a, data);
+        var linkedCmp = null;
+        for (var ci = 0; ci < (pr.codeComparisons || []).length; ci++) {
+          if (pr.codeComparisons[ci].alertId === a.id) {
+            linkedCmp = pr.codeComparisons[ci];
+            break;
+          }
+        }
         alertsHtml +=
           '<article class="item-card' +
           (st.status === 'invalidated' ? ' invalid-card' : a.isOutlier ? ' outlier-card' : '') +
@@ -1026,9 +1120,9 @@
           '<button type="button" class="btn btn-primary btn-sm" data-action="open-alert" data-alert="' +
           esc(a.id) +
           '">Đi tới dòng code &amp; test (1 chạm)</button>' +
-          (a.id === 'ALERT-01' || a.id === 'ALERT-02' || a.id === 'ALERT-03'
+          (linkedCmp
             ? '<button type="button" class="btn btn-sm" data-action="open-code" data-code="' +
-              (a.id === 'ALERT-01' ? 'cmp-adapter-47' : a.id === 'ALERT-02' ? 'cmp-reconcile' : 'cmp-flags') +
+              esc(linkedCmp.id) +
               '">So sánh 3 tầng</button>'
             : '') +
           '</div></article>';
@@ -1044,7 +1138,11 @@
           '<div class="item-top"><strong><code>' +
           esc(g.target) +
           '</code></strong><span class="badge badge-inference">' +
-          (g.kind === 'dynamic_call' ? 'GỌI ĐỘNG' : g.kind === 'missing_metadata' ? 'THIẾU DỮ LIỆU' : 'NGOÀI JS/TS') +
+          (g.kind === 'dynamic_call'
+            ? 'GỌI ĐỘNG'
+            : g.kind === 'missing_metadata'
+              ? 'THIẾU DỮ LIỆU'
+              : 'NGOÀI JS/TS') +
           '</span></div>' +
           '<p>' +
           esc(g.reason) +
@@ -1075,7 +1173,7 @@
       viewedCount +
       '/' +
       pr.files.length +
-      '</div><div class="stat-label">Tiến độ đã xem (giữ qua v1→v2)</div></div>' +
+      '</div><div class="stat-label">Tiến độ đã xem (theo từng PR)</div></div>' +
       '<div class="stat-box"><div class="stat-num">' +
       (pr.alerts ? pr.alerts.length : 0) +
       '</div><div class="stat-label">Cảnh báo trọng yếu cần đọc</div></div>' +
@@ -1101,14 +1199,18 @@
     );
   }
 
-  function renderRequirementsScreen() {
-    var pr = getActivePr(state, DATA);
+  function renderRequirementsScreen(state, data) {
+    var pr = getActivePr(state, data);
+    var draft = getActiveDraft(state, data);
+    var versionId = draft.version || 'v1';
     var missingBanner = '';
-    if (pr.missingIssue || pr.missingCi || state.simulateMissingIssueCi) {
+    if (pr.missingIssue || pr.missingCi || draft.simulateMissingIssueCi) {
       missingBanner =
         '<div class="callout callout-critical" role="alert">' +
         '<strong>■ Ca biên: Thiếu Issue hoặc kết quả CI</strong>' +
-        '<p>Không đủ nguồn đối chiếu yêu cầu bắt buộc hoặc thiếu biên bản CI cho HEAD hiện tại. Gợi ý chấp thuận tại màn Tổng kết bị khóa tự động.</p>' +
+        '<p>Không đủ nguồn đối chiếu yêu cầu bắt buộc hoặc thiếu biên bản CI cho HEAD hiện tại của PR #' +
+        pr.number +
+        '. Gợi ý chấp thuận tại màn Tổng kết bị khóa tự động.</p>' +
         '</div>';
     }
 
@@ -1117,7 +1219,7 @@
     for (var i = 0; i < reqs.length; i++) {
       var r = reqs[i];
       var isConflict = r.status === 'conflict';
-      var statusLabel = state.version === 'v2' && r.statusLabelV2 ? r.statusLabelV2 : r.statusLabel;
+      var statusLabel = versionId === 'v2' && r.statusLabelV2 ? r.statusLabelV2 : r.statusLabel;
       var badgeCls =
         r.status === 'verified'
           ? 'badge-low'
@@ -1160,25 +1262,40 @@
 
     return (
       '<section class="page-head"><div>' +
-      '<h1>4. Yêu cầu từ Issue/PR có nguồn &amp; phát hiện mâu thuẫn</h1>' +
+      '<h1>4. Yêu cầu từ Issue/PR có nguồn — PR #' +
+      pr.number +
+      '</h1>' +
       '<p class="page-sub">Mỗi tiêu chí gắn nguồn gốc rõ ràng; hiển thị nổi bật khi Issue mâu thuẫn mô tả PR hoặc thiếu Issue/CI.</p>' +
       '</div><div class="btn-row">' +
       '<button type="button" class="btn btn-sm' +
-      (state.simulateMissingIssueCi ? ' btn-danger' : '') +
+      (draft.simulateMissingIssueCi ? ' btn-danger' : '') +
       '" data-action="toggle-missing">' +
-      (state.simulateMissingIssueCi ? 'Tắt mô phỏng thiếu Issue/CI' : 'Mô phỏng thiếu Issue/CI') +
+      (draft.simulateMissingIssueCi ? 'Tắt mô phỏng thiếu Issue/CI' : 'Mô phỏng thiếu Issue/CI') +
       '</button>' +
-      '<button type="button" class="btn btn-sm" data-action="start-pr" data-pr="pr-489">Mở PR #489 (thiếu Issue/CI)</button>' +
+      (pr.id !== 'pr-489'
+        ? '<button type="button" class="btn btn-sm" data-action="start-pr" data-pr="pr-489">Mở PR #489 (thiếu Issue/CI)</button>'
+        : '') +
       '</div></section>' +
       missingBanner +
       '<section class="item-list">' +
-      reqHtml +
+      (reqHtml || '<div class="empty-state">Chưa có tiêu chí yêu cầu mô phỏng cho PR #' + pr.number + '.</div>') +
       '</section>'
     );
   }
 
-  function renderDiagramScreen() {
-    var pr = getPrById(DATA, 'pr-482');
+  function renderDiagramScreen(state, data) {
+    var pr = getActivePr(state, data);
+    if (!pr.diagrams) {
+      return renderPrEmptyState(
+        pr,
+        '5. Sơ đồ Trước / Sau / So sánh — PR #' + pr.number,
+        'PR #' +
+          pr.number +
+          ' hiện chưa có dữ liệu sơ đồ mô phỏng (luồng dữ liệu, sequence, lifecycle). Prototype giữ trống thay vì hiển thị sơ đồ của PR khác.',
+        state
+      );
+    }
+
     var diagGroup = pr.diagrams[state.diagramType];
     var viewObj = diagGroup.views[state.diagramView];
     var nodeMap = {};
@@ -1352,8 +1469,12 @@
 
     return (
       '<section class="page-head"><div>' +
-      '<h1>5. Sơ đồ Trước / Sau / So sánh (Bằng chứng vs Suy luận)</h1>' +
-      '<p class="page-sub">Minh họa PR #482 theo 3 góc nhìn. Nét liền và nhãn [BẰNG CHỨNG] tách bạch với nét đứt và nhãn [SUY LUẬN] (an toàn cả khi bỏ màu).</p>' +
+      '<h1>5. Sơ đồ Trước / Sau / So sánh — PR #' +
+      pr.number +
+      '</h1>' +
+      '<p class="page-sub">Minh họa PR #' +
+      pr.number +
+      ' theo 3 góc nhìn. Nét liền và nhãn [BẰNG CHỨNG] tách bạch với nét đứt và nhãn [SUY LUẬN] (an toàn cả khi bỏ màu).</p>' +
       '</div><div class="btn-row">' +
       typeBtns +
       '</div></section>' +
@@ -1385,18 +1506,31 @@
     );
   }
 
-  function renderCode3WayScreen() {
-    var pr = getPrById(DATA, 'pr-482');
+  function renderCode3WayScreen(state, data) {
+    var pr = getActivePr(state, data);
+    var draft = getActiveDraft(state, data);
+    var versionId = draft.version || 'v1';
     var list = pr.codeComparisons || [];
+    if (!list.length) {
+      return renderPrEmptyState(
+        pr,
+        '6. So sánh khối code 3 tầng — PR #' + pr.number,
+        'PR #' +
+          pr.number +
+          ' hiện chưa có dữ liệu so sánh code 3 tầng (Gốc / Hiện tại / Đề xuất). Prototype không dùng dữ liệu của PR khác để hiển thị thay thế.',
+        state
+      );
+    }
+
     var active = list[0];
     for (var i = 0; i < list.length; i++) {
-      if (list[i].id === state.activeCodeId) {
+      if (list[i].id === draft.activeCodeId) {
         active = list[i];
         break;
       }
     }
-    var dec = state.codeDecisions[active.id] || { choice: 'pending', reason: '' };
-    var headCode = state.version === 'v2' && active.headCodeV2 ? active.headCodeV2 : active.headCode;
+    var dec = (draft.codeDecisions && draft.codeDecisions[active.id]) || { choice: 'pending', reason: '' };
+    var headCode = versionId === 'v2' && active.headCodeV2 ? active.headCodeV2 : active.headCode;
 
     var tabs = '';
     for (var t = 0; t < list.length; t++) {
@@ -1425,8 +1559,12 @@
 
     return (
       '<section class="page-head"><div>' +
-      '<h1>6. So sánh khối code 3 tầng: Gốc / Hiện tại / Đề xuất</h1>' +
-      '<p class="page-sub">Giải thích rõ đánh đổi kỹ thuật và cho phép người review <strong>giữ nguyên</strong> kèm lý do (tự động đưa vào Tổng kết).</p>' +
+      '<h1>6. So sánh khối code 3 tầng — PR #' +
+      pr.number +
+      '</h1>' +
+      '<p class="page-sub">Giải thích rõ đánh đổi kỹ thuật và cho phép người review <strong>giữ nguyên</strong> kèm lý do (tự động đưa vào Tổng kết của đúng PR #' +
+      pr.number +
+      ').</p>' +
       '</div><div class="btn-row">' +
       tabs +
       '</div></section>' +
@@ -1442,11 +1580,13 @@
       esc(active.alertId) +
       '">Xem dòng gốc &amp; test →</button></div>' +
       '<div class="grid-3">' +
-      '<div class="code-pane"><div class="code-pane-head"><span>1. Gốc (base 3c8a910)</span><span class="badge">BASE</span></div><pre class="code-pre">' +
+      '<div class="code-pane"><div class="code-pane-head"><span>1. Gốc (base ' +
+      esc(pr.baseSha) +
+      ')</span><span class="badge">BASE</span></div><pre class="code-pre">' +
       esc(active.baseCode) +
       '</pre></div>' +
       '<div class="code-pane"><div class="code-pane-head"><span>2. Hiện tại (' +
-      esc(state.version) +
+      esc(versionId) +
       ')</span><span class="badge badge-critical">HEAD</span></div><pre class="code-pre">' +
       esc(headCode) +
       '</pre></div>' +
@@ -1459,7 +1599,9 @@
       tradeoffs +
       '</tbody></table></div>' +
       '<div style="margin-top:14px">' +
-      '<label class="field-label" for="code-reason">Lý do quyết định của reviewer (lưu trực tiếp vào Màn 9 Tổng kết)</label>' +
+      '<label class="field-label" for="code-reason">Lý do quyết định của reviewer (lưu riêng cho PR #' +
+      pr.number +
+      ')</label>' +
       '<textarea id="code-reason" class="text-area" placeholder="Ví dụ: Giữ nguyên hiện tại vì đối tác enterprise đã tắt retry tự động...">' +
       esc(dec.reason) +
       '</textarea>' +
@@ -1477,9 +1619,22 @@
     );
   }
 
-  function renderTraceScreen() {
-    var pr = getPrById(DATA, 'pr-482');
+  function renderTraceScreen(state, data) {
+    var pr = getActivePr(state, data);
+    var draft = getActiveDraft(state, data);
+    var versionId = draft.version || 'v1';
     var alerts = pr.alerts || [];
+    if (!alerts.length) {
+      return renderPrEmptyState(
+        pr,
+        '7. Truy vết cảnh báo → Dòng code & Test — PR #' + pr.number,
+        'PR #' +
+          pr.number +
+          ' hiện chưa có dữ liệu cảnh báo truy vết dòng code và test liên quan. Prototype không lấy cảnh báo của PR khác để hiển thị thay thế.',
+        state
+      );
+    }
+
     var filtered = alerts.filter(function (a) {
       if (state.traceFilter === 'critical') return a.severity === 'critical';
       if (state.traceFilter === 'outlier') return a.isOutlier;
@@ -1487,13 +1642,13 @@
     });
     var active = filtered[0] || alerts[0];
     for (var i = 0; i < alerts.length; i++) {
-      if (alerts[i].id === state.activeAlertId) {
+      if (alerts[i].id === draft.activeAlertId) {
         active = alerts[i];
         break;
       }
     }
-    var statusObj = getAlertStatusInVersion(state, active);
-    var lines = state.version === 'v2' && active.codeLinesV2 ? active.codeLinesV2 : active.codeLines;
+    var statusObj = getAlertStatusInVersion(state, active, data);
+    var lines = versionId === 'v2' && active.codeLinesV2 ? active.codeLinesV2 : active.codeLines;
 
     var diffHtml = '';
     for (var l = 0; l < lines.length; l++) {
@@ -1538,7 +1693,7 @@
     var selector = '';
     for (var ai = 0; ai < filtered.length; ai++) {
       var item = filtered[ai];
-      var stItem = getAlertStatusInVersion(state, item);
+      var stItem = getAlertStatusInVersion(state, item, data);
       selector +=
         '<button type="button" class="pr-option' +
         (item.id === active.id ? ' selected' : '') +
@@ -1561,9 +1716,18 @@
         '</small></button>';
     }
 
+    var noteStatusHint =
+      statusObj.status === 'invalidated' && statusObj.noteVersion === 'v2'
+        ? '<p style="margin-top:6px"><small><strong>Lưu ý:</strong> Ghi chú mới đã lưu ở v2, nhưng kết luận hiện vẫn thuộc ' +
+          esc(statusObj.conclusionVersion) +
+          ' và đang <strong>mất hiệu lực</strong>. Bấm nút xác nhận lại nếu bạn đã kiểm tra mã v2.</small></p>'
+        : '';
+
     return (
       '<section class="page-head"><div>' +
-      '<h1>7. Truy vết: Cảnh báo → Bằng chứng → Đúng dòng code &amp; Test</h1>' +
+      '<h1>7. Truy vết: Cảnh báo → Bằng chứng → Đúng dòng code &amp; Test — PR #' +
+      pr.number +
+      '</h1>' +
       '<p class="page-sub">Bấm <strong>Quay lại</strong> hoặc phím <strong>Esc</strong> để trở về đúng màn hình trước, giữ nguyên vị trí cuộn và bộ lọc.</p>' +
       '</div><div class="btn-row">' +
       fHtml +
@@ -1613,10 +1777,11 @@
       esc(active.relatedTest.snippet) +
       '</code></div>' +
       '<div style="margin-top:12px">' +
-      '<label class="field-label" for="alert-note">Ghi chú tại dòng code (được giữ nếu tệp không đổi khi push v2)</label>' +
+      '<label class="field-label" for="alert-note">Ghi chú tại dòng code (độc lập với trạng thái xác nhận lại kết luận)</label>' +
       '<textarea id="alert-note" class="text-area">' +
       esc(statusObj.note || '') +
       '</textarea>' +
+      noteStatusHint +
       '<div class="btn-row" style="margin-top:8px">' +
       '<button type="button" class="btn btn-primary btn-sm" data-action="save-alert-note" data-alert="' +
       esc(active.id) +
@@ -1630,10 +1795,26 @@
     );
   }
 
-  function renderRereviewScreen() {
-    var pr = getPrById(DATA, 'pr-482');
-    var isV2 = state.version === 'v2';
+  function renderRereviewScreen(state, data) {
+    var pr = getActivePr(state, data);
+    var draft = getActiveDraft(state, data);
+    var versionId = draft.version || 'v1';
+    var hasV2 = Boolean(pr.versions && pr.versions.v2 && pr.v2Changes && pr.v2Changes.length);
+    if (!hasV2) {
+      var v1Obj = getActiveVersionObj(pr, 'v1');
+      return renderPrEmptyState(
+        pr,
+        '8. Tái review sau khi push — PR #' + pr.number,
+        'PR #' +
+          pr.number +
+          ' hiện chỉ có 1 phiên bản (' +
+          (v1Obj ? v1Obj.sha : 'v1') +
+          ') — chưa có dữ liệu tái review sau push v1 → v2.',
+        state
+      );
+    }
 
+    var isV2 = versionId === 'v2';
     var changesHtml = '';
     for (var i = 0; i < pr.v2Changes.length; i++) {
       var ch = pr.v2Changes[i];
@@ -1641,7 +1822,9 @@
         '<div class="item-card">' +
         '<div class="item-top"><code>' +
         esc(ch.file) +
-        '</code><span class="badge badge-medium">MỚI Ở v2 (e7b3f80)</span></div>' +
+        '</code><span class="badge badge-medium">MỚI Ở v2 (' +
+        esc(pr.versions.v2.sha) +
+        ')</span></div>' +
         '<p><strong>Thay đổi:</strong> ' +
         esc(ch.summary) +
         '</p>' +
@@ -1652,10 +1835,14 @@
 
     var invalidatedHtml = '';
     var preservedHtml = '';
-    for (var a = 0; a < pr.alerts.length; a++) {
+    for (var a = 0; a < (pr.alerts || []).length; a++) {
       var al = pr.alerts[a];
-      var st = getAlertStatusInVersion(state, al);
+      var st = getAlertStatusInVersion(state, al, data);
       if (isV2 && al.changedInV2 && st.status === 'invalidated') {
+        var noteCaption =
+          st.noteVersion === 'v2'
+            ? 'Ghi chú mới ở v2 (chưa xác nhận lại kết luận): '
+            : 'Ghi chú ' + esc(st.noteVersion || 'v1') + ' cũ (lưu lịch sử): ';
         invalidatedHtml +=
           '<div class="item-card invalid-card">' +
           '<div class="item-top"><strong>' +
@@ -1666,7 +1853,8 @@
           '<p>' +
           esc(st.reason) +
           '</p>' +
-          '<p><small>Ghi chú v1 cũ (lưu lịch sử): ' +
+          '<p><small>' +
+          noteCaption +
           esc(st.note || 'Không có') +
           '</small></p>' +
           '<div class="btn-row">' +
@@ -1688,7 +1876,9 @@
           '<p>' +
           esc(st.reason) +
           '</p>' +
-          '<p><strong>Ghi chú được giữ:</strong> ' +
+          '<p><strong>Ghi chú được giữ (' +
+          esc(st.noteVersion || 'v1') +
+          '):</strong> ' +
           esc(st.note || 'Không có') +
           '</p>' +
           '<button type="button" class="btn btn-sm" data-action="open-alert" data-alert="' +
@@ -1699,25 +1889,43 @@
 
     return (
       '<section class="page-head"><div>' +
-      '<h1>8. Tái review sau khi push (<code>v1: 9a4c1d2</code> → <code>v2: e7b3f80</code>)</h1>' +
+      '<h1>8. Tái review sau khi push — PR #' +
+      pr.number +
+      ' (<code>v1: ' +
+      esc(pr.versions.v1.sha) +
+      '</code> → <code>v2: ' +
+      esc(pr.versions.v2.sha) +
+      '</code>)</h1>' +
       '<p class="page-sub">Chỉ rõ thay đổi mới, vô hiệu hóa kết luận cũ &amp; CI v1 trên tệp đã đổi, nhưng giữ nguyên tiến độ và ghi chú của phần không đổi.</p>' +
       '</div><div class="btn-row">' +
       '<button type="button" class="btn btn-sm' +
       (!isV2 ? ' btn-active' : '') +
-      '" data-action="switch-version" data-ver="v1">Xem v1 (9a4c1d2)</button>' +
+      '" data-action="switch-version" data-ver="v1">Xem v1 (' +
+      esc(pr.versions.v1.sha) +
+      ')</button>' +
       '<button type="button" class="btn btn-sm' +
       (isV2 ? ' btn-primary' : '') +
-      '" data-action="switch-version" data-ver="v2">Mô phỏng HEAD đổi → v2 (e7b3f80)</button>' +
+      '" data-action="switch-version" data-ver="v2">Mô phỏng HEAD đổi → v2 (' +
+      esc(pr.versions.v2.sha) +
+      ')</button>' +
       '</div></section>' +
       '<section class="callout ' +
       (isV2 ? 'callout-warn' : 'callout-purple') +
       '">' +
       '<strong>' +
       (isV2
-        ? '▲ HEAD đã đổi sang v2 (e7b3f80) — Kết quả CI v1 đã bị vô hiệu hóa'
-        : 'Đang ở bản v1 (9a4c1d2) — Bấm "Mô phỏng HEAD đổi → v2" để kiểm tra quy tắc vô hiệu hóa và giữ ghi chú') +
+        ? '▲ HEAD đã đổi sang v2 (' + esc(pr.versions.v2.sha) + ') — Kết quả CI v1 đã bị vô hiệu hóa'
+        : 'Đang ở bản v1 (' +
+          esc(pr.versions.v1.sha) +
+          ') — Bấm "Mô phỏng HEAD đổi → v2" để kiểm tra quy tắc vô hiệu hóa và giữ ghi chú') +
       '</strong>' +
-      '<span>91/92 tệp lặp không đổi tiếp tục giữ trạng thái đã xem ở cả v1 và v2.</span>' +
+      (pr.repetitiveSummary
+        ? '<span>' +
+          pr.repetitiveSummary.homogeneousCount +
+          '/' +
+          pr.repetitiveSummary.totalCount +
+          ' tệp lặp không đổi tiếp tục giữ trạng thái đã xem ở cả v1 và v2.</span>'
+        : '') +
       '</section>' +
       (isV2
         ? '<section class="grid-2">' +
@@ -1726,18 +1934,26 @@
           '</div></div>' +
           '<div class="card"><h2 class="card-title" style="margin-bottom:10px">Tiến độ &amp; ghi chú còn hiệu lực</h2><div class="item-list">' +
           preservedHtml +
-          '<div class="item-card preserved-card"><div class="item-top"><strong>91 adapter lặp đồng nhất</strong><span class="badge badge-ok">GIỮ ĐÃ XEM</span></div><p>Không thay đổi giữa v1 và v2 — reviewer không cần đọc lại từ đầu.</p></div>' +
+          (pr.repetitiveSummary
+            ? '<div class="item-card preserved-card"><div class="item-top"><strong>' +
+              pr.repetitiveSummary.homogeneousCount +
+              ' adapter lặp đồng nhất</strong><span class="badge badge-ok">GIỮ ĐÃ XEM</span></div><p>Không thay đổi giữa v1 và v2 — reviewer không cần đọc lại từ đầu.</p></div>'
+            : '') +
           '</div></div></section>'
         : '') +
-      '<section class="card"><div class="card-header"><h2 class="card-title">Thay đổi mới trong commit v2 (e7b3f80)</h2></div><div class="item-list">' +
+      '<section class="card"><div class="card-header"><h2 class="card-title">Thay đổi mới trong commit v2 (' +
+      esc(pr.versions.v2.sha) +
+      ')</h2></div><div class="item-list">' +
       changesHtml +
       '</div></section>'
     );
   }
 
-  function renderSummaryScreen() {
-    var gate = computeSummaryGate(state, DATA);
-    var md = generateSummaryMarkdown(state, DATA);
+  function renderSummaryScreen(state, data) {
+    var pr = getActivePr(state, data);
+    var draft = getActiveDraft(state, data);
+    var gate = computeSummaryGate(state, data);
+    var md = generateSummaryMarkdown(state, data);
 
     var blockerHtml = '';
     for (var i = 0; i < gate.blockers.length; i++) {
@@ -1746,8 +1962,12 @@
 
     return (
       '<section class="page-head"><div>' +
-      '<h1>9. Tổng kết &amp; soạn nhận xét (không tự approve)</h1>' +
-      '<p class="page-sub">Bản nháp chỉ nằm trên máy để reviewer kiểm tra và sao chép; prototype không đăng GitHub và không tự approve.</p>' +
+      '<h1>9. Tổng kết &amp; soạn nhận xét — PR #' +
+      pr.number +
+      ' (không tự approve)</h1>' +
+      '<p class="page-sub">Bản nháp lưu riêng cho PR #' +
+      pr.number +
+      ' trên máy để reviewer kiểm tra và sao chép; prototype không đăng GitHub và không tự approve.</p>' +
       '</div></section>' +
       '<section class="callout ' +
       (gate.blockers.length ? 'callout-critical' : 'callout-ok') +
@@ -1761,26 +1981,32 @@
       '</section>' +
       '<section class="grid-2">' +
       '<div class="card">' +
-      '<h2 class="card-title" style="margin-bottom:10px">Quyết định của reviewer</h2>' +
+      '<h2 class="card-title" style="margin-bottom:10px">Quyết định của reviewer (PR #' +
+      pr.number +
+      ')</h2>' +
       '<div class="btn-row" style="margin-bottom:12px">' +
       '<button type="button" class="btn btn-sm' +
-      (state.summaryDecision === 'request_changes' ? ' btn-danger' : '') +
+      (draft.summaryDecision === 'request_changes' ? ' btn-danger' : '') +
       '" data-action="summary-decision" data-val="request_changes">Yêu cầu sửa</button>' +
       '<button type="button" class="btn btn-sm' +
-      (state.summaryDecision === 'needs_more_check' ? ' btn-warn' : '') +
+      (draft.summaryDecision === 'needs_more_check' ? ' btn-warn' : '') +
       '" data-action="summary-decision" data-val="needs_more_check">Cần kiểm chứng thêm</button>' +
       '<button type="button" class="btn btn-sm" disabled title="Prototype không tự approve và đang có mục chặn">Approve (bị khóa — không tự approve)</button>' +
       '</div>' +
-      '<label class="field-label" for="summary-comment">Nhận xét bổ sung</label>' +
+      '<label class="field-label" for="summary-comment">Nhận xét bổ sung (riêng PR #' +
+      pr.number +
+      ')</label>' +
       '<textarea id="summary-comment" class="text-area" placeholder="Ghi yêu cầu kiểm chứng bổ sung hoặc câu hỏi cho tác giả PR...">' +
-      esc(state.summaryComment) +
+      esc(draft.summaryComment) +
       '</textarea>' +
       '<div class="btn-row" style="margin-top:10px">' +
       '<button type="button" class="btn btn-primary btn-sm" data-action="copy-md">Sao chép Markdown</button>' +
       '<button type="button" class="btn btn-sm" data-action="download-md">Tải tệp .md</button>' +
       '</div></div>' +
       '<div class="card">' +
-      '<div class="card-header"><h2 class="card-title">Xem trước Markdown</h2><span class="badge">SHA ' +
+      '<div class="card-header"><h2 class="card-title">Xem trước Markdown</h2><span class="badge">PR #' +
+      pr.number +
+      ' · SHA ' +
       esc(gate.sha) +
       '</span></div>' +
       '<textarea id="summary-md-output" class="summary-md" readonly aria-label="Bản nháp Markdown">' +
@@ -1789,21 +2015,151 @@
     );
   }
 
+  function renderScreenHtml(state, data) {
+    var d = data || getData();
+    if (state.screen === 'start') return renderStartScreen(state, d);
+    if (state.screen === 'queue') return renderQueueScreen(state, d);
+    if (state.screen === 'overview') return renderOverviewScreen(state, d);
+    if (state.screen === 'requirements') return renderRequirementsScreen(state, d);
+    if (state.screen === 'diagram') return renderDiagramScreen(state, d);
+    if (state.screen === 'code3way') return renderCode3WayScreen(state, d);
+    if (state.screen === 'trace') return renderTraceScreen(state, d);
+    if (state.screen === 'rereview') return renderRereviewScreen(state, d);
+    if (state.screen === 'summary') return renderSummaryScreen(state, d);
+    return renderStartScreen(state, d);
+  }
+
+  var API = {
+    createInitialState: createInitialState,
+    reduceState: reduceState,
+    getActivePr: getActivePr,
+    getPrDraft: getPrDraft,
+    getActiveDraft: getActiveDraft,
+    getActiveVersionObj: getActiveVersionObj,
+    getAlertStatusInVersion: getAlertStatusInVersion,
+    computeSummaryGate: computeSummaryGate,
+    generateSummaryMarkdown: generateSummaryMarkdown,
+    getActionMetrics: getActionMetrics,
+    applyQueryParams: applyQueryParams,
+    renderScreenHtml: renderScreenHtml,
+  };
+
+  root.DIFFFOX_V06_APP = API;
+
+  if (typeof document === 'undefined' || !document.getElementById) {
+    return;
+  }
+
+  // ---------- Browser UI Layer ----------
+  var DATA = getData();
+  var state = applyQueryParams(createInitialState(DATA), window.location ? window.location.search : '', DATA);
+  var pendingRestoreScroll = null;
+
+  function brandSvg() {
+    return (
+      '<svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">' +
+      '<path fill="#5b45e0" d="M2 2L14 10H26L38 2L35 24L20 38L5 24Z"/></svg>'
+    );
+  }
+
+  function renderHeader() {
+    var pr = getActivePr(state, DATA);
+    var draft = getActiveDraft(state, DATA);
+    var versionId = draft.version || 'v1';
+    var ver = getActiveVersionObj(pr, versionId);
+    var metrics = getActionMetrics(state);
+    var m1 =
+      metrics.connectToOverviewSteps == null
+        ? 'chưa đo'
+        : metrics.connectToOverviewSteps + ' thao tác (≤3)';
+    var m2 =
+      metrics.alertToLineSteps == null
+        ? 'chưa đo'
+        : metrics.alertToLineSteps + ' thao tác (≤2)';
+
+    var navHtml = '';
+    for (var i = 0; i < DATA.screens.length; i++) {
+      var s = DATA.screens[i];
+      var active = state.screen === s.id ? ' active' : '';
+      navHtml +=
+        '<button type="button" class="step-btn' +
+        active +
+        '" data-nav="' +
+        esc(s.id) +
+        '" aria-current="' +
+        (state.screen === s.id ? 'page' : 'false') +
+        '"><span class="step-num">' +
+        s.step +
+        '</span><span>' +
+        esc(s.label) +
+        '</span></button>';
+    }
+
+    var backBtn =
+      state.returnStack.length > 0
+        ? '<button type="button" class="btn btn-sm" data-action="go-back">← Quay lại (Esc)</button>'
+        : '';
+
+    var versionBtn =
+      pr.versions && pr.versions.v2
+        ? '<button type="button" class="btn btn-sm' +
+          (versionId === 'v2' ? ' btn-warn' : '') +
+          '" data-action="switch-version" data-ver="' +
+          (versionId === 'v1' ? 'v2' : 'v1') +
+          '">' +
+          (versionId === 'v1'
+            ? 'Mô phỏng push v2 (HEAD đổi)'
+            : 'Quay lại v1 (' + esc(pr.versions.v1.sha) + ')') +
+          '</button>'
+        : '';
+
+    return (
+      '<div class="sim-banner" role="region" aria-label="Thông báo dữ liệu mô phỏng">' +
+      '<div><span class="sim-pill">[' +
+      esc(DATA.simulationShort) +
+      ']</span> ' +
+      esc(DATA.simulationLabel) +
+      '</div>' +
+      '<div class="metrics-strip">' +
+      '<span>Chọn PR → Tổng quan: <strong>' +
+      esc(m1) +
+      '</strong></span>' +
+      '<span>Cảnh báo → Dòng code: <strong>' +
+      esc(m2) +
+      '</strong></span>' +
+      '</div></div>' +
+      '<header class="topbar">' +
+      '<div class="topbar-inner">' +
+      '<div class="brand">' +
+      brandSvg() +
+      '<span>DiffFox</span><span class="brand-ver">v0.6 Prototype</span></div>' +
+      '<div class="context-chip"><strong>' +
+      esc(pr.repo) +
+      '</strong> · PR #' +
+      pr.number +
+      ' · <code>' +
+      esc(versionId) +
+      ' (' +
+      esc(ver.sha) +
+      ')</code> · ' +
+      pr.files.length +
+      ' tệp</div>' +
+      '<div class="grow"></div>' +
+      '<div class="header-actions">' +
+      backBtn +
+      versionBtn +
+      '</div></div>' +
+      '<nav class="step-nav" aria-label="Kịch bản 9 màn hình">' +
+      navHtml +
+      '</nav></header>'
+    );
+  }
+
   function render() {
     var rootEl = document.getElementById('app');
     if (!rootEl) return;
 
-    var bodyHtml = '';
-    if (state.screen === 'start') bodyHtml = renderStartScreen();
-    else if (state.screen === 'queue') bodyHtml = renderQueueScreen();
-    else if (state.screen === 'overview') bodyHtml = renderOverviewScreen();
-    else if (state.screen === 'requirements') bodyHtml = renderRequirementsScreen();
-    else if (state.screen === 'diagram') bodyHtml = renderDiagramScreen();
-    else if (state.screen === 'code3way') bodyHtml = renderCode3WayScreen();
-    else if (state.screen === 'trace') bodyHtml = renderTraceScreen();
-    else if (state.screen === 'rereview') bodyHtml = renderRereviewScreen();
-    else if (state.screen === 'summary') bodyHtml = renderSummaryScreen();
-
+    var bodyHtml = renderScreenHtml(state, DATA);
     var toastHtml = state.toast
       ? '<div class="toast" role="status" aria-live="polite">' + esc(state.toast) + '</div>'
       : '';
@@ -1826,24 +2182,27 @@
   }
 
   function syncTextareasIntoState() {
+    var draft = ensureDraft(state, state.activePrId, DATA);
     var reasonEl = document.getElementById('code-reason');
-    if (reasonEl && state.screen === 'code3way') {
-      state.codeDecisions[state.activeCodeId] = state.codeDecisions[state.activeCodeId] || {
+    if (reasonEl && state.screen === 'code3way' && draft.activeCodeId) {
+      draft.codeDecisions[draft.activeCodeId] = draft.codeDecisions[draft.activeCodeId] || {
         choice: 'pending',
         reason: '',
       };
-      state.codeDecisions[state.activeCodeId].reason = reasonEl.value;
+      draft.codeDecisions[draft.activeCodeId].reason = reasonEl.value;
     }
     var alertNoteEl = document.getElementById('alert-note');
-    if (alertNoteEl && state.screen === 'trace') {
-      if (state.alertStates[state.activeAlertId]) {
-        state.alertStates[state.activeAlertId].note = alertNoteEl.value;
+    if (alertNoteEl && state.screen === 'trace' && draft.activeAlertId) {
+      if (draft.alertStates[draft.activeAlertId]) {
+        // Keep note edits separate from conclusionVersion / invalidation status.
+        draft.alertStates[draft.activeAlertId].note = alertNoteEl.value;
       }
     }
     var sumEl = document.getElementById('summary-comment');
     if (sumEl && state.screen === 'summary') {
-      state.summaryComment = sumEl.value;
+      draft.summaryComment = sumEl.value;
     }
+    syncActiveDraftMirrors(state, DATA);
   }
 
   function bindInputs() {
@@ -1868,7 +2227,9 @@
     var sumComment = document.getElementById('summary-comment');
     if (sumComment) {
       sumComment.oninput = function (e) {
-        state.summaryComment = e.target.value;
+        var draft = ensureDraft(state, state.activePrId, DATA);
+        draft.summaryComment = e.target.value;
+        syncActiveDraftMirrors(state, DATA);
         var out = document.getElementById('summary-md-output');
         if (out) out.value = generateSummaryMarkdown(state, DATA);
       };
@@ -1877,11 +2238,14 @@
     var codeReason = document.getElementById('code-reason');
     if (codeReason) {
       codeReason.oninput = function (e) {
-        state.codeDecisions[state.activeCodeId] = state.codeDecisions[state.activeCodeId] || {
+        var draft = ensureDraft(state, state.activePrId, DATA);
+        if (!draft.activeCodeId) return;
+        draft.codeDecisions[draft.activeCodeId] = draft.codeDecisions[draft.activeCodeId] || {
           choice: 'pending',
           reason: '',
         };
-        state.codeDecisions[state.activeCodeId].reason = e.target.value;
+        draft.codeDecisions[draft.activeCodeId].reason = e.target.value;
+        syncActiveDraftMirrors(state, DATA);
       };
     }
   }
@@ -1909,19 +2273,21 @@
   }
 
   function downloadMarkdown() {
+    var pr = getActivePr(state, DATA);
+    var draft = getActiveDraft(state, DATA);
     var md = generateSummaryMarkdown(state, DATA);
     var blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     var url = URL.createObjectURL(blob);
     var a = document.createElement('a');
     a.href = url;
-    a.download = 'difffox-v06-summary-' + state.version + '.md';
+    a.download = 'difffox-v06-pr-' + pr.number + '-' + (draft.version || 'v1') + '.md';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     setTimeout(function () {
       URL.revokeObjectURL(url);
     }, 2000);
-    state.toast = 'Đã xuất tệp Markdown mô phỏng về máy.';
+    state.toast = 'Đã xuất tệp Markdown mô phỏng cho PR #' + pr.number + '.';
     render();
   }
 
@@ -1976,9 +2342,10 @@
     else if (act === 'select-code') dispatch({ type: 'SELECT_CODE_ITEM', codeId: el.getAttribute('data-code') });
     else if (act === 'code-decision') {
       var reasonEl = document.getElementById('code-reason');
+      var curDraft = getActiveDraft(state, DATA);
       dispatch({
         type: 'SET_CODE_DECISION',
-        codeId: state.activeCodeId,
+        codeId: curDraft.activeCodeId,
         choice: el.getAttribute('data-choice'),
         reason: reasonEl ? reasonEl.value : '',
       });

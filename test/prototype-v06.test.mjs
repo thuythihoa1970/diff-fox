@@ -235,3 +235,137 @@ test('all 4 edge cases, v1->v2 invalidation/preservation, 3-way decision, and no
   assert.match(md, /Chờ PM chốt cờ bật QA/);
   assert.match(md, /Không tự approve/);
 });
+
+test('saving a note on an invalidated v2 alert keeps invalidation across trace, rereview, and Markdown until explicitly reconfirmed', () => {
+  const { data, app } = loadPrototypeRuntime();
+  let s = app.createInitialState(data);
+  s = app.reduceState(s, { type: 'START_PR_REVIEW', prId: 'pr-482' }, data);
+  s = app.reduceState(s, { type: 'SWITCH_VERSION', version: 'v2' }, data);
+
+  // Save new notes on both invalidated alerts without clicking reconfirm
+  const note02 = 'Ghi chú mới ở v2 cho ALERT-02 — vẫn chưa kiểm chứng header cũ';
+  const note04 = 'Ghi chú mới ở v2 cho ALERT-04 — chờ kết quả CI v2';
+  s = app.reduceState(s, { type: 'SAVE_ALERT_NOTE', alertId: 'ALERT-02', note: note02 }, data);
+  s = app.reduceState(s, { type: 'SAVE_ALERT_NOTE', alertId: 'ALERT-04', note: note04 }, data);
+
+  const pr482 = app.getActivePr(s, data);
+  const byId = Object.fromEntries(pr482.alerts.map((a) => [a.id, a]));
+  const st02 = app.getAlertStatusInVersion(s, byId['ALERT-02'], data);
+  const st04 = app.getAlertStatusInVersion(s, byId['ALERT-04'], data);
+
+  assert.equal(st02.status, 'invalidated');
+  assert.equal(st02.conclusionVersion, 'v1');
+  assert.equal(st02.noteVersion, 'v2');
+  assert.equal(st02.note, note02);
+
+  assert.equal(st04.status, 'invalidated');
+  assert.equal(st04.conclusionVersion, 'v1');
+  assert.equal(st04.noteVersion, 'v2');
+  assert.equal(st04.note, note04);
+
+  // Screen 7 (trace) must keep invalid badge, reconfirm button, and new note
+  s = app.reduceState(s, { type: 'OPEN_ALERT_TRACE', alertId: 'ALERT-02', scrollY: 0, steps: 1 }, data);
+  const traceHtml = app.renderScreenHtml(s, data);
+  assert.match(traceHtml, /MẤT HIỆU LỰC Ở v2/);
+  assert.match(traceHtml, /Xác nhận đã kiểm tra lại trên v2/);
+  assert.ok(traceHtml.includes(note02));
+
+  // Screen 8 (rereview) must keep both ALERT-02 and ALERT-04 under invalidated section
+  s = app.reduceState(s, { type: 'NAVIGATE', screen: 'rereview' }, data);
+  const rereviewHtml = app.renderScreenHtml(s, data);
+  assert.match(rereviewHtml, /ALERT-02[\s\S]*MẤT HIỆU LỰC DO HEAD ĐỔI/);
+  assert.match(rereviewHtml, /ALERT-04[\s\S]*MẤT HIỆU LỰC DO HEAD ĐỔI/);
+  assert.match(rereviewHtml, /Ghi chú mới ở v2 \(chưa xác nhận lại kết luận\)/);
+
+  // Summary gate & Markdown must keep both invalidated
+  const gateBefore = app.computeSummaryGate(s, data);
+  assert.equal(gateBefore.canMarkReady, false);
+  assert.equal(gateBefore.invalidated.length, 2);
+  const mdBefore = app.generateSummaryMarkdown(s, data);
+  assert.match(mdBefore, /ALERT-02[\s\S]*Mất hiệu lực do HEAD đổi/);
+  assert.match(mdBefore, /ALERT-04[\s\S]*Mất hiệu lực do HEAD đổi/);
+
+  // Explicit reconfirm on ALERT-02 clears ONLY ALERT-02; ALERT-04 remains invalidated
+  s = app.reduceState(s, { type: 'RECONFIRM_ALERT', alertId: 'ALERT-02' }, data);
+  const st02After = app.getAlertStatusInVersion(s, byId['ALERT-02'], data);
+  const st04After = app.getAlertStatusInVersion(s, byId['ALERT-04'], data);
+  assert.notEqual(st02After.status, 'invalidated');
+  assert.equal(st02After.conclusionVersion, 'v2');
+  assert.equal(st02After.note, note02);
+  assert.equal(st04After.status, 'invalidated');
+  assert.equal(st04After.conclusionVersion, 'v1');
+
+  const gateAfter = app.computeSummaryGate(s, data);
+  assert.equal(gateAfter.invalidated.length, 1);
+  assert.equal(gateAfter.invalidated[0].alert.id, 'ALERT-04');
+  const mdAfter = app.generateSummaryMarkdown(s, data);
+  assert.match(mdAfter, /ALERT-02[\s\S]*Đã xác minh lại trên v2/);
+  assert.match(mdAfter, /ALERT-04[\s\S]*Mất hiệu lực do HEAD đổi/);
+
+  s = app.reduceState(s, { type: 'OPEN_ALERT_TRACE', alertId: 'ALERT-04', scrollY: 0, steps: 1 }, data);
+  const trace04Html = app.renderScreenHtml(s, data);
+  assert.match(trace04Html, /MẤT HIỆU LỰC Ở v2/);
+  assert.match(trace04Html, /Xác nhận đã kiểm tra lại trên v2/);
+});
+
+test('switching PRs #482 -> #489 -> #482 isolates screens 5-8, summary drafts, decisions, and Markdown', () => {
+  const { data, app } = loadPrototypeRuntime();
+  let s = app.createInitialState(data);
+
+  // Set custom state on PR #482
+  s = app.reduceState(s, { type: 'START_PR_REVIEW', prId: 'pr-482' }, data);
+  s = app.reduceState(s, { type: 'SET_SUMMARY_DECISION', value: 'needs_more_check' }, data);
+  const comment482 = 'Nhận xét riêng cho PR 482: giữ yêu cầu sửa adapter Enterprise.';
+  s = app.reduceState(s, { type: 'SET_SUMMARY_COMMENT', value: comment482 }, data);
+  s = app.reduceState(
+    s,
+    { type: 'SET_CODE_DECISION', codeId: 'cmp-flags', choice: 'keep_current', reason: 'Lý do riêng 482' },
+    data
+  );
+
+  // Switch to PR #489 and verify screens 5-8 show PR #489 empty state with zero #482 leakage
+  s = app.reduceState(s, { type: 'START_PR_REVIEW', prId: 'pr-489' }, data);
+  const forbidden482 = ['#482', 'adapter-47', 'reconcile-handler', 'feature-flags', 'Issue #410'];
+  for (const screen of ['diagram', 'code3way', 'trace', 'rereview']) {
+    s = app.reduceState(s, { type: 'NAVIGATE', screen }, data);
+    const html = app.renderScreenHtml(s, data);
+    assert.ok(html.includes('PR #489'), `Screen ${screen} must show PR #489`);
+    assert.match(html, /chưa có dữ liệu|chỉ có 1 phiên bản/i, `Screen ${screen} must show empty state for PR #489`);
+    for (const token of forbidden482) {
+      assert.equal(html.includes(token), false, `Screen ${screen} leaked PR #482 token: ${token}`);
+    }
+  }
+
+  // Screen 9 & Markdown for PR #489 must start clean and stay isolated from PR #482
+  s = app.reduceState(s, { type: 'NAVIGATE', screen: 'summary' }, data);
+  const md489Initial = app.generateSummaryMarkdown(s, data);
+  assert.ok(md489Initial.includes('PR #489'));
+  assert.ok(md489Initial.includes('4d12f0a'));
+  assert.match(md489Initial, /Yêu cầu sửa trước khi merge/);
+  assert.equal(md489Initial.includes(comment482), false);
+  assert.equal(md489Initial.includes('Lý do riêng 482'), false);
+
+  const comment489 = 'Nhận xét riêng cho PR 489: bổ sung Issue và CI.';
+  s = app.reduceState(s, { type: 'SET_SUMMARY_DECISION', value: 'needs_more_check' }, data);
+  s = app.reduceState(s, { type: 'SET_SUMMARY_COMMENT', value: comment489 }, data);
+  const md489Edited = app.generateSummaryMarkdown(s, data);
+  assert.ok(md489Edited.includes(comment489));
+  assert.equal(md489Edited.includes(comment482), false);
+
+  // Switch back to PR #482 and confirm all #482 state & screens remain intact without #489 leakage
+  s = app.reduceState(s, { type: 'START_PR_REVIEW', prId: 'pr-482' }, data);
+  for (const screen of ['diagram', 'code3way', 'trace', 'rereview']) {
+    s = app.reduceState(s, { type: 'NAVIGATE', screen }, data);
+    const html = app.renderScreenHtml(s, data);
+    assert.ok(html.includes('PR #482'), `Screen ${screen} must restore PR #482`);
+    assert.equal(html.includes('PR #489'), false, `Screen ${screen} leaked PR #489`);
+  }
+
+  const md482Restored = app.generateSummaryMarkdown(s, data);
+  assert.ok(md482Restored.includes('PR #482'));
+  assert.ok(md482Restored.includes(comment482));
+  assert.ok(md482Restored.includes('Lý do riêng 482'));
+  assert.match(md482Restored, /Cần kiểm chứng thêm/);
+  assert.equal(md482Restored.includes(comment489), false);
+  assert.equal(md482Restored.includes('4d12f0a'), false);
+});
