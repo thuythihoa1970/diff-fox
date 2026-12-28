@@ -369,3 +369,257 @@ test('switching PRs #482 -> #489 -> #482 isolates screens 5-8, summary drafts, d
   assert.equal(md482Restored.includes(comment489), false);
   assert.equal(md482Restored.includes('4d12f0a'), false);
 });
+
+test('screen 6 code 3-way decisions bind to HEAD version across v1 -> v2 -> v1 in UI and Markdown', () => {
+  const { data, app } = loadPrototypeRuntime();
+  let s = app.createInitialState(data);
+  s = app.reduceState(s, { type: 'START_PR_REVIEW', prId: 'pr-482' }, data);
+
+  const pr482 = app.getActivePr(s, data);
+  const cmpReconcile = pr482.codeComparisons.find((c) => c.id === 'cmp-reconcile');
+  const cmpFlags = pr482.codeComparisons.find((c) => c.id === 'cmp-flags');
+  assert.ok(cmpReconcile && cmpFlags);
+
+  // Record keep_current decisions at v1 on both changed (cmp-reconcile) and unchanged (cmp-flags) blocks
+  const reasonReconcileV1 = 'Lý do v1 cho reconcile-handler (chờ QA)';
+  const reasonFlagsV1 = 'Lý do v1 cho feature-flags (giữ theo PR mô tả)';
+  s = app.reduceState(
+    s,
+    { type: 'SET_CODE_DECISION', codeId: 'cmp-reconcile', choice: 'keep_current', reason: reasonReconcileV1 },
+    data
+  );
+  s = app.reduceState(
+    s,
+    { type: 'SET_CODE_DECISION', codeId: 'cmp-flags', choice: 'keep_current', reason: reasonFlagsV1 },
+    data
+  );
+
+  // Switch v1 -> v2
+  s = app.reduceState(s, { type: 'SWITCH_VERSION', version: 'v2' }, data);
+  const decRecV2 = app.getCodeDecisionInVersion(s, cmpReconcile, data);
+  const decFlagsV2 = app.getCodeDecisionInVersion(s, cmpFlags, data);
+  assert.equal(decRecV2.status, 'invalidated');
+  assert.equal(decRecV2.priorDecision.reason, reasonReconcileV1);
+  assert.equal(decFlagsV2.status, 'preserved');
+  assert.equal(decFlagsV2.reason, reasonFlagsV1);
+
+  // Screen 6 HTML for cmp-reconcile at v2 must warn invalidation and NOT highlight keep_current
+  s = app.reduceState(s, { type: 'OPEN_CODE_3WAY', codeId: 'cmp-reconcile', scrollY: 0 }, data);
+  const codeHtmlV2 = app.renderScreenHtml(s, data);
+  assert.match(codeHtmlV2, /MẤT HIỆU LỰC Ở v2 — CẦN XÉT LẠI/);
+  assert.ok(codeHtmlV2.includes(reasonReconcileV1));
+  assert.doesNotMatch(codeHtmlV2, /btn-active" data-action="code-decision" data-choice="keep_current"/);
+
+  // Screen 6 HTML for cmp-flags at v2 must keep preserved badge and active keep_current button
+  s = app.reduceState(s, { type: 'SELECT_CODE_ITEM', codeId: 'cmp-flags' }, data);
+  const flagsHtmlV2 = app.renderScreenHtml(s, data);
+  assert.match(flagsHtmlV2, /CÒN HIỆU LỰC \(GIỮ TỪ v1 · KHỐI KHÔNG ĐỔI Ở v2\)/);
+  assert.match(flagsHtmlV2, /btn-active" data-action="code-decision" data-choice="keep_current"/);
+  assert.ok(flagsHtmlV2.includes(reasonFlagsV1));
+
+  // Gate & Markdown at v2 must report cmp-reconcile decision invalidated and cmp-flags preserved
+  const gateV2 = app.computeSummaryGate(s, data);
+  assert.equal(gateV2.invalidatedCodeDecisions.length, 1);
+  assert.equal(gateV2.invalidatedCodeDecisions[0].comparison.id, 'cmp-reconcile');
+  const mdV2 = app.generateSummaryMarkdown(s, data);
+  assert.match(mdV2, /reconcile-handler\.ts[\s\S]*Cần xét lại ở v2 \(quyết định v1 mất hiệu lực\)/);
+  assert.match(mdV2, /feature-flags\.ts[\s\S]*Giữ nguyên hiện tại \(giữ từ v1, khối không đổi ở v2\)/);
+
+  // Decide cmp-reconcile specifically for v2
+  const reasonReconcileV2 = 'Áp dụng đề xuất dual-header ở v2';
+  s = app.reduceState(
+    s,
+    { type: 'SET_CODE_DECISION', codeId: 'cmp-reconcile', choice: 'accept_suggestion', reason: reasonReconcileV2 },
+    data
+  );
+  const mdV2Decided = app.generateSummaryMarkdown(s, data);
+  assert.match(mdV2Decided, /reconcile-handler\.ts[\s\S]*Áp dụng đề xuất\*\* \(v2\)/);
+  assert.ok(mdV2Decided.includes(reasonReconcileV2));
+
+  // Switch back v2 -> v1: must restore exact v1 decision without v2 leakage
+  s = app.reduceState(s, { type: 'SWITCH_VERSION', version: 'v1' }, data);
+  s = app.reduceState(s, { type: 'SELECT_CODE_ITEM', codeId: 'cmp-reconcile' }, data);
+  const codeHtmlV1 = app.renderScreenHtml(s, data);
+  assert.match(codeHtmlV1, /btn-active" data-action="code-decision" data-choice="keep_current"/);
+  assert.ok(codeHtmlV1.includes(reasonReconcileV1));
+  assert.equal(codeHtmlV1.includes(reasonReconcileV2), false);
+
+  const mdV1 = app.generateSummaryMarkdown(s, data);
+  assert.match(mdV1, /reconcile-handler\.ts[\s\S]*Giữ nguyên hiện tại\*\* \(v1\)/);
+  assert.ok(mdV1.includes(reasonReconcileV1));
+  assert.equal(mdV1.includes(reasonReconcileV2), false);
+});
+
+function createMockBrowserHarness() {
+  const listeners = {};
+  const elements = {};
+  let appRootHtml = '';
+
+  function unescapeHtml(str) {
+    return String(str)
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, '&');
+  }
+
+  function extractTextareaValue(html, id) {
+    const re = new RegExp(`<textarea[^>]*id="${id}"[^>]*>([\\s\\S]*?)</textarea>`);
+    const m = html.match(re);
+    return m ? unescapeHtml(m[1]) : null;
+  }
+
+  function makeEl(id) {
+    if (!elements[id]) {
+      elements[id] = {
+        id,
+        value: '',
+        oninput: null,
+        focus() {},
+        select() {},
+        setSelectionRange() {},
+      };
+    }
+    return elements[id];
+  }
+
+  const appRoot = {
+    get innerHTML() {
+      return appRootHtml;
+    },
+    set innerHTML(html) {
+      appRootHtml = String(html);
+      for (const id of ['alert-note', 'code-reason', 'summary-comment', 'summary-md-output']) {
+        const val = extractTextareaValue(appRootHtml, id);
+        if (val !== null) {
+          makeEl(id).value = val;
+        } else if (elements[id]) {
+          delete elements[id];
+        }
+      }
+    },
+  };
+
+  const document = {
+    getElementById(id) {
+      if (id === 'app') return appRoot;
+      return elements[id] || null;
+    },
+    addEventListener(type, fn) {
+      (listeners[type] ||= []).push(fn);
+    },
+    execCommand() {
+      return false;
+    },
+  };
+
+  const windowObj = {
+    scrollY: 0,
+    scrollTo() {},
+    location: { search: '' },
+  };
+
+  const sandbox = {
+    console,
+    URL,
+    setTimeout,
+    clearTimeout,
+    document,
+    window: windowObj,
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(PROTO_DIR, 'data.js'), 'utf8'), sandbox, {
+    filename: 'prototype/v0.6/data.js',
+  });
+  vm.runInContext(fs.readFileSync(path.join(PROTO_DIR, 'app.js'), 'utf8'), sandbox, {
+    filename: 'prototype/v0.6/app.js',
+  });
+
+  function clickSelector(attrs) {
+    const target = {
+      getAttribute(name) {
+        return attrs[name] ?? null;
+      },
+      closest(sel) {
+        const navMatch = sel === '[data-nav]' && attrs['data-nav'] != null;
+        const actMatch = sel === '[data-action]' && attrs['data-action'] != null;
+        return navMatch || actMatch ? target : null;
+      },
+    };
+    for (const fn of listeners.click || []) {
+      fn({ target, preventDefault() {} });
+    }
+  }
+
+  return {
+    getHtml: () => appRootHtml,
+    getEl: (id) => document.getElementById(id),
+    clickNav: (screen) => clickSelector({ 'data-nav': screen }),
+    clickAction: (action, extra = {}) => clickSelector({ 'data-action': action, ...extra }),
+    typeInto(id, text) {
+      const el = document.getElementById(id);
+      assert.ok(el, `Element #${id} must exist`);
+      el.value = text;
+      if (typeof el.oninput === 'function') el.oninput({ target: el });
+    },
+  };
+}
+
+test('real DOM navigation leaving #alert-note without saving does not mislabel v2 text as v1, and v1 -> v2 -> v1 keeps conclusion history per HEAD', () => {
+  const ui = createMockBrowserHarness();
+  const v1OriginalNote = 'Bản v1 bỏ hẳn verifyHmac — yêu cầu khôi phục trước khi merge.';
+  const unsavedV2Draft = 'Ghi chú nháp v2 chưa bấm Lưu';
+
+  // Open PR #482, switch to v2, open ALERT-02 on screen 7 (trace)
+  ui.clickAction('connect-sample');
+  ui.clickAction('start-pr', { 'data-pr': 'pr-482' });
+  ui.clickAction('switch-version', { 'data-ver': 'v2' });
+  ui.clickAction('open-alert', { 'data-alert': 'ALERT-02' });
+
+  // Type into #alert-note WITHOUT clicking "Lưu ghi chú", then leave via real nav click to Summary
+  ui.typeInto('alert-note', unsavedV2Draft);
+  ui.clickNav('summary');
+
+  const mdWhileUnsaved = ui.getEl('summary-md-output').value;
+  assert.equal(mdWhileUnsaved.includes(unsavedV2Draft), false, 'Unsaved v2 draft must not leak into Summary Markdown');
+  assert.equal(
+    mdWhileUnsaved.includes('(v1): ' + unsavedV2Draft),
+    false,
+    'Must never label v2 text as (v1)'
+  );
+  assert.ok(mdWhileUnsaved.includes('Ghi chú (v1): ' + v1OriginalNote));
+  assert.match(mdWhileUnsaved, /ALERT-02[\s\S]*Mất hiệu lực do HEAD đổi/);
+
+  // Navigate back to trace: unsaved draft must still be preserved in textarea with unsaved indicator
+  ui.clickNav('trace');
+  assert.equal(ui.getEl('alert-note').value, unsavedV2Draft);
+  assert.match(ui.getHtml(), /Bản nháp chưa lưu ở v2/);
+
+  // Explicitly click Save note on v2 -> Markdown now labels note as (v2) while keeping alert invalidated
+  ui.clickAction('save-alert-note', { 'data-alert': 'ALERT-02' });
+  ui.clickNav('summary');
+  const mdAfterSave = ui.getEl('summary-md-output').value;
+  assert.ok(mdAfterSave.includes('Ghi chú (v2): ' + unsavedV2Draft));
+  assert.match(mdAfterSave, /ALERT-02[\s\S]*Mất hiệu lực do HEAD đổi/);
+
+  // Reconfirm ALERT-02 on v2 -> v2 shows "Đã xác minh lại trên v2"
+  ui.clickNav('trace');
+  ui.clickAction('reconfirm-alert', { 'data-alert': 'ALERT-02' });
+  assert.match(ui.getHtml(), /Đã xác minh lại trên v2/);
+  ui.clickNav('summary');
+  assert.match(ui.getEl('summary-md-output').value, /ALERT-02[\s\S]*Đã xác minh lại trên v2/);
+
+  // Switch back v2 -> v1: must show original v1 conclusion & v1 note, NOT v2 reconfirmation/note
+  ui.clickAction('switch-version', { 'data-ver': 'v1' });
+  const mdBackToV1 = ui.getEl('summary-md-output').value;
+  assert.match(mdBackToV1, /ALERT-02[\s\S]*Đã xác nhận lỗi chặn ở v1/);
+  assert.ok(mdBackToV1.includes('Ghi chú (v1): ' + v1OriginalNote));
+  assert.equal(mdBackToV1.includes('Đã xác minh lại trên v2'), false);
+  assert.equal(mdBackToV1.includes(unsavedV2Draft), false);
+
+  ui.clickNav('trace');
+  assert.equal(ui.getEl('alert-note').value, v1OriginalNote);
+  assert.equal(ui.getHtml().includes('Đã xác minh lại trên v2'), false);
+});

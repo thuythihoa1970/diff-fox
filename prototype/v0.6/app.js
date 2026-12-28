@@ -35,19 +35,42 @@
     return pr.versions[versionId] || pr.versions.v1;
   }
 
+  function isCodeComparisonChangedInV2(cmp) {
+    return Boolean(cmp && cmp.headCodeV2 && cmp.headCodeV2 !== cmp.headCode);
+  }
+
+  function formatCodeChoiceLabel(choice) {
+    if (choice === 'accept_suggestion') return 'Áp dụng đề xuất';
+    if (choice === 'keep_current') return 'Giữ nguyên hiện tại';
+    if (choice === 'needs_verification') return 'Cần kiểm chứng thêm';
+    if (choice === 'needs_recheck') return 'Cần xét lại ở v2 (quyết định v1 mất hiệu lực)';
+    return 'Chưa chọn';
+  }
+
+  function createEmptyCodeDecisionRecord() {
+    return {
+      byVersion: {},
+      draftReasonByVersion: {},
+    };
+  }
+
   function createPrDraft(pr) {
     var alertStates = {};
     var alerts = (pr && pr.alerts) || [];
     for (var i = 0; i < alerts.length; i++) {
       var a = alerts[i];
       alertStates[a.id] = {
-        conclusion: a.defaultConclusionV1,
-        conclusionLabel: a.defaultConclusionLabelV1,
-        conclusionVersion: 'v1',
-        note: a.defaultNoteV1,
-        noteVersion: 'v1',
-        status: 'active',
-        invalidReason: null,
+        conclusionsByVersion: {
+          v1: {
+            conclusion: a.defaultConclusionV1,
+            conclusionLabel: a.defaultConclusionLabelV1,
+            version: 'v1',
+          },
+        },
+        savedNotesByVersion: {
+          v1: { text: a.defaultNoteV1, version: 'v1' },
+        },
+        unsavedNoteByVersion: {},
       };
     }
 
@@ -62,7 +85,7 @@
     var codeDecisions = {};
     var cmps = (pr && pr.codeComparisons) || [];
     for (var c = 0; c < cmps.length; c++) {
-      codeDecisions[cmps[c].id] = { choice: 'pending', reason: '' };
+      codeDecisions[cmps[c].id] = createEmptyCodeDecisionRecord();
     }
 
     return {
@@ -162,59 +185,172 @@
     return state;
   }
 
+  function getCodeDecisionInVersion(state, cmp, data) {
+    if (!cmp) {
+      return {
+        status: 'pending',
+        choice: 'pending',
+        reason: '',
+        decidedVersion: null,
+        label: 'Chưa chọn',
+        draftReason: undefined,
+        priorDecision: null,
+      };
+    }
+    var d = data || getData();
+    var draft = getActiveDraft(state, d);
+    var version = draft.version || state.version || 'v1';
+    var rec = (draft.codeDecisions && draft.codeDecisions[cmp.id]) || createEmptyCodeDecisionRecord();
+    var byVer = rec.byVersion || {};
+    var draftMap = rec.draftReasonByVersion || {};
+    var draftReason = Object.prototype.hasOwnProperty.call(draftMap, version)
+      ? draftMap[version]
+      : undefined;
+    var v1 = byVer.v1 || null;
+    var v2 = byVer.v2 || null;
+
+    if (version === 'v1') {
+      if (v1) {
+        return {
+          status: 'active',
+          choice: v1.choice,
+          reason: v1.reason || '',
+          decidedVersion: 'v1',
+          label: formatCodeChoiceLabel(v1.choice),
+          draftReason: draftReason,
+          priorDecision: null,
+        };
+      }
+      return {
+        status: 'pending',
+        choice: 'pending',
+        reason: '',
+        decidedVersion: null,
+        label: 'Chưa chọn',
+        draftReason: draftReason,
+        priorDecision: null,
+      };
+    }
+
+    // version === 'v2'
+    if (v2) {
+      return {
+        status: 'active',
+        choice: v2.choice,
+        reason: v2.reason || '',
+        decidedVersion: 'v2',
+        label: formatCodeChoiceLabel(v2.choice),
+        draftReason: draftReason,
+        priorDecision: v1,
+      };
+    }
+    if (v1) {
+      if (isCodeComparisonChangedInV2(cmp)) {
+        return {
+          status: 'invalidated',
+          choice: 'needs_recheck',
+          reason: '',
+          decidedVersion: 'v1',
+          label: 'Cần xét lại ở v2 (quyết định v1 mất hiệu lực)',
+          draftReason: draftReason,
+          priorDecision: v1,
+        };
+      }
+      return {
+        status: 'preserved',
+        choice: v1.choice,
+        reason: v1.reason || '',
+        decidedVersion: 'v1',
+        label: formatCodeChoiceLabel(v1.choice) + ' (giữ từ v1, khối không đổi ở v2)',
+        draftReason: draftReason,
+        priorDecision: v1,
+      };
+    }
+    return {
+      status: 'pending',
+      choice: 'pending',
+      reason: '',
+      decidedVersion: null,
+      label: 'Chưa chọn',
+      draftReason: draftReason,
+      priorDecision: null,
+    };
+  }
+
   function getAlertStatusInVersion(state, alert, data) {
     if (!alert) return { status: 'missing', label: 'Không tìm thấy' };
     var d = data || getData();
     var draft = getActiveDraft(state, d);
     var version = draft.version || state.version || 'v1';
     var entry = (draft.alertStates && draft.alertStates[alert.id]) || {
-      conclusion: 'open',
-      conclusionLabel: 'Chưa kết luận',
-      conclusionVersion: version,
-      note: '',
-      noteVersion: version,
-      status: 'active',
-      invalidReason: null,
+      conclusionsByVersion: {
+        v1: { conclusion: 'open', conclusionLabel: 'Chưa kết luận', version: 'v1' },
+      },
+      savedNotesByVersion: {
+        v1: { text: '', version: 'v1' },
+      },
+      unsavedNoteByVersion: {},
     };
-    var conclusionVer = entry.conclusionVersion || 'v1';
-    var noteVer = entry.noteVersion || conclusionVer;
+    var concs = entry.conclusionsByVersion || {};
+    var notes = entry.savedNotesByVersion || {};
+    var unsavedMap = entry.unsavedNoteByVersion || {};
+    var unsavedNote = Object.prototype.hasOwnProperty.call(unsavedMap, version)
+      ? unsavedMap[version]
+      : undefined;
 
-    // Invalidation depends solely on conclusionVersion, never on noteVersion.
-    if (version === 'v2' && alert.changedInV2 && conclusionVer !== 'v2') {
+    if (version === 'v1') {
+      var v1Conc = concs.v1 || { conclusion: 'open', conclusionLabel: 'Chưa kết luận', version: 'v1' };
+      var v1Note = notes.v1 || { text: '', version: 'v1' };
+      return {
+        status: 'active',
+        label: v1Conc.conclusionLabel || 'Đang mở',
+        reason: null,
+        note: v1Note.text || '',
+        noteVersion: v1Note.version || 'v1',
+        unsavedNote: unsavedNote,
+        conclusionVersion: v1Conc.version || 'v1',
+        conclusionLabel: v1Conc.conclusionLabel || 'Đang mở',
+      };
+    }
+
+    // version === 'v2'
+    var v2Note = notes.v2 || notes.v1 || { text: '', version: 'v1' };
+    if (concs.v2) {
+      return {
+        status: 'active',
+        label: concs.v2.conclusionLabel || 'Đã xác minh lại trên v2',
+        reason: null,
+        note: v2Note.text || '',
+        noteVersion: v2Note.version || 'v2',
+        unsavedNote: unsavedNote,
+        conclusionVersion: 'v2',
+        conclusionLabel: concs.v2.conclusionLabel || 'Đã xác minh lại trên v2',
+      };
+    }
+    if (alert.changedInV2) {
       return {
         status: 'invalidated',
         label: 'Mất hiệu lực do HEAD đổi (v1 → v2)',
         reason:
           'Tệp ' +
           alert.file +
-          ' đã thay đổi ở commit v2 (e7b3f80). Kết luận cũ ở ' +
-          conclusionVer +
-          ' không còn hiệu lực tự động.',
-        note: entry.note,
-        noteVersion: noteVer,
-        conclusionVersion: conclusionVer,
-        conclusionLabel: entry.conclusionLabel,
-      };
-    }
-    if (version === 'v2' && !alert.changedInV2) {
-      return {
-        status: 'preserved',
-        label: 'Còn hiệu lực (tệp không đổi ở v2)',
-        reason: 'Mã nguồn của tệp này giống hệt giữa v1 và v2 — tiến độ và ghi chú được giữ nguyên.',
-        note: entry.note,
-        noteVersion: noteVer,
-        conclusionVersion: conclusionVer,
-        conclusionLabel: entry.conclusionLabel,
+          ' đã thay đổi ở commit v2 (e7b3f80). Kết luận cũ ở v1 không còn hiệu lực tự động.',
+        note: v2Note.text || '',
+        noteVersion: v2Note.version || 'v1',
+        unsavedNote: unsavedNote,
+        conclusionVersion: 'v1',
+        conclusionLabel: (concs.v1 && concs.v1.conclusionLabel) || '',
       };
     }
     return {
-      status: entry.status || 'active',
-      label: entry.conclusionLabel || 'Đang mở',
-      reason: entry.invalidReason,
-      note: entry.note,
-      noteVersion: noteVer,
-      conclusionVersion: conclusionVer,
-      conclusionLabel: entry.conclusionLabel,
+      status: 'preserved',
+      label: 'Còn hiệu lực (tệp không đổi ở v2)',
+      reason: 'Mã nguồn của tệp này giống hệt giữa v1 và v2 — tiến độ và ghi chú được giữ nguyên.',
+      note: v2Note.text || '',
+      noteVersion: v2Note.version || 'v1',
+      unsavedNote: unsavedNote,
+      conclusionVersion: 'v1',
+      conclusionLabel: (concs.v1 && concs.v1.conclusionLabel) || '',
     };
   }
 
@@ -227,6 +363,7 @@
     var blockers = [];
     var invalidated = [];
     var preserved = [];
+    var invalidatedCodeDecisions = [];
     var missingIssue = pr.missingIssue || draft.simulateMissingIssueCi;
     var missingCi =
       pr.missingCi ||
@@ -258,6 +395,17 @@
       }
     }
 
+    for (var c = 0; c < (pr.codeComparisons || []).length; c++) {
+      var cmp = pr.codeComparisons[c];
+      var dec = getCodeDecisionInVersion(state, cmp, d);
+      if (dec.status === 'invalidated') {
+        invalidatedCodeDecisions.push({ comparison: cmp, decision: dec });
+        blockers.push(
+          cmp.file + ': quyết định so sánh 3 tầng ở v1 mất hiệu lực do khối code đã đổi ở v2.'
+        );
+      }
+    }
+
     if ((pr.coverageGaps || []).length > 0) {
       blockers.push('Còn ' + pr.coverageGaps.length + ' mục ngoài phạm vi phân tích tĩnh cần kiểm tra.');
     }
@@ -269,6 +417,7 @@
       blockers: blockers,
       invalidated: invalidated,
       preserved: preserved,
+      invalidatedCodeDecisions: invalidatedCodeDecisions,
       missingIssue: missingIssue,
       missingCi: missingCi,
       sha: version.sha,
@@ -320,16 +469,45 @@
       lines.push('### Quyết định so sánh 3 tầng (Gốc / Hiện tại / Đề xuất)');
       for (var c = 0; c < pr.codeComparisons.length; c++) {
         var cmp = pr.codeComparisons[c];
-        var dec = (draft.codeDecisions && draft.codeDecisions[cmp.id]) || { choice: 'pending', reason: '' };
-        var label =
-          dec.choice === 'accept_suggestion'
-            ? 'Áp dụng đề xuất'
-            : dec.choice === 'keep_current'
-              ? 'Giữ nguyên hiện tại'
-              : dec.choice === 'needs_verification'
-                ? 'Cần kiểm chứng thêm'
-                : 'Chưa chọn';
-        lines.push('- `' + cmp.file + '`: **' + label + '**' + (dec.reason ? ' — Lý do: ' + dec.reason : ''));
+        var dec = getCodeDecisionInVersion(state, cmp, d);
+        if (dec.status === 'invalidated') {
+          var prior = dec.priorDecision;
+          var priorDetail =
+            'Lịch sử v1: ' +
+            formatCodeChoiceLabel(prior.choice) +
+            (prior.reason ? ' — Lý do: ' + prior.reason : '');
+          lines.push(
+            '- `' +
+              cmp.file +
+              '`: **' +
+              dec.label +
+              '** (' +
+              priorDetail +
+              ')'
+          );
+        } else if (dec.status === 'preserved') {
+          lines.push(
+            '- `' +
+              cmp.file +
+              '`: **' +
+              dec.label +
+              '**' +
+              (dec.reason ? ' — Lý do: ' + dec.reason : '')
+          );
+        } else if (dec.status === 'active') {
+          lines.push(
+            '- `' +
+              cmp.file +
+              '`: **' +
+              dec.label +
+              '** (' +
+              dec.decidedVersion +
+              ')' +
+              (dec.reason ? ' — Lý do: ' + dec.reason : '')
+          );
+        } else {
+          lines.push('- `' + cmp.file + '`: **Chưa chọn**');
+        }
       }
     }
 
@@ -568,19 +746,49 @@
 
     if (type === 'SET_CODE_DECISION') {
       var decDraft = ensureDraft(state, state.activePrId, d);
-      var prevDec = decDraft.codeDecisions[action.codeId] || { choice: 'pending', reason: '' };
-      decDraft.codeDecisions[action.codeId] = {
-        choice: action.choice != null ? action.choice : prevDec.choice,
-        reason: action.reason != null ? action.reason : prevDec.reason,
-      };
-      syncActiveDraftMirrors(state, d);
-      if (action.choice === 'keep_current') {
-        state.toast = 'Đã lưu lựa chọn "Giữ nguyên hiện tại" kèm lý do vào bản tổng kết.';
-      } else if (action.choice === 'accept_suggestion') {
-        state.toast = 'Đã lưu lựa chọn "Áp dụng đề xuất" vào bản tổng kết.';
-      } else if (action.choice === 'needs_verification') {
-        state.toast = 'Đã đánh dấu "Cần kiểm chứng thêm".';
+      var decVer = decDraft.version || 'v1';
+      if (!decDraft.codeDecisions[action.codeId]) {
+        decDraft.codeDecisions[action.codeId] = createEmptyCodeDecisionRecord();
       }
+      var rec = decDraft.codeDecisions[action.codeId];
+      if (!rec.byVersion) rec.byVersion = {};
+      if (!rec.draftReasonByVersion) rec.draftReasonByVersion = {};
+      var prevVerDec = rec.byVersion[decVer] || { choice: 'pending', reason: '' };
+      var nextChoice = action.choice != null ? action.choice : prevVerDec.choice;
+      var nextReason = action.reason != null ? action.reason : prevVerDec.reason;
+      rec.byVersion[decVer] = {
+        choice: nextChoice,
+        reason: nextReason,
+        decidedVersion: decVer,
+      };
+      delete rec.draftReasonByVersion[decVer];
+      syncActiveDraftMirrors(state, d);
+      if (nextChoice === 'keep_current') {
+        state.toast = 'Đã lưu lựa chọn "Giữ nguyên hiện tại" kèm lý do cho ' + decVer + '.';
+      } else if (nextChoice === 'accept_suggestion') {
+        state.toast = 'Đã lưu lựa chọn "Áp dụng đề xuất" cho ' + decVer + '.';
+      } else if (nextChoice === 'needs_verification') {
+        state.toast = 'Đã đánh dấu "Cần kiểm chứng thêm" cho ' + decVer + '.';
+      }
+      return state;
+    }
+
+    if (type === 'SET_CODE_REASON_DRAFT') {
+      var draftCodeDraft = ensureDraft(state, state.activePrId, d);
+      var draftCodeVer = draftCodeDraft.version || 'v1';
+      if (!draftCodeDraft.codeDecisions[action.codeId]) {
+        draftCodeDraft.codeDecisions[action.codeId] = createEmptyCodeDecisionRecord();
+      }
+      var draftRec = draftCodeDraft.codeDecisions[action.codeId];
+      if (!draftRec.draftReasonByVersion) draftRec.draftReasonByVersion = {};
+      var savedEntry = draftRec.byVersion && draftRec.byVersion[draftCodeVer];
+      var baseText = savedEntry ? savedEntry.reason || '' : '';
+      if (action.reason === baseText) {
+        delete draftRec.draftReasonByVersion[draftCodeVer];
+      } else {
+        draftRec.draftReasonByVersion[draftCodeVer] = action.reason;
+      }
+      syncActiveDraftMirrors(state, d);
       return state;
     }
 
@@ -596,25 +804,61 @@
       return state;
     }
 
+    if (type === 'SET_ALERT_NOTE_DRAFT') {
+      var draftNotePr = getActivePr(state, d);
+      var draftNoteDraft = ensureDraft(state, draftNotePr.id, d);
+      var dnVer = draftNoteDraft.version || 'v1';
+      if (!draftNoteDraft.alertStates[action.alertId]) {
+        draftNoteDraft.alertStates[action.alertId] = {
+          conclusionsByVersion: {
+            v1: { conclusion: 'open', conclusionLabel: 'Chưa kết luận', version: 'v1' },
+          },
+          savedNotesByVersion: {
+            v1: { text: '', version: 'v1' },
+          },
+          unsavedNoteByVersion: {},
+        };
+      }
+      var dnEntry = draftNoteDraft.alertStates[action.alertId];
+      if (!dnEntry.unsavedNoteByVersion) dnEntry.unsavedNoteByVersion = {};
+      var dnSavedNotes = dnEntry.savedNotesByVersion || {};
+      var dnBaseNote =
+        dnVer === 'v2'
+          ? (dnSavedNotes.v2 && dnSavedNotes.v2.text) ||
+            (dnSavedNotes.v1 && dnSavedNotes.v1.text) ||
+            ''
+          : (dnSavedNotes.v1 && dnSavedNotes.v1.text) || '';
+      if (action.note === dnBaseNote) {
+        delete dnEntry.unsavedNoteByVersion[dnVer];
+      } else {
+        dnEntry.unsavedNoteByVersion[dnVer] = action.note;
+      }
+      syncActiveDraftMirrors(state, d);
+      return state;
+    }
+
     if (type === 'SAVE_ALERT_NOTE') {
       var activePr = getActivePr(state, d);
       var noteDraft = ensureDraft(state, activePr.id, d);
+      var nVer = noteDraft.version || 'v1';
       var existing = noteDraft.alertStates[action.alertId];
       if (!existing) {
         existing = {
-          conclusion: 'open',
-          conclusionLabel: 'Chưa kết luận',
-          conclusionVersion: noteDraft.version,
-          note: '',
-          noteVersion: noteDraft.version,
-          status: 'active',
-          invalidReason: null,
+          conclusionsByVersion: {
+            v1: { conclusion: 'open', conclusionLabel: 'Chưa kết luận', version: 'v1' },
+          },
+          savedNotesByVersion: {
+            v1: { text: '', version: 'v1' },
+          },
+          unsavedNoteByVersion: {},
         };
         noteDraft.alertStates[action.alertId] = existing;
       }
-      // Saving a note MUST NOT update conclusionVersion or clear invalidation.
-      existing.note = action.note;
-      existing.noteVersion = noteDraft.version;
+      if (!existing.savedNotesByVersion) existing.savedNotesByVersion = {};
+      if (!existing.unsavedNoteByVersion) existing.unsavedNoteByVersion = {};
+      // Saving a note MUST NOT update conclusionsByVersion or clear invalidation.
+      existing.savedNotesByVersion[nVer] = { text: action.note, version: nVer };
+      delete existing.unsavedNoteByVersion[nVer];
       syncActiveDraftMirrors(state, d);
 
       var targetAlert = null;
@@ -631,31 +875,35 @@
           'Đã lưu ghi chú cho ' +
           action.alertId +
           ' tại ' +
-          noteDraft.version +
+          nVer +
           ' — kết luận vẫn mất hiệu lực; bấm "Xác nhận đã kiểm tra lại trên v2" để gỡ.';
       } else {
-        state.toast = 'Đã lưu ghi chú cho ' + action.alertId + ' tại phiên bản ' + noteDraft.version + '.';
+        state.toast = 'Đã lưu ghi chú cho ' + action.alertId + ' tại phiên bản ' + nVer + '.';
       }
       return state;
     }
 
     if (type === 'RECONFIRM_ALERT') {
       var recDraft = ensureDraft(state, state.activePrId, d);
-      var prevEntry = recDraft.alertStates[action.alertId] || {
-        note: '',
-        noteVersion: recDraft.version,
-      };
-      recDraft.alertStates[action.alertId] = {
+      var rVer = recDraft.version || 'v1';
+      var prevEntry = recDraft.alertStates[action.alertId];
+      if (!prevEntry) {
+        prevEntry = {
+          conclusionsByVersion: {},
+          savedNotesByVersion: { v1: { text: '', version: 'v1' } },
+          unsavedNoteByVersion: {},
+        };
+        recDraft.alertStates[action.alertId] = prevEntry;
+      }
+      if (!prevEntry.conclusionsByVersion) prevEntry.conclusionsByVersion = {};
+      // Preserve conclusions history per HEAD (do NOT overwrite v1 when reconfirming v2).
+      prevEntry.conclusionsByVersion[rVer] = {
         conclusion: action.conclusion || 'reverified',
-        conclusionLabel: action.conclusionLabel || 'Đã xác minh lại trên ' + recDraft.version,
-        conclusionVersion: recDraft.version,
-        note: prevEntry.note || '',
-        noteVersion: prevEntry.noteVersion || recDraft.version,
-        status: 'active',
-        invalidReason: null,
+        conclusionLabel: action.conclusionLabel || 'Đã xác minh lại trên ' + rVer,
+        version: rVer,
       };
       syncActiveDraftMirrors(state, d);
-      state.toast = 'Đã xác nhận lại ' + action.alertId + ' cho HEAD ' + recDraft.version + '.';
+      state.toast = 'Đã xác nhận lại ' + action.alertId + ' cho HEAD ' + rVer + '.';
       return state;
     }
 
@@ -1529,8 +1777,27 @@
         break;
       }
     }
-    var dec = (draft.codeDecisions && draft.codeDecisions[active.id]) || { choice: 'pending', reason: '' };
+    var dec = getCodeDecisionInVersion(state, active, data);
     var headCode = versionId === 'v2' && active.headCodeV2 ? active.headCodeV2 : active.headCode;
+    var reasonBoxVal = dec.draftReason !== undefined ? dec.draftReason : dec.reason;
+    var codeStatusBanner = '';
+    if (dec.status === 'invalidated' && dec.priorDecision) {
+      codeStatusBanner =
+        '<div class="callout callout-critical" style="margin-bottom:12px" role="alert">' +
+        '<strong>■ MẤT HIỆU LỰC Ở v2 — CẦN XÉT LẠI</strong>' +
+        '<span>Khối code này đã thay đổi ở commit v2. Quyết định ở v1 không được tự động mang sang v2.</span>' +
+        '<p><small>Lịch sử v1: <strong>' +
+        esc(formatCodeChoiceLabel(dec.priorDecision.choice)) +
+        '</strong>' +
+        (dec.priorDecision.reason ? ' — Lý do: ' + esc(dec.priorDecision.reason) : '') +
+        '</small></p></div>';
+    } else if (dec.status === 'preserved') {
+      codeStatusBanner =
+        '<div class="callout callout-ok" style="margin-bottom:12px">' +
+        '<strong>● CÒN HIỆU LỰC (GIỮ TỪ v1 · KHỐI KHÔNG ĐỔI Ở v2)</strong>' +
+        '<span>Mã nguồn khối này giống hệt giữa v1 và v2 nên quyết định và lý do từ v1 vẫn còn giá trị.</span>' +
+        '</div>';
+    }
 
     var tabs = '';
     for (var t = 0; t < list.length; t++) {
@@ -1579,6 +1846,7 @@
       '<button type="button" class="btn btn-sm" data-action="open-alert" data-alert="' +
       esc(active.alertId) +
       '">Xem dòng gốc &amp; test →</button></div>' +
+      codeStatusBanner +
       '<div class="grid-3">' +
       '<div class="code-pane"><div class="code-pane-head"><span>1. Gốc (base ' +
       esc(pr.baseSha) +
@@ -1599,21 +1867,23 @@
       tradeoffs +
       '</tbody></table></div>' +
       '<div style="margin-top:14px">' +
-      '<label class="field-label" for="code-reason">Lý do quyết định của reviewer (lưu riêng cho PR #' +
+      '<label class="field-label" for="code-reason">Lý do quyết định của reviewer (gắn riêng với PR #' +
       pr.number +
+      ' · ' +
+      esc(versionId) +
       ')</label>' +
       '<textarea id="code-reason" class="text-area" placeholder="Ví dụ: Giữ nguyên hiện tại vì đối tác enterprise đã tắt retry tự động...">' +
-      esc(dec.reason) +
+      esc(reasonBoxVal) +
       '</textarea>' +
       '<div class="btn-row" style="margin-top:10px">' +
       '<button type="button" class="btn btn-sm' +
-      (dec.choice === 'accept_suggestion' ? ' btn-primary' : '') +
+      (dec.status !== 'invalidated' && dec.choice === 'accept_suggestion' ? ' btn-primary' : '') +
       '" data-action="code-decision" data-choice="accept_suggestion">✓ Chấp nhận hướng sửa đề xuất</button>' +
       '<button type="button" class="btn btn-sm' +
-      (dec.choice === 'keep_current' ? ' btn-active' : '') +
+      (dec.status !== 'invalidated' && dec.choice === 'keep_current' ? ' btn-active' : '') +
       '" data-action="code-decision" data-choice="keep_current">Giữ nguyên hiện tại (kèm lý do)</button>' +
       '<button type="button" class="btn btn-sm' +
-      (dec.choice === 'needs_verification' ? ' btn-warn' : '') +
+      (dec.status !== 'invalidated' && dec.choice === 'needs_verification' ? ' btn-warn' : '') +
       '" data-action="code-decision" data-choice="needs_verification">Cần kiểm chứng thêm</button>' +
       '</div></div></section>'
     );
@@ -1705,9 +1975,11 @@
         '</strong>' +
         (stItem.status === 'invalidated'
           ? '<span class="badge badge-invalid">MẤT HIỆU LỰC</span>'
-          : item.isOutlier
-            ? '<span class="badge badge-critical">NGOẠI LỆ</span>'
-            : '<span class="badge">' + esc(item.severityLabel) + '</span>') +
+          : versionId === 'v2' && stItem.conclusionVersion === 'v2'
+            ? '<span class="badge badge-ok">' + esc(stItem.label) + '</span>'
+            : item.isOutlier
+              ? '<span class="badge badge-critical">NGOẠI LỆ</span>'
+              : '<span class="badge">' + esc(item.severityLabel) + '</span>') +
         '</div>' +
         '<small>' +
         esc(item.file) +
@@ -1716,6 +1988,13 @@
         '</small></button>';
     }
 
+    var noteBoxVal = statusObj.unsavedNote !== undefined ? statusObj.unsavedNote : statusObj.note || '';
+    var unsavedHint =
+      statusObj.unsavedNote !== undefined
+        ? '<p style="margin-top:6px"><small><strong>Bản nháp chưa lưu ở ' +
+          esc(versionId) +
+          '</strong> — chưa đưa vào Tổng kết cho tới khi bấm "Lưu ghi chú".</small></p>'
+        : '';
     var noteStatusHint =
       statusObj.status === 'invalidated' && statusObj.noteVersion === 'v2'
         ? '<p style="margin-top:6px"><small><strong>Lưu ý:</strong> Ghi chú mới đã lưu ở v2, nhưng kết luận hiện vẫn thuộc ' +
@@ -1747,7 +2026,9 @@
         ? '<span class="badge badge-invalid">MẤT HIỆU LỰC Ở v2</span>'
         : statusObj.status === 'preserved'
           ? '<span class="badge badge-ok">CÒN HIỆU LỰC Ở v2</span>'
-          : '') +
+          : versionId === 'v2' && statusObj.conclusionVersion === 'v2'
+            ? '<span class="badge badge-ok">' + esc(statusObj.label) + '</span>'
+            : '') +
       '</div><code>' +
       esc(active.file) +
       ':' +
@@ -1779,8 +2060,9 @@
       '<div style="margin-top:12px">' +
       '<label class="field-label" for="alert-note">Ghi chú tại dòng code (độc lập với trạng thái xác nhận lại kết luận)</label>' +
       '<textarea id="alert-note" class="text-area">' +
-      esc(statusObj.note || '') +
+      esc(noteBoxVal) +
       '</textarea>' +
+      unsavedHint +
       noteStatusHint +
       '<div class="btn-row" style="margin-top:8px">' +
       '<button type="button" class="btn btn-primary btn-sm" data-action="save-alert-note" data-alert="' +
@@ -2036,6 +2318,7 @@
     getPrDraft: getPrDraft,
     getActiveDraft: getActiveDraft,
     getActiveVersionObj: getActiveVersionObj,
+    getCodeDecisionInVersion: getCodeDecisionInVersion,
     getAlertStatusInVersion: getAlertStatusInVersion,
     computeSummaryGate: computeSummaryGate,
     generateSummaryMarkdown: generateSummaryMarkdown,
@@ -2185,22 +2468,24 @@
     var draft = ensureDraft(state, state.activePrId, DATA);
     var reasonEl = document.getElementById('code-reason');
     if (reasonEl && state.screen === 'code3way' && draft.activeCodeId) {
-      draft.codeDecisions[draft.activeCodeId] = draft.codeDecisions[draft.activeCodeId] || {
-        choice: 'pending',
-        reason: '',
-      };
-      draft.codeDecisions[draft.activeCodeId].reason = reasonEl.value;
+      state = reduceState(
+        state,
+        { type: 'SET_CODE_REASON_DRAFT', codeId: draft.activeCodeId, reason: reasonEl.value },
+        DATA
+      );
     }
     var alertNoteEl = document.getElementById('alert-note');
     if (alertNoteEl && state.screen === 'trace' && draft.activeAlertId) {
-      if (draft.alertStates[draft.activeAlertId]) {
-        // Keep note edits separate from conclusionVersion / invalidation status.
-        draft.alertStates[draft.activeAlertId].note = alertNoteEl.value;
-      }
+      // Leaving the textarea without clicking Save MUST only update the unsaved draft.
+      state = reduceState(
+        state,
+        { type: 'SET_ALERT_NOTE_DRAFT', alertId: draft.activeAlertId, note: alertNoteEl.value },
+        DATA
+      );
     }
     var sumEl = document.getElementById('summary-comment');
     if (sumEl && state.screen === 'summary') {
-      draft.summaryComment = sumEl.value;
+      ensureDraft(state, state.activePrId, DATA).summaryComment = sumEl.value;
     }
     syncActiveDraftMirrors(state, DATA);
   }
@@ -2240,12 +2525,24 @@
       codeReason.oninput = function (e) {
         var draft = ensureDraft(state, state.activePrId, DATA);
         if (!draft.activeCodeId) return;
-        draft.codeDecisions[draft.activeCodeId] = draft.codeDecisions[draft.activeCodeId] || {
-          choice: 'pending',
-          reason: '',
-        };
-        draft.codeDecisions[draft.activeCodeId].reason = e.target.value;
-        syncActiveDraftMirrors(state, DATA);
+        state = reduceState(
+          state,
+          { type: 'SET_CODE_REASON_DRAFT', codeId: draft.activeCodeId, reason: e.target.value },
+          DATA
+        );
+      };
+    }
+
+    var alertNote = document.getElementById('alert-note');
+    if (alertNote) {
+      alertNote.oninput = function (e) {
+        var draft = ensureDraft(state, state.activePrId, DATA);
+        if (!draft.activeAlertId) return;
+        state = reduceState(
+          state,
+          { type: 'SET_ALERT_NOTE_DRAFT', alertId: draft.activeAlertId, note: e.target.value },
+          DATA
+        );
       };
     }
   }
