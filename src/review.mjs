@@ -2,8 +2,21 @@ import { assess, getTiers } from './advice.mjs';
 import { classifyPacketOutcomeState } from './ai.mjs';
 import { revisionOf, requirements } from './evidence.mjs';
 import { formatConflictSourceLabel } from './github-context.mjs';
-import { formatGitHubScopeLine, formatLocationLabel, isGitHubScopeIncomplete, t } from './i18n.mjs';
-import { collectEffectiveRevokedScope, isConflictInRevokedScope } from './session.mjs';
+import {
+  formatGitHubScopeLine,
+  formatLocalGitScopeLine,
+  formatLocationLabel,
+  getLocalGitFreshness,
+  isGitHubScopeIncomplete,
+  isLocalGitFreshnessBlocked,
+  isLocalGitScopeIncomplete,
+  t,
+} from './i18n.mjs';
+import {
+  collectEffectiveRevokedScope,
+  isConflictInRevokedScope,
+  isPathInRevokedScope,
+} from './session.mjs';
 
 export const locationOf = (node) =>
   node.path + ':' + (node.current || node.old).line + (node.current ? '' : ' (trước PR)');
@@ -71,6 +84,105 @@ export function markdown(model, rows, review, decision, summary = '', signals, {
   if (summary.trim()) out.push(summary.trim(), '');
   out.push('### ' + t(lang, 'md.verdictTitle') + ' · ' + advice.label, '');
   out.push(clean(advice.reason), '');
+  if (m.localGit) {
+    const lg = m.localGit;
+    const effectiveScope = collectEffectiveRevokedScope(review);
+    const maskPath = (p) =>
+      typeof p === 'string' && isPathInRevokedScope(p, effectiveScope) ? t(lang, 'common.maskedPath') : p;
+    out.push('### ' + t(lang, 'md.localGitTitle'), '');
+    if (isLocalGitFreshnessBlocked(model, review)) {
+      const fresh = getLocalGitFreshness(model, review);
+      out.push(
+        '- **' + t(lang, 'md.localGitStaleWarn', { status: clean(fresh?.status || 'unverified') }) + '**',
+      );
+      if (fresh?.status === 'source_changed' && Array.isArray(fresh.changedParts) && fresh.changedParts.length) {
+        out.push('  - changedParts: ' + fresh.changedParts.map(clean).join(', '));
+      }
+    }
+    out.push('- ' + t(lang, 'md.localGitRepo') + ': `' + clean(lg.repoName || m.repo || '') + '`');
+    out.push('- ' + t(lang, 'md.localGitScope') + ': `' + clean(lg.scopeMode || '') + '` · ' + clean(formatLocalGitScopeLine(lg, lang)));
+    if (lg.baseSha || lg.headSha) {
+      out.push(
+        '- ' +
+          t(lang, 'lg.shaRow', {
+            base: clean(lg.baseSha || lg.baseRef || 'index'),
+            head: clean(lg.headSha || lg.headRef || 'working'),
+          }),
+      );
+    }
+    if (lg.dir) out.push('- ' + t(lang, 'md.dirScope', { dir: clean(lg.dir) }));
+    out.push('- ' + t(lang, lg.fileModeTracked ? 'lg.fileModeYes' : 'lg.fileModeNo'));
+    if (lg.buckets) {
+      const b = lg.buckets;
+      out.push(
+        '- ' +
+          t(lang, 'md.localGitBuckets') +
+          ': ' +
+          t(lang, 'lg.bucketCommitted', { count: b.committed ?? 0 }) +
+          ' | ' +
+          t(lang, 'lg.bucketStaged', { count: b.staged ?? 0 }) +
+          ' | ' +
+          t(lang, 'lg.bucketUnstaged', { count: b.unstaged ?? 0 }) +
+          ' | ' +
+          t(lang, 'lg.bucketUntracked', { count: b.untracked ?? 0 }) +
+          (b.conflicts ? ' | ' + t(lang, 'lg.bucketConflicts', { count: b.conflicts }) : ''),
+      );
+    }
+    if (lg.rawByteComparison?.active) {
+      out.push(
+        '- **' +
+          t(lang, 'md.localGitRawBytes') +
+          '**: ' +
+          clean(
+            t(lang, 'lg.rawByteWarn', {
+              rules: (lg.rawByteComparison.rulesDetected || []).join(', '),
+            }),
+          ),
+      );
+    }
+    if (Array.isArray(lg.modeChanges) && lg.modeChanges.length) {
+      out.push('- ' + t(lang, 'md.localGitModeChanges') + ':');
+      for (const mc of lg.modeChanges) {
+        out.push(
+          '  - `' +
+            clean(maskPath(mc.path)) +
+            '` · ' +
+            clean(
+              t(lang, 'lg.modeUnchangedTag', {
+                oldMode: mc.oldMode,
+                newMode: mc.newMode,
+                bucket: mc.bucket || lg.scopeMode,
+              }),
+            ),
+        );
+      }
+    }
+    if (Array.isArray(lg.coverage?.unverified) && lg.coverage.unverified.length) {
+      out.push('- ' + t(lang, 'md.localGitUnverified') + ':');
+      for (const item of lg.coverage.unverified) {
+        const display = item.previousPath
+          ? `${maskPath(item.previousPath)} → ${maskPath(item.path)}`
+          : maskPath(item.path);
+        const stages = Array.isArray(item.stages) && item.stages.length
+          ? ' · ' + t(lang, 'lg.stagesTag', { stages: item.stages.join('/') })
+          : '';
+        out.push('  - `' + clean(display) + '` · ' + clean(t(lang, `lg.reason.${item.reason}`)) + clean(stages));
+      }
+    }
+    if (Array.isArray(lg.coverage?.skipped) && lg.coverage.skipped.length) {
+      out.push('- ' + t(lang, 'md.localGitSkipped') + ':');
+      for (const item of lg.coverage.skipped) {
+        const display = item.previousPath
+          ? `${maskPath(item.previousPath)} → ${maskPath(item.path)}`
+          : maskPath(item.path);
+        out.push('  - `' + clean(display) + '` · ' + clean(t(lang, `lg.reason.${item.reason}`)));
+      }
+    }
+    if (isLocalGitScopeIncomplete(model)) {
+      out.push('- **' + t(lang, 'md.localGitIncompleteWarn') + '**');
+    }
+    out.push('');
+  }
   if (m.github) {
     const gh = m.github;
     out.push('### ' + t(lang, 'md.githubScopeTitle'), '');
@@ -480,12 +592,17 @@ export function markdown(model, rows, review, decision, summary = '', signals, {
     }),
   );
   if (m.dir) out.push(t(lang, 'md.dirScope', { dir: clean(m.dir) }));
-  if (m.skipped?.length)
+  if (m.skipped?.length) {
+    const effectiveScope = collectEffectiveRevokedScope(review);
+    const maskedSkipped = m.skipped.map((p) =>
+      isPathInRevokedScope(p, effectiveScope) ? t(lang, 'common.maskedPath') : p,
+    );
     out.push(
       t(lang, review.outside ? 'md.outsideChecked' : 'md.outsidePending', {
-        files: m.skipped.map(clean).join(', '),
+        files: maskedSkipped.map(clean).join(', '),
       }),
     );
+  }
   if (model.stats.diagnostics.length)
     out.push(t(lang, 'md.diagnostics', { count: model.stats.diagnostics.length }));
   out.push(t(lang, 'md.footer'));

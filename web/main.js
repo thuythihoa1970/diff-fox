@@ -35,7 +35,27 @@ import {
   recordConflictDecision,
   recordConflictNote,
 } from '../src/github-context.mjs';
-import { formatLocationLabel, loadLocale, safeGetStorage, saveLocale, t } from '../src/i18n.mjs';
+import {
+  formatLocalGitError,
+  formatLocalGitScopeLine,
+  formatLocationLabel,
+  getLocalGitFreshness,
+  isLocalGitFreshnessBlocked,
+  isLocalGitScopeIncomplete,
+  loadLocale,
+  safeGetStorage,
+  saveLocale,
+  t,
+} from '../src/i18n.mjs';
+import {
+  LOCAL_GIT_PAIR_COMMAND,
+  LOCAL_GIT_SETUP_COMMAND,
+  fetchLocalGitStatus,
+  inspectLocalGitRepo,
+  isSameOriginLoopback,
+  loadLocalGitSession,
+  verifyLocalGitSessionFreshness,
+} from './local-git-client.js';
 import { esc as h, $, ico, btn, ib, basename, getStates, logo } from './ui.js';
 import { draw, bindStage, fit, zoom, getViewport } from './graph.js';
 import { checklist, locationOf, markdown } from '../src/review.mjs';
@@ -79,6 +99,14 @@ let noteDraft = null,
 let activeFetchAbort = null;
 let ghProgress = null;
 let lastStageSize = '';
+let lgConnected = false;
+let lgRepos = [];
+let lgInspect = null;
+let lgPairingCode = '';
+let lgCheckAbort = null;
+let lgChecking = false;
+let lgCheckSeq = 0;
+let lgModalSync = null;
 
 const L = (k, params) => t(currentLang, k, params);
 const stateText = (s) => getStates(currentLang)[s] || s;
@@ -205,6 +233,11 @@ function load(input, fixture = input === initial && !!initial.metadata.demo, { t
   if (!commit.committed) return false;
 
   abortActiveFetch();
+  lgCheckSeq += 1;
+  lgCheckAbort?.abort();
+  lgCheckAbort = null;
+  lgChecking = false;
+  lgModalSync = null;
   terminateWorker();
   cancelAI();
   if (dialog.open) {
@@ -299,11 +332,118 @@ function updateGhProgressDom() {
     : '';
 }
 
+function lgClientOpts(signal) {
+  return {
+    signal,
+    pairingCode: lgPairingCode,
+  };
+}
+
+function renderLocalGitForm(state, pending) {
+  const draft = state.drafts?.git_local || {
+    repoId: '',
+    scopeMode: 'commits',
+    baseRef: 'main',
+    headRef: 'HEAD',
+    direct: false,
+    dir: '',
+    includeUntracked: false,
+  };
+  const sameOrigin = isSameOriginLoopback();
+  const setupCmd = sameOrigin ? LOCAL_GIT_SETUP_COMMAND : LOCAL_GIT_PAIR_COMMAND;
+  const validRepos = lgRepos.filter((r) => r.valid);
+  const selectedRepo = validRepos.find((r) => r.repoId === draft.repoId) || null;
+  const loadDisabled = pending || !lgConnected || !selectedRepo;
+
+  const pairField = sameOrigin
+    ? ''
+    : `<label class="start-field">${h(L('lg.pairLabel'))}
+        <input type="text" id="lg-pair-code" spellcheck="false" autocomplete="off" placeholder="${h(L('lg.pairPlaceholder'))}" value="${h(lgPairingCode)}">
+        <small>${h(L('lg.pairHint'))}</small>
+      </label>`;
+
+  const repoSection = lgConnected
+    ? validRepos.length
+      ? `<label class="start-field">${h(L('lg.repoLabel'))}
+          <select id="lg-repo-select">
+            ${lgRepos
+              .map((r) =>
+                `<option value="${h(r.repoId)}"${r.repoId === draft.repoId ? ' selected' : ''}${r.valid ? '' : ' disabled'}>${h(r.name)}${r.valid ? '' : ' — ' + h(formatLocalGitError({ code: r.errorCode }, currentLang))}</option>`,
+              )
+              .join('')}
+          </select>
+        </label>
+        ${
+          lgInspect && lgInspect.repoId === draft.repoId
+            ? `<div class="lg-buckets-line">${h(
+                L('lg.bucketsSummary', {
+                  staged: lgInspect.buckets?.staged ?? 0,
+                  unstaged: lgInspect.buckets?.unstaged ?? 0,
+                  untracked: lgInspect.buckets?.untracked ?? 0,
+                  conflicts: lgInspect.buckets?.conflicts
+                    ? L('lg.bucketsConflicts', { count: lgInspect.buckets.conflicts })
+                    : '',
+                }),
+              )}</div>`
+            : ''
+        }
+        <fieldset class="lg-scope-fieldset">
+          <legend>${h(L('lg.scopeLabel'))}</legend>
+          <div class="lg-scope-radios">
+            ${['commits', 'staged', 'unstaged', 'working']
+              .map(
+                (sm) =>
+                  `<label class="lg-radio"><input type="radio" name="lg-scope-mode" value="${sm}"${draft.scopeMode === sm ? ' checked' : ''}><span>${h(L(`lg.scope.${sm}`))}</span></label>`,
+              )
+              .join('')}
+          </div>
+        </fieldset>
+        ${
+          draft.scopeMode === 'commits'
+            ? `<div class="pair">
+                <label class="start-field">${h(L('lg.baseRefLabel'))}<input id="lg-base-ref" spellcheck="false" value="${h(draft.baseRef || 'main')}"></label>
+                <label class="start-field">${h(L('lg.headRefLabel'))}<input id="lg-head-ref" spellcheck="false" value="${h(draft.headRef || 'HEAD')}"></label>
+              </div>
+              <label class="tick"><input type="checkbox" id="lg-direct"${draft.direct ? ' checked' : ''}>${h(L('lg.directCompare'))}</label>`
+            : ''
+        }
+        <label class="start-field">${h(L('lg.dirLabel'))}<input id="lg-dir" spellcheck="false" placeholder="${h(L('lg.dirPlaceholder'))}" value="${h(draft.dir || '')}"></label>
+        ${
+          draft.scopeMode === 'working'
+            ? `<label class="tick"><input type="checkbox" id="lg-include-untracked"${draft.includeUntracked ? ' checked' : ''}>${h(L('lg.includeUntracked'))}</label>`
+            : ''
+        }`
+      : `<p class="gh-target-line is-error">${h(L('lg.noReposHint'))}</p>`
+    : '';
+
+  return `<div class="lg-disclosure" role="note">
+      <strong>${ico('Info', 16)} ${h(L('lg.disclosureTitle'))}</strong>
+      <ul>
+        <li>${h(L('lg.disclosure1'))}</li>
+        <li>${h(L('lg.disclosure2'))}</li>
+        <li>${h(L('lg.disclosure3'))}</li>
+        <li>${h(L('lg.disclosure4'))}</li>
+      </ul>
+      <div class="lg-setup-cmd"><small>${h(L('lg.setupLabel'))}</small><code>${h(setupCmd)}</code></div>
+    </div>
+    ${pairField}
+    <div class="row wrap start-actions">
+      <span class="start-badge">${h(lgConnected ? L('lg.statusConnected', { count: validRepos.length }) : L('lg.statusDisconnected'))}</span>
+      ${btn('lg-connect', h(pending && state.pendingLoad?.kind === 'lg_connect' ? L('lg.connectingBtn') : lgConnected ? L('lg.refreshBtn') : L('lg.connectBtn')), 'PlugZap', lgConnected ? 'outline tiny' : 'primary', pending ? 'disabled' : '')}
+    </div>
+    ${repoSection}
+    <div class="row wrap start-actions">
+      ${btn('start-analyze', h(pending && state.pendingLoad?.kind === 'git_local' ? L('lg.loadingBtn') : L('lg.loadBtn')), 'FolderGit2', 'primary', `data-val="git_local"${loadDisabled ? ' disabled' : ''}`)}
+      <span id="start-cancel-slot">${pending ? btn('cancel-load', h(L('start.cancelLoad')), 'X', 'outline') : ''}</span>
+    </div>`;
+}
+
 function startSourceForm(state) {
   const kind = state.sourceTab;
   const pending = Boolean(state.pendingLoad);
   const workerBlocked = smallReport && ['github_pr', 'paste', 'folders'].includes(kind);
   const tabs = [
+    ['git_local', L('tab.local_git')],
     ['github_pr', L('tab.github_pr')],
     ['json', L('tab.json')],
     ['cli', L('tab.cli')],
@@ -311,7 +451,9 @@ function startSourceForm(state) {
     ['folders', L('tab.folders')],
   ];
   let body = '';
-  if (kind === 'github_pr' && !workerBlocked) {
+  if (kind === 'git_local') {
+    body = renderLocalGitForm(state, pending);
+  } else if (kind === 'github_pr' && !workerBlocked) {
     const urlDraft = state.drafts?.github_pr?.url || '';
     const preview = renderGitHubTargetPreview(urlDraft);
     const loadDisabled = pending || !preview.valid;
@@ -398,12 +540,45 @@ function startSourceForm(state) {
 function renderStartFeedbackHtml(state) {
   const active = state.hasActiveSession ? state.activeModel : null;
   const isDrift = state.error?.code === 'gh_snapshot_changed';
+  const isLgDrift = state.error?.code === 'lg_source_changed';
+  const isLgNoDiff = state.error?.code === 'lg_no_diff';
+  const noDiffBuckets = isLgNoDiff ? state.error?.details?.buckets : null;
+  const errorHeading = isDrift
+    ? L('gh.snapshotChangedTitle')
+    : isLgDrift
+      ? L('lg.driftTitle')
+      : isLgNoDiff
+        ? L('lg.noDiffTitle')
+        : L('start.errorHeading');
   const errorBox = state.error
     ? `<div class="start-alert" role="alert">
-        <div class="start-alert-head">${ico('CircleAlert', 18)}<strong>${h(isDrift ? L('gh.snapshotChangedTitle') : L('start.errorHeading'))}</strong></div>
+        <div class="start-alert-head">${ico('CircleAlert', 18)}<strong>${h(errorHeading)}</strong></div>
         <p>${h(state.error.message)}</p>
+        ${
+          noDiffBuckets
+            ? `<p class="lg-buckets-line">${h(
+                L('lg.bucketsSummary', {
+                  staged: noDiffBuckets.staged ?? 0,
+                  unstaged: noDiffBuckets.unstaged ?? 0,
+                  untracked: noDiffBuckets.untracked ?? 0,
+                  conflicts: noDiffBuckets.conflicts
+                    ? L('lg.bucketsConflicts', { count: noDiffBuckets.conflicts })
+                    : '',
+                }),
+              )}</p>`
+            : ''
+        }
         <div class="row wrap start-actions">
-          ${isDrift ? btn('reload-github-pr', h(L('gh.reloadLatestBtn')), 'RotateCcw', 'primary tiny') : btn('retry-start', h(L('common.retry')), 'RotateCcw', 'outline tiny')}
+          ${
+            isDrift
+              ? btn('reload-github-pr', h(L('gh.reloadLatestBtn')), 'RotateCcw', 'primary tiny')
+              : isLgDrift
+                ? btn('reload-local-git', h(L('lg.reloadLatestBtn')), 'RotateCcw', 'primary tiny')
+                : isLgNoDiff
+                  ? btn('lg-switch-scope', h(L('lg.switchWorkingBtn')), 'FolderGit2', 'primary tiny', 'data-val="working"') +
+                    btn('start-tab', h(L('start.openCliGuide')), 'Terminal', 'outline tiny', 'data-val="cli"')
+                  : btn('retry-start', h(L('common.retry')), 'RotateCcw', 'outline tiny')
+          }
           ${initial.metadata?.demo ? btn('start-sample', h(L('start.openSampleBtn')), 'FlaskConical', 'outline tiny') : ''}
           ${active ? btn('cancel-switch', h(L('start.backToActive')), 'Undo2', 'outline tiny') : ''}
         </div>
@@ -432,7 +607,11 @@ function updateStartFeedback(pendingKind = null) {
   const pending = Boolean(state.pendingLoad);
   const submitBtn = $(`[data-action="start-analyze"][data-val="${kind}"]`);
   if (submitBtn) {
-    if (kind === 'github_pr') {
+    if (kind === 'git_local') {
+      const validRepo = lgRepos.some((r) => r.valid && r.repoId === state.drafts?.git_local?.repoId);
+      submitBtn.disabled = pending || !lgConnected || !validRepo;
+      submitBtn.innerHTML = ico('FolderGit2') + h(pending ? L('lg.loadingBtn') : L('lg.loadBtn'));
+    } else if (kind === 'github_pr') {
       const valid = renderGitHubTargetPreview($('#start-github-url')?.value || '').valid;
       submitBtn.disabled = pending || !valid;
       submitBtn.innerHTML = ico('GitPullRequest') + h(pending ? L('gh.loadingBtn') : L('gh.loadBtn'));
@@ -454,7 +633,21 @@ function updateStartFeedback(pendingKind = null) {
 
 function syncStartDraftFromDom() {
   const state = startFlow.getState();
-  if (state.sourceTab === 'github_pr') {
+  if (state.sourceTab === 'git_local') {
+    if ($('#lg-pair-code')) lgPairingCode = $('#lg-pair-code').value.trim();
+    const checkedScope = document.querySelector('input[name="lg-scope-mode"]:checked')?.value;
+    startFlow.setSourceDraft('git_local', {
+      repoId: $('#lg-repo-select')?.value ?? state.drafts.git_local.repoId,
+      scopeMode: checkedScope || state.drafts.git_local.scopeMode,
+      baseRef: $('#lg-base-ref')?.value ?? state.drafts.git_local.baseRef,
+      headRef: $('#lg-head-ref')?.value ?? state.drafts.git_local.headRef,
+      direct: $('#lg-direct') ? $('#lg-direct').checked : state.drafts.git_local.direct,
+      dir: $('#lg-dir')?.value ?? state.drafts.git_local.dir,
+      includeUntracked: $('#lg-include-untracked')
+        ? $('#lg-include-untracked').checked
+        : state.drafts.git_local.includeUntracked,
+    });
+  } else if (state.sourceTab === 'github_pr') {
     startFlow.setSourceDraft('github_pr', {
       url: $('#start-github-url')?.value || '',
     });
@@ -474,6 +667,30 @@ function syncStartDraftFromDom() {
 }
 
 function bindStartInputs() {
+  if ($('#lg-pair-code')) {
+    $('#lg-pair-code').oninput = (ev) => {
+      lgPairingCode = ev.target.value.trim();
+    };
+  }
+  if ($('#lg-repo-select')) {
+    $('#lg-repo-select').onchange = async (ev) => {
+      const repoId = ev.target.value;
+      startFlow.setSourceDraft('git_local', { repoId });
+      await refreshLocalGitInspect(repoId);
+    };
+  }
+  for (const radio of document.querySelectorAll('input[name="lg-scope-mode"]')) {
+    radio.onchange = () => {
+      syncStartDraftFromDom();
+      renderStartScreen();
+    };
+  }
+  for (const sel of ['#lg-base-ref', '#lg-head-ref', '#lg-dir', '#lg-direct', '#lg-include-untracked']) {
+    const el = $(sel);
+    if (!el) continue;
+    el.oninput = () => syncStartDraftFromDom();
+    el.onchange = () => syncStartDraftFromDom();
+  }
   const urlInput = $('#start-github-url');
   if (urlInput) {
     urlInput.oninput = () => {
@@ -573,7 +790,7 @@ function renderStartScreen() {
 
       <div id="start-feedback">${renderStartFeedbackHtml(state)}</div>
 
-      <div class="start-grid">
+      <div class="start-grid"${unavailableSources.length ? '' : ' style="grid-template-columns:1fr"'}>
         <section class="card start-card">
           <h2>${ico('ListChecks', 19)} ${h(L('start.readyTitle'))}</h2>
           <p>${h(L('start.readyDesc'))}</p>
@@ -590,23 +807,26 @@ function renderStartScreen() {
           ${smallReport ? `<small>${h(L('start.smallReportNote'))}</small>` : ''}
           ${startSourceForm(state)}
         </section>
-
-        <section class="card start-card is-unavailable-panel">
-          <h2>${ico('Unplug', 19)} ${h(L('start.unavailableTitle'))}</h2>
-          <p>${h(L('start.unavailableDesc'))}</p>
-          <div class="start-source-list">
-            ${unavailableSources
-              .map(
-                (src) => `<button type="button" class="start-card is-unavailable" data-action="unavailable-source" data-val="${h(src.id)}">
-                  <span class="start-badge is-locked">${h(src.badge)}</span>
-                  <strong>${h(src.title)}</strong>
-                  <small>${h(src.description)}</small>
-                  <span class="start-unavailable-cta">${h(L('start.unavailableCta'))}</span>
-                </button>`,
-              )
-              .join('')}
-          </div>
-        </section>
+        ${
+          unavailableSources.length
+            ? `<section class="card start-card is-unavailable-panel">
+                <h2>${ico('Unplug', 19)} ${h(L('start.unavailableTitle'))}</h2>
+                <p>${h(L('start.unavailableDesc'))}</p>
+                <div class="start-source-list">
+                  ${unavailableSources
+                    .map(
+                      (src) => `<button type="button" class="start-card is-unavailable" data-action="unavailable-source" data-val="${h(src.id)}">
+                        <span class="start-badge is-locked">${h(src.badge)}</span>
+                        <strong>${h(src.title)}</strong>
+                        <small>${h(src.description)}</small>
+                        <span class="start-unavailable-cta">${h(L('start.unavailableCta'))}</span>
+                      </button>`,
+                    )
+                    .join('')}
+                </div>
+              </section>`
+            : ''
+        }
       </div>
     </main>`;
   bindStartInputs();
@@ -653,7 +873,7 @@ function switchLanguage(nextLang) {
   const winX = window.scrollX || 0;
   const winY = window.scrollY || 0;
   const fileQuery = $('#file-search')?.value || '';
-  const scopeOpen = Boolean($('#gh-scope-details')?.open);
+  const scopeOpen = Boolean($('#gh-scope-details')?.open || $('#lg-scope-details')?.open);
   const openSideDetails = [...document.querySelectorAll('#side details[data-detail-id][open]')].map(
     (el) => el.dataset.detailId,
   );
@@ -688,6 +908,125 @@ function showStartHelp() {
     <p>${h(L(hasSample ? 'modal.helpStartFootSample' : 'modal.helpStartFootCli'))} ${h(L('modal.helpStartLocked'))}</p>`,
     btn('dismiss', h(L('common.gotIt')), 'Check', 'primary'),
   );
+}
+
+function renderLocalGitScopeStrip(scopeOpen = false) {
+  const lg = meta?.localGit;
+  if (!lg) return '';
+  const idx = flowIndex();
+  const incomplete = isLocalGitScopeIncomplete(model);
+  const fresh = getLocalGitFreshness(model, review);
+  const staleBlocked = isLocalGitFreshnessBlocked(model, review);
+  const badgeKey =
+    fresh?.status === 'source_changed'
+      ? 'lg.scopeBadgeStale'
+      : fresh?.status === 'unverified_cancelled'
+        ? 'lg.scopeBadgeCancelled'
+        : fresh?.status === 'unverified_offline'
+          ? 'lg.scopeBadgeOffline'
+          : incomplete
+            ? 'lg.scopeBadgeIncomplete'
+            : 'lg.scopeBadgeVerified';
+  const line = formatLocalGitScopeLine(lg, currentLang);
+  const safePath = (p) => (idx.isPathExcluded(p) ? L('common.maskedPath') : p);
+  const b = lg.buckets || {};
+  const inCommits = lg.scopeMode === 'commits';
+  const inStaged = lg.scopeMode === 'staged' || lg.scopeMode === 'working';
+  const inUnstaged = lg.scopeMode === 'unstaged' || lg.scopeMode === 'working';
+  const inUntracked = lg.scopeMode === 'working' && Boolean(lg.includeUntracked);
+  const hasReverted = (lg.coverage?.unverified || []).some((e) => e.reason === 'staged_reverted_in_working');
+  const formatEntry = (entry, extra = '') => {
+    const label = entry.previousPath
+      ? `${safePath(entry.previousPath)} → ${safePath(entry.path)}`
+      : safePath(entry.path);
+    return `<li><code>${h(label)}</code>${extra ? ' · ' + h(extra) : ''}</li>`;
+  };
+  const cov = lg.coverage || { analyzed: [], skipped: [], unverified: [] };
+
+  return `<section class="card gh-scope-bar ${incomplete || staleBlocked ? 'is-incomplete' : ''}" id="lg-scope-bar" aria-label="${h(L('md.localGitTitle'))}">
+    <div class="gh-scope-row">
+      <span class="gh-scope-badge ${incomplete || staleBlocked ? 'is-incomplete' : ''}">${h(L(badgeKey))}</span>
+      <strong>${h(line)}</strong>
+      <div class="grow"></div>
+      ${btn('lg-check-reload', h(lgChecking ? L('lg.checkingBtn') : L('lg.checkReloadBtn')), 'RotateCcw', 'outline tiny', lgChecking ? 'disabled' : '')}
+      ${staleBlocked ? btn('lg-reload-active', h(L('lg.reloadLatestBtn')), 'FolderGit2', 'primary tiny') : ''}
+    </div>
+    ${
+      staleBlocked
+        ? `<div class="lg-stale-banner" role="alert">
+            <strong>${h(L('lg.staleBannerTitle'))}</strong>
+            <span>${h(L(`lg.staleBannerDetail.${fresh.status}`, { parts: (fresh.changedParts || []).join(', ') || 'snapshot' }))}</span>
+          </div>`
+        : ''
+    }
+    <div class="lg-bucket-pills">
+      <span class="lg-bucket-pill${inCommits ? ' is-in' : ''}">${h(L('lg.bucketCommitted', { count: b.committed ?? 0 }))} (${h(L(inCommits ? 'lg.inScope' : 'lg.outScope'))})</span>
+      <span class="lg-bucket-pill${inStaged ? ' is-in' : ''}">${h(L('lg.bucketStaged', { count: b.staged ?? 0 }))} (${h(L(inStaged ? 'lg.inScope' : 'lg.outScope'))})</span>
+      <span class="lg-bucket-pill${inUnstaged ? ' is-in' : ''}">${h(L('lg.bucketUnstaged', { count: b.unstaged ?? 0 }))} (${h(L(inUnstaged ? 'lg.inScope' : 'lg.outScope'))})</span>
+      <span class="lg-bucket-pill${inUntracked ? ' is-in' : ''}">${h(L('lg.bucketUntracked', { count: b.untracked ?? 0 }))} (${h(L(inUntracked ? 'lg.inScope' : 'lg.outScope'))})</span>
+      ${b.conflicts ? `<span class="lg-bucket-pill is-warn">${h(L('lg.bucketConflicts', { count: b.conflicts }))}</span>` : ''}
+      ${
+        hasReverted
+          ? btn('lg-switch-active-scope', h(L('lg.switchStagedBtn')), 'GitBranch', 'outline tiny', 'data-val="staged"') +
+            btn('lg-switch-active-scope', h(L('lg.switchUnstagedBtn')), 'GitBranch', 'outline tiny', 'data-val="unstaged"')
+          : ''
+      }
+    </div>
+    ${
+      lg.rawByteComparison?.active
+        ? `<p class="gh-scope-warn">${h(L('lg.rawByteWarn', { rules: (lg.rawByteComparison.rulesDetected || []).join(', ') }))}</p>`
+        : ''
+    }
+    ${hasReverted ? `<p class="gh-scope-warn">${h(L('lg.revertedHint'))}</p>` : ''}
+    <details class="gh-scope-details" id="lg-scope-details"${scopeOpen ? ' open' : ''}>
+      <summary>${h(L('lg.detailsSummary', { scope: lg.scopeMode }))}</summary>
+      <div class="gh-scope-body">
+        <div class="gh-scope-shas">
+          <span>${h(L('lg.shaRow', { base: lg.baseSha || lg.baseRef || 'index', head: lg.headSha || lg.headRef || 'working' }))}</span>
+          ${lg.dir ? `<span>${h(L('lg.dirRow', { dir: lg.dir }))}</span>` : ''}
+          <span>${h(L(lg.fileModeTracked ? 'lg.fileModeYes' : 'lg.fileModeNo'))}</span>
+        </div>
+        ${
+          lg.modeChanges?.length
+            ? `<div class="gh-scope-group"><b>${h(L('lg.groupModeChanges', { count: lg.modeChanges.length }))}</b><ul>${lg.modeChanges
+                .map((mc) =>
+                  `<li><code>${h(safePath(mc.path))}</code> · ${h(L('lg.modeUnchangedTag', { oldMode: mc.oldMode, newMode: mc.newMode, bucket: mc.bucket || lg.scopeMode }))}</li>`,
+                )
+                .join('')}</ul></div>`
+            : ''
+        }
+        ${
+          cov.unverified?.length
+            ? `<div class="gh-scope-group"><b>${h(L('lg.groupUnverified', { count: cov.unverified.length }))}</b><ul>${cov.unverified
+                .map((e) => {
+                  const extra = [
+                    L(`lg.reason.${e.reason}`),
+                    Array.isArray(e.stages) && e.stages.length ? L('lg.stagesTag', { stages: e.stages.join('/') }) : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+                  return formatEntry(e, extra);
+                })
+                .join('')}</ul></div>`
+            : ''
+        }
+        ${
+          cov.skipped?.length
+            ? `<div class="gh-scope-group"><b>${h(L('lg.groupSkipped', { count: cov.skipped.length }))}</b><ul>${cov.skipped
+                .map((e) => formatEntry(e, L(`lg.reason.${e.reason}`)))
+                .join('')}</ul></div>`
+            : ''
+        }
+        ${
+          cov.analyzed?.length
+            ? `<div class="gh-scope-group"><b>${h(L('lg.groupAnalyzed', { count: cov.analyzed.length }))}</b><ul>${cov.analyzed
+                .map((e) => formatEntry(e, [e.status, e.bucket].filter(Boolean).join(' · ')))
+                .join('')}</ul></div>`
+            : ''
+        }
+      </div>
+    </details>
+  </section>`;
 }
 
 function renderGitHubScopeStrip(scopeOpen = false) {
@@ -768,6 +1107,7 @@ function render(opts = {}) {
       ${btn('export', h(L('review.exportSummary')), 'ClipboardCheck', 'primary')}</div></section>
     <div id="verdict" aria-live="polite"></div>
     <section class="card" id="cases" aria-label="${h(L('ev.title'))}"></section>
+    <div id="lg-scope-slot">${renderLocalGitScopeStrip(Boolean(opts.scopeOpen))}</div>
     ${renderGitHubScopeStrip(Boolean(opts.scopeOpen))}
     <div class="workspace${isExpanded ? ' expanded' : ''}">
       <section class="canvas card"><div class="bar">
@@ -1360,6 +1700,10 @@ function modal(title, body, actions = '', wide = false) {
 }
 function close() {
   cancelAI();
+  lgModalSync = null;
+  lgCheckAbort?.abort();
+  lgCheckAbort = null;
+  lgChecking = false;
   dialog.onclick = null;
   dialog.close();
   terminateWorker();
@@ -1588,6 +1932,99 @@ function runWorkerWithEntries(prepared, token, signal) {
   });
 }
 
+async function refreshLocalGitInspect(repoId) {
+  if (!lgConnected || !repoId) return;
+  try {
+    const info = await inspectLocalGitRepo(repoId, {
+      ...lgClientOpts(),
+      dir: startFlow.getState().drafts?.git_local?.dir || '',
+    });
+    lgInspect = info;
+    const d = startFlow.getState().drafts?.git_local;
+    if (d && info.defaultBase) {
+      startFlow.setSourceDraft('git_local', {
+        repoId,
+        baseRef: info.defaultBase,
+        headRef: info.defaultHead || 'HEAD',
+      });
+    }
+    if (startFlow.getState().view === 'start' && startFlow.getState().sourceTab === 'git_local') {
+      renderStartScreen();
+    }
+  } catch (err) {
+    lgInspect = null;
+    startFlow.failLoad(null, formatLocalGitError(err, currentLang), 'lg_' + (err?.code || 'git_error'));
+    updateStartFeedback('git_local');
+  }
+}
+
+async function connectLocalGitBridge() {
+  syncStartDraftFromDom();
+  abortActiveFetch();
+  const controller = new AbortController();
+  activeFetchAbort = controller;
+  const tok = startFlow.beginLoad('lg_connect', '127.0.0.1');
+  updateStartFeedback('git_local');
+  try {
+    const res = await fetchLocalGitStatus(lgClientOpts(controller.signal));
+    if (!startFlow.isCurrentLoad(tok) || controller.signal.aborted) return;
+    lgConnected = true;
+    lgRepos = Array.isArray(res.repos) ? res.repos : [];
+    const valid = lgRepos.filter((r) => r.valid);
+    const curRepoId = startFlow.getState().drafts?.git_local?.repoId;
+    const chosen = valid.find((r) => r.repoId === curRepoId) || (valid.length === 1 ? valid[0] : valid[0] || null);
+    startFlow.invalidatePendingLoad();
+    if (chosen) {
+      startFlow.setSourceDraft('git_local', { repoId: chosen.repoId });
+      await refreshLocalGitInspect(chosen.repoId);
+    }
+    renderStartScreen();
+  } catch (err) {
+    if (!startFlow.isCurrentLoad(tok) || controller.signal.aborted) return;
+    lgConnected = false;
+    lgRepos = [];
+    lgInspect = null;
+    startFlow.failLoad(tok, formatLocalGitError(err, currentLang), 'lg_' + (err?.code || 'bridge_offline'));
+    renderStartScreen();
+  } finally {
+    if (activeFetchAbort === controller) activeFetchAbort = null;
+  }
+}
+
+async function reloadActiveLocalGit(overrideScope = null) {
+  const lg = meta?.localGit;
+  if (!lg) return;
+  abortActiveFetch();
+  const controller = new AbortController();
+  activeFetchAbort = controller;
+  const tok = startFlow.beginLoad('git_local', lg.repoName || 'local-git');
+  try {
+    const nextScope = overrideScope || lg.scopeMode;
+    const res = await loadLocalGitSession(
+      {
+        repoId: lg.repoId,
+        scopeMode: nextScope,
+        baseRef: nextScope === 'commits' ? lg.baseRef || 'main' : 'main',
+        headRef: nextScope === 'commits' ? lg.headRef || 'HEAD' : 'HEAD',
+        direct: nextScope === 'commits' ? Boolean(lg.direct) : false,
+        dir: lg.dir || '',
+        includeUntracked: nextScope === 'working' ? Boolean(lg.includeUntracked) : false,
+        task: review?.task || '',
+      },
+      lgClientOpts(controller.signal),
+    );
+    if (!startFlow.isCurrentLoad(tok) || controller.signal.aborted) return;
+    load(res.model, false, { token: tok });
+  } catch (err) {
+    if (!controller.signal.aborted && err?.code !== 'aborted') {
+      startFlow.invalidatePendingLoad();
+      message(formatLocalGitError(err, currentLang));
+    }
+  } finally {
+    if (activeFetchAbort === controller) activeFetchAbort = null;
+  }
+}
+
 async function runStartAnalysis(kind, button) {
   let token = null;
   const fail = (text, code = 'load_error', details = null) => {
@@ -1598,6 +2035,30 @@ async function runStartAnalysis(kind, button) {
     if (startFlow.getState().view === 'start') updateStartFeedback(kind);
   };
   try {
+    if (kind === 'git_local') {
+      syncStartDraftFromDom();
+      const draft = startFlow.getState().drafts?.git_local || {};
+      if (!lgConnected || !draft.repoId) {
+        throw new Error(L('lg.err.repo_not_allowed'));
+      }
+      abortActiveFetch();
+      terminateWorker();
+      const controller = new AbortController();
+      activeFetchAbort = controller;
+      token = startFlow.beginLoad('git_local', draft.repoId);
+      updateStartFeedback('git_local');
+      try {
+        const res = await loadLocalGitSession(draft, lgClientOpts(controller.signal));
+        if (!startFlow.isCurrentLoad(token) || controller.signal.aborted) return;
+        load(res.model, false, { token });
+      } catch (err) {
+        if (!startFlow.isCurrentLoad(token) || controller.signal.aborted || err?.code === 'aborted') return;
+        fail(formatLocalGitError(err, currentLang), 'lg_' + (err?.code || 'git_error'), err?.details || null);
+      } finally {
+        if (activeFetchAbort === controller) activeFetchAbort = null;
+      }
+      return;
+    }
     if (kind === 'github_pr') {
       const url = ($('#start-github-url')?.value || startFlow.getState().drafts?.github_pr?.url || '').trim();
       startFlow.setSourceDraft('github_pr', { url });
@@ -1895,15 +2356,58 @@ function rateAdvice(i) {
   );
 }
 
+function refreshLocalGitScopeDom() {
+  const slot = $('#lg-scope-slot');
+  if (!slot) return;
+  const open = Boolean($('#lg-scope-details')?.open);
+  slot.innerHTML = renderLocalGitScopeStrip(open);
+}
+
+async function ensureLocalGitFreshBeforeAction({ updateExportModal = null } = {}) {
+  if (!meta?.localGit) return { applicable: false, verified: true, status: 'not_applicable' };
+  const seq = ++lgCheckSeq;
+  lgCheckAbort?.abort();
+  const controller = new AbortController();
+  lgCheckAbort = controller;
+  lgChecking = true;
+  if (typeof updateExportModal === 'function') lgModalSync = updateExportModal;
+  refreshLocalGitScopeDom();
+  const earlySync = updateExportModal || lgModalSync;
+  if (typeof earlySync === 'function') earlySync();
+  const res = await verifyLocalGitSessionFreshness(model, review, {
+    ...lgClientOpts(controller.signal),
+    shouldCommit: () => seq === lgCheckSeq,
+    onPersist: () => save(),
+  });
+  if (seq !== lgCheckSeq) return res;
+  lgCheckAbort = null;
+  lgChecking = false;
+  refreshLocalGitScopeDom();
+  refreshAdvice();
+  const syncFn = updateExportModal || lgModalSync;
+  if (typeof syncFn === 'function') syncFn();
+  return res;
+}
+
 function exportReview() {
   const left = rows.length - complete();
+  const hasOutsideItems = Boolean(meta.skipped?.length || meta.localGit?.modeChanges?.length);
+  const outsideCount = (meta.skipped?.length || 0) + (meta.localGit?.modeChanges?.length || 0);
+  const outsideLines = [
+    ...(meta.skipped || []).map((p) => (flowIndex().isPathExcluded(p) ? L('common.maskedPath') : p)),
+    ...(meta.localGit?.modeChanges || []).map(
+      (mc) =>
+        `${flowIndex().isPathExcluded(mc.path) ? L('common.maskedPath') : mc.path} (${mc.oldMode} → ${mc.newMode})`,
+    ),
+  ];
   modal(
     h(L('modal.exportTitle')),
-    `<div id="export-advice"></div><div class="totals">${h(L('modal.exportTotals', { done: complete(), total: rows.length, blocks: '', viewed: review.viewed.length, files: model.files.length })).replace(' ·  ', ' · <span id="block-count"></span> ')}</div>
+    `<div id="lg-export-check-status"></div>
+    <div id="export-advice"></div><div class="totals">${h(L('modal.exportTotals', { done: complete(), total: rows.length, blocks: '', viewed: review.viewed.length, files: model.files.length })).replace(' ·  ', ' · <span id="block-count"></span> ')}</div>
     <p>${!taskRows().length ? h(L('modal.exportNoTask')) : ''}${left ? h(L('modal.exportLeft', { count: left })) : ''}${flags() ? h(L('modal.exportFlags')) : ''}${h(L('modal.exportHint'))}</p>
     ${
-      meta.skipped?.length
-        ? `<details><summary>${h(L('modal.exportSkippedSummary', { count: meta.skipped.length }))}</summary><pre>${h(meta.skipped.join('\n'))}</pre></details>
+      hasOutsideItems
+        ? `<details><summary>${h(L('modal.exportSkippedSummary', { count: outsideCount }))}</summary><pre>${h(outsideLines.join('\n'))}</pre></details>
       <label class="tick"><input type="checkbox" id="outside" ${review.outside ? 'checked' : ''}>${h(L('modal.exportOutsideTick'))}</label>`
         : ''
     }
@@ -1921,12 +2425,49 @@ function exportReview() {
     btn('download', h(L('modal.exportDownloadMd')), 'Download', 'outline') +
       btn('copy', h(L('modal.exportCopyMd')), 'Copy', 'primary'),
   );
-  const update = () => {
+  const renderExportFreshness = () => {
+    const slot = $('#lg-export-check-status');
+    if (!slot) return;
+    if (!meta?.localGit) {
+      slot.innerHTML = '';
+      return;
+    }
+    if (lgChecking) {
+      slot.innerHTML = `<div class="lg-stale-banner" role="status"><span>${h(L('lg.staleCheckStatus'))}</span>${btn('lg-cancel-check', h(L('lg.cancelCheckBtn')), 'X', 'outline tiny')}</div>`;
+      return;
+    }
+    const fresh = getLocalGitFreshness(model, review);
+    if (fresh && fresh.status !== 'verified') {
+      slot.innerHTML = `<div class="lg-stale-banner" role="alert"><strong>${h(L('lg.staleBannerTitle'))}</strong><span>${h(L(`lg.staleBannerDetail.${fresh.status}`, { parts: (fresh.changedParts || []).join(', ') || 'snapshot' }))}</span>${btn('lg-reload-active', h(L('lg.reloadLatestBtn')), 'RotateCcw', 'primary tiny')}</div>`;
+    } else {
+      slot.innerHTML = '';
+    }
+  };
+  const update = async (ev) => {
+    if (ev?.target?.id === 'confirm' && ev.target.checked && meta?.localGit) {
+      const check = await ensureLocalGitFreshBeforeAction({ updateExportModal: () => {
+        renderExportFreshness();
+        syncDom();
+      }});
+      if (!check.verified && $('#confirm')) {
+        $('#confirm').checked = false;
+      }
+    }
+    syncDom();
+  };
+  const syncDom = () => {
+    if (!$('#test-fail') || !$('#confirm') || !$('#decision') || !$('#preview')) return;
+    renderExportFreshness();
     review.testsFailed = $('#test-fail').checked;
     if (review.testsFailed) $('#confirm').checked = false;
     $('#confirm').disabled = review.testsFailed;
     review.outside = $('#outside')?.checked;
-    review.confirm = $('#confirm').checked;
+    if (meta?.localGit && isLocalGitFreshnessBlocked(model, review)) {
+      review.confirm = false;
+      $('#confirm').checked = false;
+    } else {
+      review.confirm = $('#confirm').checked;
+    }
     review.summary = $('#summary').value;
     save();
     refreshAdvice();
@@ -1948,7 +2489,10 @@ function exportReview() {
   };
   if (recommendation().status === 'changes') $('#decision').value = 'changes';
   for (const el of dialog.querySelectorAll('input,textarea,select')) el.oninput = update;
-  update();
+  syncDom();
+  if (meta?.localGit) {
+    ensureLocalGitFreshBeforeAction({ updateExportModal: syncDom });
+  }
 }
 function inspect(data) {
   const wasClosed = panel === null;
@@ -2071,6 +2615,34 @@ document.addEventListener('click', async (e) => {
     case 'start-analyze':
       await runStartAnalysis(val, b);
       break;
+    case 'lg-connect':
+      await connectLocalGitBridge();
+      break;
+    case 'reload-local-git':
+      await runStartAnalysis('git_local', b);
+      break;
+    case 'lg-switch-scope':
+      syncStartDraftFromDom();
+      startFlow.setSourceDraft('git_local', { scopeMode: val || 'working' });
+      startFlow.clearError();
+      renderStartScreen();
+      break;
+    case 'lg-switch-active-scope':
+      await reloadActiveLocalGit(val || 'staged');
+      break;
+    case 'lg-reload-active':
+      await reloadActiveLocalGit(null);
+      break;
+    case 'lg-cancel-check':
+      lgCheckAbort?.abort();
+      break;
+    case 'lg-check-reload': {
+      const check = await ensureLocalGitFreshBeforeAction();
+      if (check.applicable && !check.verified && check.status === 'source_changed') {
+        message(L('lg.staleBannerTitle'));
+      }
+      break;
+    }
     case 'reload-github-pr':
       await runStartAnalysis('github_pr', b);
       break;
@@ -2371,7 +2943,8 @@ document.addEventListener('click', async (e) => {
       };
       modal(
         h(L('modal.jsonOutTitle')),
-        `<p>${h(L('modal.jsonOutDesc'))}</p>
+        `<div id="lg-json-check-status"></div>
+        <p>${h(L('modal.jsonOutDesc'))}</p>
         <div id="json-export-summary">${renderExportDesc(false)}</div>
         <label class="tick"><input id="share-json" type="checkbox">${h(L('modal.jsonOutShareNotes'))}</label>`,
         btn('dismiss', h(L('common.cancel')), '', 'outline') +
@@ -2383,16 +2956,44 @@ document.addEventListener('click', async (e) => {
           if (box) box.innerHTML = renderExportDesc(Boolean(ev.target.checked));
         };
       }
+      if (meta?.localGit) {
+        const renderJsonFresh = () => {
+          const slot = $('#lg-json-check-status');
+          if (!slot) return;
+          if (lgChecking) {
+            slot.innerHTML = `<div class="lg-stale-banner" role="status"><span>${h(L('lg.staleCheckStatus'))}</span>${btn('lg-cancel-check', h(L('lg.cancelCheckBtn')), 'X', 'outline tiny')}</div>`;
+            return;
+          }
+          const fresh = getLocalGitFreshness(model, review);
+          if (fresh && fresh.status !== 'verified') {
+            slot.innerHTML = `<div class="lg-stale-banner" role="alert"><strong>${h(L('lg.staleBannerTitle'))}</strong><span>${h(L(`lg.staleBannerDetail.${fresh.status}`, { parts: (fresh.changedParts || []).join(', ') || 'snapshot' }))}</span></div>`;
+          } else {
+            slot.innerHTML = '';
+          }
+        };
+        renderJsonFresh();
+        ensureLocalGitFreshBeforeAction({ updateExportModal: () => {
+          renderJsonFresh();
+          const box = $('#json-export-summary');
+          if (box) box.innerHTML = renderExportDesc(Boolean($('#share-json')?.checked));
+        }});
+      }
       break;
     }
-    case 'download-json':
+    case 'download-json': {
+      const shareNotes = Boolean($('#share-json')?.checked);
+      if (meta?.localGit) {
+        await ensureLocalGitFreshBeforeAction();
+      }
+      if (!model) break;
       saveAs(
-        JSON.stringify(portable(model, review, recommendation(), $('#share-json').checked)),
+        JSON.stringify(portable(model, review, recommendation(), shareNotes)),
         'difffox-report.json',
         'application/json',
       );
       close();
       break;
+    }
     case 'help':
       if (!model) showStartHelp();
       else help();
@@ -2572,23 +3173,72 @@ document.addEventListener('click', async (e) => {
     case 'export':
       exportReview();
       break;
-    case 'download':
+    case 'download': {
+      const shareNotes = Boolean($('#share-notes')?.checked);
+      if (meta?.localGit) {
+        await ensureLocalGitFreshBeforeAction();
+        if (!model) break;
+        const res = recommendation();
+        if ($('#confirm') && isLocalGitFreshnessBlocked(model, review)) $('#confirm').checked = false;
+        if ($('#approve')) $('#approve').disabled = res.status !== 'ready';
+        if ($('#approve')?.disabled && $('#decision')?.value === 'approve') {
+          $('#decision').value = res.status === 'changes' ? 'changes' : 'comment';
+        }
+        const mdText = markdown(
+          model,
+          rows,
+          { ...review, shareNotes },
+          $('#decision')?.value || 'comment',
+          review.summary,
+          signals,
+          { lang: currentLang },
+        );
+        if ($('#preview')) $('#preview').textContent = mdText;
+        saveAs(mdText, 'difffox-review.md', 'text/markdown');
+        break;
+      }
       saveAs($('#preview').textContent, 'difffox-review.md', 'text/markdown');
       break;
-    case 'copy':
+    }
+    case 'copy': {
+      const shareNotes = Boolean($('#share-notes')?.checked);
+      let copyText = $('#preview')?.textContent ?? '';
+      if (meta?.localGit) {
+        await ensureLocalGitFreshBeforeAction();
+        if (!model) break;
+        const res = recommendation();
+        if ($('#confirm') && isLocalGitFreshnessBlocked(model, review)) $('#confirm').checked = false;
+        if ($('#approve')) $('#approve').disabled = res.status !== 'ready';
+        if ($('#approve')?.disabled && $('#decision')?.value === 'approve') {
+          $('#decision').value = res.status === 'changes' ? 'changes' : 'comment';
+        }
+        copyText = markdown(
+          model,
+          rows,
+          { ...review, shareNotes },
+          $('#decision')?.value || 'comment',
+          review.summary,
+          signals,
+          { lang: currentLang },
+        );
+        if ($('#preview')) $('#preview').textContent = copyText;
+      }
       try {
-        await navigator.clipboard.writeText($('#preview').textContent);
+        await navigator.clipboard.writeText(copyText);
         b.textContent = L('common.copied');
       } catch {
-        $('#preview').closest('details').open = true;
-        const range = document.createRange();
-        range.selectNodeContents($('#preview'));
-        const selection = getSelection();
-        selection.removeAllRanges();
-        selection.addRange(range);
-        b.textContent = L('modal.exportPressCopy');
+        if ($('#preview')) {
+          $('#preview').closest('details').open = true;
+          const range = document.createRange();
+          range.selectNodeContents($('#preview'));
+          const selection = getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          b.textContent = L('modal.exportPressCopy');
+        }
       }
       break;
+    }
   }
 });
 document.addEventListener('keydown', (e) => {

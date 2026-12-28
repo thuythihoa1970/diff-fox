@@ -1,7 +1,13 @@
 import { evaluate } from './decisions.mjs';
 import { reviewSignals } from './ai.mjs';
 import { reconcileConflictDecisions } from './github-context.mjs';
-import { isGitHubScopeIncomplete, t } from './i18n.mjs';
+import {
+  getLocalGitFreshness,
+  isGitHubScopeIncomplete,
+  isLocalGitFreshnessBlocked,
+  isLocalGitScopeIncomplete,
+  t,
+} from './i18n.mjs';
 // Advice is a pure function of report evidence and explicit reviewer decisions.
 // A heuristic never becomes a blocking finding without human confirmation.
 export const labels = {
@@ -424,6 +430,27 @@ export function assess(model, rows, review, signals = findings(model, { lang: 'v
       : 'incomplete_scope';
     pending.push(t(lang, 'advice.pending.githubIncomplete', { reasons: reasonList }));
   }
+  // DF-605: Incomplete or stale/unverified Local Git scope ALWAYS blocks `ready`.
+  if (isLocalGitScopeIncomplete(model)) {
+    const lg = model.metadata.localGit;
+    const reasonList = Array.isArray(lg?.incompleteReasons) && lg.incompleteReasons.length
+      ? lg.incompleteReasons.join(', ')
+      : 'incomplete_scope';
+    pending.push(t(lang, 'advice.pending.localGitIncomplete', { reasons: reasonList }));
+  }
+  if (isLocalGitFreshnessBlocked(model, review)) {
+    const fresh = getLocalGitFreshness(model, review);
+    if (fresh.status === 'source_changed') {
+      const parts = Array.isArray(fresh.changedParts) && fresh.changedParts.length
+        ? fresh.changedParts.join(', ')
+        : 'snapshot';
+      pending.push(t(lang, 'advice.pending.localGitStale', { parts }));
+    } else if (fresh.status === 'unverified_cancelled') {
+      pending.push(t(lang, 'advice.pending.localGitCancelled'));
+    } else {
+      pending.push(t(lang, 'advice.pending.localGitOffline'));
+    }
+  }
   // DF-604: HEAD CI rollup !== 'passed' ALWAYS blocks `ready`.
   const ghCi = model.metadata.github?.ci;
   if (ghCi && ghCi.rollup !== 'passed') {
@@ -487,7 +514,9 @@ export function assess(model, rows, review, signals = findings(model, { lang: 'v
   const viewed = new Set(review.viewed);
   const unread = model.files.filter((f) => !viewed.has(f.path)).length;
   if (unread) pending.push(t(lang, 'advice.pending.unread', { count: unread }));
-  if (model.metadata.skipped?.length && !review.outside) pending.push(t(lang, 'advice.pending.outside'));
+  if ((model.metadata.skipped?.length || model.metadata.localGit?.modeChanges?.length) && !review.outside) {
+    pending.push(t(lang, 'advice.pending.outside'));
+  }
   if (!review.confirm && !review.testsFailed) pending.push(t(lang, 'advice.pending.confirm'));
   const status = counts.block ? 'changes' : counts.check || pending.length ? 'review' : 'ready';
   const lead = items[0];

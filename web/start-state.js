@@ -1,6 +1,6 @@
 import { validateEvidence } from '../src/evidence.mjs';
 import { formatGitHubPrError } from '../src/github-pr.mjs';
-import { DEFAULT_LOCALE, normalizeLocale, t } from '../src/i18n.mjs';
+import { DEFAULT_LOCALE, formatLocalGitError, normalizeLocale, t } from '../src/i18n.mjs';
 import { importSession } from '../src/session.mjs';
 
 export const SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -48,13 +48,13 @@ export function getStartGuideSteps(lang = DEFAULT_LOCALE, { hasSample = true, sm
 }
 
 const SOURCE_DEFS = Object.freeze([
+  Object.freeze({ id: 'git_local', available: true, group: 'ready' }),
   Object.freeze({ id: 'github_pr', available: true, group: 'ready', requiresWorker: true }),
   Object.freeze({ id: 'sample', available: true, group: 'ready' }),
   Object.freeze({ id: 'json', available: true, group: 'ready' }),
   Object.freeze({ id: 'cli', available: true, group: 'ready' }),
   Object.freeze({ id: 'paste', available: true, group: 'ready', requiresWorker: true }),
   Object.freeze({ id: 'folders', available: true, group: 'ready', requiresWorker: true }),
-  Object.freeze({ id: 'git_local', available: false, group: 'unavailable', fallbackTab: 'cli' }),
 ]);
 
 export function getSourceCatalog(lang = DEFAULT_LOCALE, { hasSample = true } = {}) {
@@ -86,6 +86,9 @@ export function getAvailableSources({ hasSample = false, smallReport = false, la
 
 function resolveSourceTag(meta, importMeta, lang) {
   if (meta.demo) return t(lang, 'sourceTag.sample');
+  if (meta.localGit?.provider === 'local_git' || meta.scope === 'local_git') {
+    return t(lang, 'sourceTag.localGit');
+  }
   if (meta.github?.provider === 'github_public' || meta.scope === 'github_public') {
     return t(lang, 'sourceTag.githubPublic');
   }
@@ -251,10 +254,31 @@ export function validateIncomingJsonPayload(
     const detail = err?.message || 'Invalid report JSON or forbidden fields.';
     throw new Error(t(lang, 'jsonErr.reportInvalid', { detail }));
   }
-  if (!imported.model.files?.length && !imported.model.metadata?.skipped?.length) {
+  const hasLocalGitContent = Boolean(
+    imported.model.metadata?.localGit &&
+      (imported.model.metadata.localGit.coverage?.unverified?.length ||
+        imported.model.metadata.localGit.modeChanges?.length),
+  );
+  if (
+    !imported.model.files?.length &&
+    !imported.model.metadata?.skipped?.length &&
+    !hasLocalGitContent
+  ) {
     throw new Error(t(lang, 'jsonErr.emptyReport', { recovery }));
   }
   return { kind: 'report', raw: parsed, imported };
+}
+
+function emptyLocalGitDraft() {
+  return {
+    repoId: '',
+    scopeMode: 'commits',
+    baseRef: 'main',
+    headRef: 'HEAD',
+    direct: false,
+    dir: '',
+    includeUntracked: false,
+  };
 }
 
 function emptyGithubDraft() {
@@ -269,7 +293,7 @@ function emptyFoldersDraft() {
   return { title: '', task: '' };
 }
 
-const VALID_TABS = ['github_pr', 'json', 'cli', 'paste', 'folders'];
+const VALID_TABS = ['git_local', 'github_pr', 'json', 'cli', 'paste', 'folders'];
 const WORKER_TABS = new Set(['github_pr', 'paste', 'folders']);
 
 export function createStartFlowController({ initialModel = null, smallReport = false, lang = DEFAULT_LOCALE } = {}) {
@@ -282,8 +306,9 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     hasActiveSession: false,
     activeModel: null,
     activeImportMeta: null,
-    sourceTab: smallReport ? 'json' : 'github_pr',
+    sourceTab: smallReport ? 'json' : 'git_local',
     drafts: {
+      git_local: emptyLocalGitDraft(),
       github_pr: emptyGithubDraft(),
       paste: emptyPasteDraft(),
       folders: emptyFoldersDraft(),
@@ -311,6 +336,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
 
   function resetDrafts() {
     state.drafts = {
+      git_local: emptyLocalGitDraft(),
       github_pr: emptyGithubDraft(),
       paste: emptyPasteDraft(),
       folders: emptyFoldersDraft(),
@@ -321,6 +347,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     return {
       ...state,
       drafts: {
+        git_local: { ...state.drafts.git_local },
         github_pr: { ...state.drafts.github_pr },
         paste: { ...state.drafts.paste },
         folders: { ...state.drafts.folders },
@@ -350,6 +377,12 @@ export function createStartFlowController({ initialModel = null, smallReport = f
         ...state.error,
         message: formatGitHubPrError({ code: ghCode, details: state.error.details || {} }, state.lang),
       };
+    } else if (state.error?.code && state.error.code.startsWith('lg_')) {
+      const lgCode = state.error.code.slice(3);
+      state.error = {
+        ...state.error,
+        message: formatLocalGitError({ code: lgCode }, state.lang),
+      };
     }
     if (state.unavailableNotice) {
       if (state.unavailableNotice.kind === 'worker') {
@@ -371,7 +404,21 @@ export function createStartFlowController({ initialModel = null, smallReport = f
   }
 
   function setSourceDraft(kind, draft = {}) {
-    if (kind === 'github_pr') {
+    if (kind === 'git_local') {
+      const prev = state.drafts.git_local;
+      state.drafts.git_local = {
+        repoId: draft.repoId !== undefined ? String(draft.repoId || '') : prev.repoId,
+        scopeMode: ['commits', 'staged', 'unstaged', 'working'].includes(draft.scopeMode)
+          ? draft.scopeMode
+          : prev.scopeMode,
+        baseRef: draft.baseRef !== undefined ? String(draft.baseRef || '') : prev.baseRef,
+        headRef: draft.headRef !== undefined ? String(draft.headRef || '') : prev.headRef,
+        direct: draft.direct !== undefined ? Boolean(draft.direct) : prev.direct,
+        dir: draft.dir !== undefined ? String(draft.dir || '') : prev.dir,
+        includeUntracked:
+          draft.includeUntracked !== undefined ? Boolean(draft.includeUntracked) : prev.includeUntracked,
+      };
+    } else if (kind === 'github_pr') {
       state.drafts.github_pr = { url: String(draft.url || '') };
     } else if (kind === 'paste') {
       state.drafts.paste = {
