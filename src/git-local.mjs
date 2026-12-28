@@ -198,6 +198,7 @@ function parseGitConfig(text, repoReal, repoTag) {
   let fileModeTracked = process.platform !== 'win32';
   let autocrlf = '';
   let coreEol = '';
+  let attributesFile = '';
   let section = '';
   let subsection = '';
 
@@ -279,6 +280,7 @@ function parseGitConfig(text, repoReal, repoTag) {
               `Repository ${repoTag} configures core.${key} outside the allowed repository boundary.`,
             );
           }
+          if (key === 'attributesfile') attributesFile = val;
         }
       }
     } else if (section === 'extensions' && !subsection) {
@@ -297,6 +299,7 @@ function parseGitConfig(text, repoReal, repoTag) {
     diffNames: [...diffNames].sort(),
     autocrlf,
     coreEol,
+    attributesFile,
   };
 }
 
@@ -816,86 +819,23 @@ function readWorkingTreeEntry(repoReal, relPath, { objectFormat, fileModeTracked
   }
 }
 
-function globToRegex(pattern) {
-  let pat = pattern;
-  if (pat.startsWith('!')) return null;
-  let anchored = pat.startsWith('/');
-  if (anchored) pat = pat.slice(1);
-  else if (pat.includes('/')) anchored = true;
+function inspectAttributeSources(repoReal, dotGit, configInfo, candidatePaths) {
+  const sources = [
+    {
+      key: '.git/info/attributes',
+      fullPath: join(dotGit, 'info', 'attributes'),
+      baseDir: '',
+      inRepoTree: false,
+    },
+    {
+      key: '.gitattributes',
+      fullPath: join(repoReal, '.gitattributes'),
+      baseDir: '',
+      inRepoTree: true,
+    },
+  ];
 
-  let re = anchored ? '^' : '(?:^|/)';
-  for (let i = 0; i < pat.length; i += 1) {
-    const ch = pat[i];
-    if (ch === '*') {
-      if (pat[i + 1] === '*') {
-        if (pat[i + 2] === '/') {
-          re += '(?:.*/)?';
-          i += 2;
-        } else {
-          re += '.*';
-          i += 1;
-        }
-      } else {
-        re += '[^/]*';
-      }
-    } else if (ch === '?') {
-      re += '[^/]';
-    } else if (ch === '[') {
-      const end = pat.indexOf(']', i + 1);
-      if (end === -1) re += '\\[';
-      else {
-        let body = pat.slice(i + 1, end);
-        if (body.startsWith('!')) body = '^' + body.slice(1);
-        re += `[${body}]`;
-        i = end;
-      }
-    } else {
-      re += ch.replace(/[.+^${}()|\\]/g, '\\$&');
-    }
-  }
-  re += '$';
-  try {
-    return new RegExp(re);
-  } catch {
-    return null;
-  }
-}
-
-function parseAttributesFile(text, baseDir = '') {
-  const rules = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const parts = line.split(/\s+/);
-    if (parts.length < 2) continue;
-    const pattern = parts[0];
-    if (pattern.startsWith('!') || pattern.startsWith('[attr]')) continue;
-    const regex = globToRegex(pattern);
-    if (!regex) continue;
-    const attrs = {};
-    for (const tok of parts.slice(1)) {
-      if (tok.startsWith('-')) {
-        attrs[tok.slice(1)] = false;
-      } else if (tok.startsWith('!')) {
-        attrs[tok.slice(1)] = null;
-      } else {
-        const eq = tok.indexOf('=');
-        if (eq === -1) attrs[tok] = true;
-        else attrs[tok.slice(0, eq)] = tok.slice(eq + 1);
-      }
-    }
-    rules.push({ baseDir, regex, attrs });
-  }
-  return rules;
-}
-
-function loadAttributesRules(repoReal, dotGit, candidatePaths) {
-  const rules = [];
-  const readAttr = (fullPath, baseDir) => {
-    const res = readRegularFileBounded(fullPath, MAX_ATTR_BYTES);
-    if (res.ok) rules.push(...parseAttributesFile(res.buffer.toString('utf8'), baseDir));
-  };
-  const dirs = new Set(['']);
+  const dirs = new Set();
   for (const p of candidatePaths) {
     let cur = dirname(p);
     while (cur && cur !== '.' && !dirs.has(cur)) {
@@ -907,22 +847,83 @@ function loadAttributesRules(repoReal, dotGit, candidatePaths) {
   }
   const sortedDirs = [...dirs].sort((a, b) => a.length - b.length || a.localeCompare(b));
   for (const d of sortedDirs) {
-    const attrPath = d ? join(repoReal, d, '.gitattributes') : join(repoReal, '.gitattributes');
-    if (d) {
-      const check = checkNoSymlinkPathInsideRepo(repoReal, attrPath);
-      if (!check.ok) continue;
-    }
-    if (lstatExists(attrPath)) readAttr(attrPath, d);
+    sources.push({
+      key: `${d}/.gitattributes`,
+      fullPath: join(repoReal, d, '.gitattributes'),
+      baseDir: d,
+      inRepoTree: true,
+    });
   }
-  readAttr(join(dotGit, 'info', 'attributes'), '');
-  return rules;
+
+  if (configInfo?.attributesFile) {
+    const resolved = isAbsolute(configInfo.attributesFile)
+      ? pathResolve(configInfo.attributesFile)
+      : pathResolve(repoReal, configInfo.attributesFile);
+    sources.push({
+      key: 'core.attributesFile',
+      fullPath: resolved,
+      baseDir: '',
+      inRepoTree: true,
+    });
+  }
+
+  const sourceStates = [];
+  const unreadableSources = [];
+  let hasReadableSource = false;
+  let resolvedAttributesFile = '';
+
+  for (const src of sources) {
+    if (src.inRepoTree) {
+      const check = checkNoSymlinkPathInsideRepo(repoReal, src.fullPath);
+      if (!check.ok) {
+        const reason = check.reason === 'outside_repo' ? 'symlink' : check.reason;
+        sourceStates.push([src.key, 'unreadable', reason]);
+        unreadableSources.push({ key: src.key, baseDir: src.baseDir, reason });
+        continue;
+      }
+    }
+
+    let st;
+    try {
+      st = lstatSync(src.fullPath);
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+        sourceStates.push([src.key, 'missing']);
+      } else {
+        sourceStates.push([src.key, 'unreadable', 'read_error']);
+        unreadableSources.push({ key: src.key, baseDir: src.baseDir, reason: 'read_error' });
+      }
+      continue;
+    }
+
+    if (st.isSymbolicLink()) {
+      sourceStates.push([src.key, 'unreadable', 'symlink']);
+      unreadableSources.push({ key: src.key, baseDir: src.baseDir, reason: 'symlink' });
+      continue;
+    }
+
+    const res = readRegularFileBounded(src.fullPath, MAX_ATTR_BYTES);
+    if (res.ok) {
+      sourceStates.push([src.key, 'ok', sha256Full(res.buffer)]);
+      hasReadableSource = true;
+      if (src.key === 'core.attributesFile') resolvedAttributesFile = src.fullPath;
+    } else if (res.reason === 'missing') {
+      sourceStates.push([src.key, 'missing']);
+    } else {
+      sourceStates.push([src.key, 'unreadable', res.reason]);
+      unreadableSources.push({ key: src.key, baseDir: src.baseDir, reason: res.reason });
+    }
+  }
+
+  return { sourceStates, unreadableSources, hasReadableSource, resolvedAttributesFile };
 }
 
-function evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, candidatePaths) {
-  const rules = loadAttributesRules(repoReal, dotGit, candidatePaths);
+async function evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, candidatePaths, signal = null) {
+  const inspected = inspectAttributeSources(repoReal, dotGit, configInfo, candidatePaths);
   const rulesDetected = new Set();
   const affectedPaths = new Set();
   const unverifiedPaths = new Map(); // path -> rules array
+  const unverifiableAttrPaths = new Map(); // path -> unreadable source keys
   const perPathRules = [];
 
   const hasAutoCrlf = configInfo.autocrlf === 'true' || configInfo.autocrlf === 'input';
@@ -930,21 +931,63 @@ function evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, candidate
   if (configInfo.coreEol) rulesDetected.add(`core.eol=${configInfo.coreEol}`);
 
   for (const relPath of candidatePaths) {
-    const resolved = {};
-    for (const rule of rules) {
-      let scopedPath = relPath;
-      if (rule.baseDir) {
-        const prefix = rule.baseDir + '/';
-        if (!relPath.startsWith(prefix)) continue;
-        scopedPath = relPath.slice(prefix.length);
+    const matchedSources = inspected.unreadableSources
+      .filter((s) => s.baseDir === '' || relPath.startsWith(s.baseDir + '/'))
+      .map((s) => s.key);
+    if (matchedSources.length > 0) {
+      unverifiableAttrPaths.set(relPath, matchedSources);
+    }
+  }
+
+  const verifiablePaths = candidatePaths.filter((p) => !unverifiableAttrPaths.has(p));
+  const attrMapByPath = new Map();
+
+  if (verifiablePaths.length > 0 && inspected.hasReadableSource) {
+    const attrArgs = inspected.resolvedAttributesFile
+      ? ['-c', `core.attributesFile=${inspected.resolvedAttributesFile}`]
+      : [];
+    try {
+      const res = await runGitAsync(
+        repoReal,
+        [
+          ...attrArgs,
+          'check-attr',
+          '--stdin',
+          '-z',
+          'filter',
+          'working-tree-encoding',
+          'eol',
+          'text',
+          'ident',
+          '--',
+        ],
+        {
+          configInfo,
+          signal,
+          input: verifiablePaths.join('\0') + '\0',
+        },
+      );
+      const tokens = res.stdout.toString('utf8').split('\0');
+      for (let i = 0; i + 2 < tokens.length; i += 3) {
+        const rawPath = tokens[i];
+        const attrName = tokens[i + 1];
+        const rawValue = tokens[i + 2];
+        if (!rawPath || !attrName) continue;
+        if (rawValue === 'unspecified' || rawValue === 'unset') continue;
+        if (!attrMapByPath.has(rawPath)) attrMapByPath.set(rawPath, {});
+        attrMapByPath.get(rawPath)[attrName] = rawValue === 'set' ? true : rawValue;
       }
-      if (!rule.regex.test(scopedPath)) continue;
-      for (const [k, v] of Object.entries(rule.attrs)) {
-        if (v === null) delete resolved[k];
-        else resolved[k] = v;
+    } catch (err) {
+      if (err?.code === 'aborted') throw err;
+      for (const relPath of verifiablePaths) {
+        unverifiableAttrPaths.set(relPath, ['check_attr_error']);
       }
     }
+  }
 
+  for (const relPath of verifiablePaths) {
+    if (unverifiableAttrPaths.has(relPath)) continue;
+    const resolved = attrMapByPath.get(relPath) || {};
     const fileUnverifiedReasons = [];
     const fileRuleLabels = [];
     let fileAffected = hasAutoCrlf;
@@ -996,7 +1039,9 @@ function evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, candidate
     rulesDetected: [...rulesDetected].sort(),
     affectedPaths: [...affectedPaths].sort(),
     unverifiedPaths,
+    unverifiableAttrPaths,
     perPathRules,
+    attrSourceStates: inspected.sourceStates,
   };
 }
 
@@ -1011,6 +1056,10 @@ function buildConversionRulesDigest(configInfo, conv) {
       unverifiedEntries: conv?.unverifiedPaths
         ? [...conv.unverifiedPaths.entries()].sort(([a], [b]) => a.localeCompare(b))
         : [],
+      unverifiableAttrEntries: conv?.unverifiableAttrPaths
+        ? [...conv.unverifiableAttrPaths.entries()].sort(([a], [b]) => a.localeCompare(b))
+        : [],
+      attrSourceStates: conv?.attrSourceStates || [],
       perPathRules: conv?.perPathRules || [],
     }),
   );
@@ -1357,7 +1406,7 @@ function sha256Full(text) {
   return createHash('sha256').update(String(text)).digest('hex');
 }
 
-function computeSnapshotParts({
+async function computeSnapshotParts({
   repoReal,
   dotGit,
   configInfo,
@@ -1374,6 +1423,7 @@ function computeSnapshotParts({
   direct,
   fileModeTracked,
   objectFormat,
+  signal = null,
   testHooks,
 }) {
   const headDigest = sha256Full(
@@ -1450,11 +1500,12 @@ function computeSnapshotParts({
         if (inDir(p, dir)) candidateAttrPaths.add(p);
       }
     }
-    conv = evaluateConversionRulesForPaths(
+    conv = await evaluateConversionRulesForPaths(
       repoReal,
       dotGit,
       configInfo || { autocrlf: '', coreEol: '', fileModeTracked },
       [...candidateAttrPaths].sort(),
+      signal,
     );
     parts.conversion_rules = buildConversionRulesDigest(
       configInfo || { autocrlf: '', coreEol: '', fileModeTracked },
@@ -1642,7 +1693,7 @@ export async function loadLocalGitReview(entry, opts = {}) {
       testHooks,
     });
 
-    const snap = computeSnapshotParts({
+    const snap = await computeSnapshotParts({
       repoReal,
       dotGit,
       configInfo,
@@ -1659,6 +1710,7 @@ export async function loadLocalGitReview(entry, opts = {}) {
       direct,
       fileModeTracked: configInfo.fileModeTracked,
       objectFormat,
+      signal,
       testHooks,
     });
 
@@ -1859,7 +1911,8 @@ export async function loadLocalGitReview(entry, opts = {}) {
   } else {
     // Working-tree modes: 'unstaged' (Index -> Working) or 'working' (HEAD -> Working).
     const isWorkingMode = scopeMode === 'working';
-    const conv = t1.conv || evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, []);
+    const conv =
+      t1.conv || (await evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, [], signal));
     rawByteComparison = {
       active: conv.active,
       rulesDetected: conv.rulesDetected,
@@ -1906,6 +1959,16 @@ export async function loadLocalGitReview(entry, opts = {}) {
       const workEntry = isUntracked
         ? readWorkingTreeEntry(repoReal, p, { objectFormat, fileModeTracked: configInfo.fileModeTracked, testHooks })
         : t1.layers.workEntries.get(p);
+
+      // Attribute sources that cannot be inspected safely fail closed and lock ready.
+      if (conv.unverifiableAttrPaths?.has(p)) {
+        pushUniqueUnverified({
+          path: displayPath,
+          reason: 'attributes_unverifiable',
+          sources: conv.unverifiableAttrPaths.get(p),
+        });
+        continue;
+      }
 
       // Content conversion filter/encoding cannot be verified without running repo filters.
       if (conv.unverifiedPaths.has(p) && workEntry?.kind !== 'missing') {
@@ -2269,7 +2332,7 @@ export async function checkLocalGitSnapshot(entry, opts = {}) {
     fileModeTracked: configInfo.fileModeTracked,
     testHooks,
   });
-  const snap = computeSnapshotParts({
+  const snap = await computeSnapshotParts({
     repoReal,
     dotGit,
     configInfo,
@@ -2286,6 +2349,7 @@ export async function checkLocalGitSnapshot(entry, opts = {}) {
     direct,
     fileModeTracked: configInfo.fileModeTracked,
     objectFormat,
+    signal,
     testHooks,
   });
 

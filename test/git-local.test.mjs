@@ -1001,3 +1001,167 @@ test('AC-3: detects conversion rule drift via .git/info/attributes and untracked
   assert.equal(rC.review.notes[0].text, 'Keep this reviewer note!');
   assert.equal(canApprove(loadedC, rC.rows, rC.review), false);
 });
+
+test('AC-3: git check-attr handles quoted paths with spaces, [attr] macros, and fail-closed unreadable/oversized/symlinked attribute sources without running filters', async (t) => {
+  const root = makeTempDir('difffox-attr-adv-');
+  const repoDir = join(root, 'repo');
+  const infoAttrPath = join(repoDir, '.git/info/attributes');
+  const rootAttrPath = join(repoDir, '.gitattributes');
+  const outsideCanary = join(root, 'outside-attr.txt');
+  const marker = join(root, 'filter-ran.txt');
+  t.after(() => {
+    try {
+      chmodSync(infoAttrPath, 0o644);
+    } catch {}
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  writeFileSync(outsideCanary, '*.ts filter=trap\nCANARY_ATTR_SECRET\n');
+  mkdirSync(join(repoDir, 'src'), { recursive: true });
+  const git = initRepo(repoDir);
+  writeFileSync(join(repoDir, 'src/my file.ts'), 'export function price() { return 10; }\n');
+  commitAll(git, 'base');
+
+  git('config', 'filter.trap.clean', `sh -c "echo RAN > '${marker}'; cat"`);
+  git('config', 'filter.trap.process', `sh -c "echo RAN > '${marker}'; cat"`);
+  git('config', 'filter.trap.required', 'true');
+  writeFileSync(join(repoDir, 'src/my file.ts'), 'export function price() { return 20; }\n');
+  mkdirSync(join(repoDir, '.git/info'), { recursive: true });
+
+  const bridge = await startBridge({ repos: [repoDir] });
+  t.after(bridge.close);
+  const st = await fetchLocalGitStatus(bridge.clientOpts());
+  const repoId = st.repos[0].repoId;
+
+  const assertPostOpenDriftLocks = async (label, mutateFn) => {
+    if (existsSync(rootAttrPath)) rmSync(rootAttrPath, { force: true });
+    if (existsSync(infoAttrPath)) {
+      try {
+        chmodSync(infoAttrPath, 0o644);
+      } catch {}
+      rmSync(infoAttrPath, { force: true });
+    }
+    const readyModel = (await loadLocalGitSession({ repoId, scopeMode: 'working' }, bridge.clientOpts())).model;
+    const { rows, review } = makeReadyReview(readyModel, '[REQ-01] Price [price]');
+    assert.equal(canApprove(readyModel, rows, review), true, `${label}: expected ready before drift`);
+
+    mutateFn();
+    const check = await verifyLocalGitSessionFreshness(readyModel, review, bridge.clientOpts());
+    assert.equal(check.verified, false, `${label}: expected check.verified === false`);
+    assert.equal(check.status, 'source_changed', `${label}: expected source_changed`);
+    assert.ok(check.changedParts.includes('conversion_rules'), `${label}: expected conversion_rules in ${check.changedParts}`);
+    assert.equal(review.confirm, false, `${label}: confirm must reset to false`);
+    assert.equal(review.notes[0].text, 'Keep this reviewer note!', `${label}: note must be preserved`);
+    assert.equal(canApprove(readyModel, rows, review), false, `${label}: ready must be locked`);
+    const md = markdown(readyModel, rows, review, 'approve', '', findings(readyModel, { lang: 'en' }), { lang: 'en' });
+    assert.match(md, /## Comment/);
+    assert.match(md, /source\\?_changed/);
+    assert.match(md, /conversion\\?_rules/);
+    const json = portable(readyModel, review, assess(readyModel, rows, review), true);
+    assert.equal(json.metadata.localGit.exportedFreshness.status, 'source_changed');
+    assert.equal(json.session.decisions.localGitFreshness.status, 'source_changed');
+    assert.equal(existsSync(marker), false, `${label}: filter trap must NEVER execute`);
+  };
+
+  // 1. Quoted path with spaces (before open & after open).
+  writeFileSync(rootAttrPath, '"src/my file.ts" filter=trap\n');
+  const quotedBefore = (await loadLocalGitSession({ repoId, scopeMode: 'working' }, bridge.clientOpts())).model;
+  assert.ok(
+    quotedBefore.metadata.localGit.coverage.unverified.some(
+      (u) => u.path === 'src/my file.ts' && u.reason === 'content_conversion_unverified_raw_bytes',
+    ),
+  );
+  assert.ok(quotedBefore.metadata.localGit.rawByteComparison.rulesDetected.includes('filter=trap'));
+  assert.equal(isLocalGitScopeIncomplete(quotedBefore), true);
+  assert.equal(canApprove(quotedBefore, ...Object.values(makeReadyReview(quotedBefore))), false);
+  const quotedMd = markdown(quotedBefore, ...Object.values(makeReadyReview(quotedBefore)), 'approve', '', [], { lang: 'en' });
+  assert.match(quotedMd, /## Comment/);
+  assert.match(quotedMd, /RAW-BYTE COMPARISON/);
+  const quotedJson = portable(quotedBefore, makeReadyReview(quotedBefore).review, assess(quotedBefore, ...Object.values(makeReadyReview(quotedBefore))), true);
+  assert.equal(quotedJson.metadata.localGit.incompleteScope, true);
+  assert.equal(existsSync(marker), false);
+
+  await assertPostOpenDriftLocks('quoted-path-after-open', () => {
+    writeFileSync(infoAttrPath, '"src/my file.ts" filter=trap\n');
+  });
+
+  // 2. [attr] macro containing filter=trap eol=lf (before open & after open).
+  rmSync(infoAttrPath, { force: true });
+  writeFileSync(rootAttrPath, '[attr]myconv filter=trap eol=lf\n*.ts myconv\n');
+  const macroBefore = (await loadLocalGitSession({ repoId, scopeMode: 'working' }, bridge.clientOpts())).model;
+  assert.ok(
+    macroBefore.metadata.localGit.coverage.unverified.some(
+      (u) => u.path === 'src/my file.ts' && u.reason === 'content_conversion_unverified_raw_bytes',
+    ),
+  );
+  assert.ok(macroBefore.metadata.localGit.rawByteComparison.rulesDetected.includes('filter=trap'));
+  assert.ok(macroBefore.metadata.localGit.rawByteComparison.rulesDetected.includes('eol=lf'));
+  assert.equal(canApprove(macroBefore, ...Object.values(makeReadyReview(macroBefore))), false);
+  const macroMd = markdown(macroBefore, ...Object.values(makeReadyReview(macroBefore)), 'approve', '', [], { lang: 'en' });
+  assert.match(macroMd, /## Comment/);
+  assert.match(macroMd, /filter=trap/);
+  assert.equal(existsSync(marker), false);
+
+  await assertPostOpenDriftLocks('macro-after-open', () => {
+    writeFileSync(infoAttrPath, '[attr]myconv filter=trap\n*.ts myconv\n');
+  });
+
+  // 3a. Oversized .git/info/attributes (> 128 KiB) fails closed before & after open.
+  rmSync(rootAttrPath, { force: true });
+  writeFileSync(infoAttrPath, '# ' + 'x'.repeat(130 * 1024) + '\n');
+  const bigBefore = (await loadLocalGitSession({ repoId, scopeMode: 'working' }, bridge.clientOpts())).model;
+  assert.ok(
+    bigBefore.metadata.localGit.coverage.unverified.some(
+      (u) => u.path === 'src/my file.ts' && u.reason === 'attributes_unverifiable',
+    ),
+  );
+  assert.equal(isLocalGitScopeIncomplete(bigBefore), true);
+  assert.equal(canApprove(bigBefore, ...Object.values(makeReadyReview(bigBefore))), false);
+  const bigMd = markdown(bigBefore, ...Object.values(makeReadyReview(bigBefore)), 'approve', '', [], { lang: 'en' });
+  assert.match(bigMd, /## Comment/);
+  assert.match(bigMd, /unreadable, oversized, or symlinked/);
+  const bigJson = portable(bigBefore, makeReadyReview(bigBefore).review, assess(bigBefore, ...Object.values(makeReadyReview(bigBefore))), true);
+  assert.equal(bigJson.metadata.localGit.incompleteScope, true);
+
+  await assertPostOpenDriftLocks('oversized-attr-after-open', () => {
+    writeFileSync(infoAttrPath, '# ' + 'y'.repeat(130 * 1024) + '\n');
+  });
+
+  // 3b. Symlinked .gitattributes pointing outside repo fails closed and never leaks canary.
+  rmSync(infoAttrPath, { force: true });
+  symlinkSync(outsideCanary, rootAttrPath);
+  const symBefore = (await loadLocalGitSession({ repoId, scopeMode: 'working' }, bridge.clientOpts())).model;
+  assert.equal(JSON.stringify(symBefore).includes('CANARY_ATTR_SECRET'), false);
+  assert.ok(
+    symBefore.metadata.localGit.coverage.unverified.some(
+      (u) => u.path === 'src/my file.ts' && u.reason === 'attributes_unverifiable',
+    ),
+  );
+  assert.equal(canApprove(symBefore, ...Object.values(makeReadyReview(symBefore))), false);
+
+  await assertPostOpenDriftLocks('symlink-attr-after-open', () => {
+    symlinkSync(outsideCanary, rootAttrPath);
+  });
+  rmSync(rootAttrPath, { force: true });
+
+  // 3c. Unreadable chmod 0o000 .git/info/attributes (POSIX non-root) fails closed before & after open.
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    writeFileSync(infoAttrPath, '*.ts filter=trap\n');
+    chmodSync(infoAttrPath, 0o000);
+    const permBefore = (await loadLocalGitSession({ repoId, scopeMode: 'working' }, bridge.clientOpts())).model;
+    assert.ok(
+      permBefore.metadata.localGit.coverage.unverified.some(
+        (u) => u.path === 'src/my file.ts' && u.reason === 'attributes_unverifiable',
+      ),
+    );
+    assert.equal(canApprove(permBefore, ...Object.values(makeReadyReview(permBefore))), false);
+    chmodSync(infoAttrPath, 0o644);
+
+    await assertPostOpenDriftLocks('chmod0-attr-after-open', () => {
+      writeFileSync(infoAttrPath, '*.ts filter=trap\n');
+      chmodSync(infoAttrPath, 0o000);
+    });
+    chmodSync(infoAttrPath, 0o644);
+  }
+  assert.equal(existsSync(marker), false, 'filter trap must NEVER execute in any attribute edge case');
+});
