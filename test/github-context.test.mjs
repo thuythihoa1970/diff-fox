@@ -8,6 +8,7 @@ import {
   MAX_LINKED_ISSUES,
   attachCodeLinksToContext,
   buildGitHubContext,
+  captureConflictScope,
   detectRequirementConflicts,
   extractLinkedIssueRefs,
   extractRequirementsWithProvenance,
@@ -16,6 +17,7 @@ import {
   getConflictDecisionOptions,
   reconcileConflictDecisions,
   recordConflictDecision,
+  recordConflictNote,
   sanitizeUntrustedText,
   stripRequirementPrefixes,
 } from '../src/github-context.mjs';
@@ -852,4 +854,222 @@ test('Review Round 2 Fix 2: long conflict note (2,001 chars + sentinel) survives
   assert.equal(reimported.review.conflictNotes[conflict.key], editedNote);
   assert.equal(reimported.review.conflictDecisions[conflict.key].note, editedNote);
   assert.equal(reconcileConflictDecisions(reimported.model, reimported.review).entries[0].note, editedNote);
+});
+
+test('Review Round 3: revoked conflict notes stay omitted across Markdown EN/VI (draft & decided), 2b/2c same-SHA reloads, and fail-closed legacy records', async () => {
+  const mem = new Map();
+  const store = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+  const escMd = (s) => s.replace(/_/g, '\\_');
+
+  const makeTwoFileFetcher = ({ prBody, issue70 = jsonResponse({ title: 'Flag policy', body: '- secretDiscountFlag default must stay false\n- publicBetaFlag default must stay false', state: 'open' }), issue71 = null } = {}) =>
+    makeMockFetcher((url) => {
+      if (url.endsWith('/repos/org-a/app/pulls/501')) {
+        return jsonResponse({
+          title: 'Flags and pricing',
+          body: prBody,
+          changed_files: 2,
+          base: { sha: BASE_TIP_SHA, ref: 'main', repo: { full_name: 'org-a/app', owner: { login: 'org-a' } } },
+          head: { sha: HEAD_SHA, ref: 'feat/flags', repo: { full_name: 'org-a/app', owner: { login: 'org-a' } } },
+        });
+      }
+      if (url.includes('/compare/')) return jsonResponse({ merge_base_commit: { sha: MERGE_BASE_SHA }, behind_by: 0 });
+      if (url.includes('/pulls/501/files')) {
+        return jsonResponse([
+          { filename: 'src/secret-pricing.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@' },
+          { filename: 'src/public-flags.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@' },
+        ]);
+      }
+      if (url.endsWith('/src/secret-pricing.ts')) {
+        return rawResponse(
+          url.includes(`/${MERGE_BASE_SHA}/`)
+            ? 'export const secretDiscountFlag = false;\n'
+            : 'export const secretDiscountFlag = true;\n',
+        );
+      }
+      if (url.endsWith('/src/public-flags.ts')) {
+        return rawResponse(
+          url.includes(`/${MERGE_BASE_SHA}/`)
+            ? 'export const publicBetaFlag = false;\n'
+            : 'export const publicBetaFlag = true;\n',
+        );
+      }
+      if (url.endsWith('/issues/70')) return issue70;
+      if (url.endsWith('/issues/71') && issue71) return issue71;
+      if (url.includes('/check-runs')) {
+        return jsonResponse({
+          total_count: 1,
+          check_runs: [{ id: 1, name: 'unit', head_sha: HEAD_SHA, status: 'completed', conclusion: 'success', app: { id: 15368, slug: 'github-actions' }, check_suite: { id: 1 } }],
+        });
+      }
+      if (url.includes('/status?')) {
+        return jsonResponse({ sha: HEAD_SHA, repository: { full_name: 'org-a/app' }, total_count: 0, statuses: [] });
+      }
+      throw new Error('Unexpected URL: ' + url);
+    });
+
+  const basePrBody = 'Closes #70\n- Enable secretDiscountFlag = true\n- Enable publicBetaFlag = true';
+  const { model: model0 } = await loadPublicGitHubPr('https://github.com/org-a/app/pull/501', {
+    fetcher: makeTwoFileFetcher({ prBody: basePrBody }),
+  });
+  const secretConflict = model0.metadata.github.context.conflicts.find((c) => c.subject === 'secretdiscountflag');
+  const publicConflict = model0.metadata.github.context.conflicts.find((c) => c.subject === 'publicbetaflag');
+  assert.ok(secretConflict && publicConflict);
+
+  const fileRevokedScope = { excludedPaths: ['src/secret-pricing.ts'], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] };
+  const spanRevokedScope = {
+    excludedPaths: [],
+    revokedPaths: [],
+    revokedSnippetIds: [],
+    revokedSpans: [{ path: 'src/secret-pricing.ts', startLine: 1, endLine: 2 }],
+  };
+
+  // (1) Active conflicts: Markdown EN & VI must omit revoked file & revoked span notes for BOTH draft and decided entries.
+  const canaryDraftFile = 'CANARY_R3_DRAFT_FILE';
+  const canaryDecidedFile = 'CANARY_R3_DECIDED_FILE';
+  const canaryDraftSpan = 'CANARY_R3_DRAFT_SPAN';
+  const canaryDecidedSpan = 'CANARY_R3_DECIDED_SPAN';
+  const canaryPublicKeep = 'CANARY_R3_PUBLIC_KEEP';
+
+  for (const [label, scope, draftCanary, decidedCanary] of [
+    ['file', fileRevokedScope, canaryDraftFile, canaryDecidedFile],
+    ['span', spanRevokedScope, canaryDraftSpan, canaryDecidedSpan],
+  ]) {
+    // Draft-only
+    const { rows: rowsD, review: revDraft } = makeReadyReview(model0);
+    revDraft.conflictNoteScopes = {};
+    revDraft.revokedScope = scope;
+    recordConflictNote(revDraft, secretConflict, draftCanary);
+    recordConflictNote(revDraft, publicConflict, canaryPublicKeep);
+    const mdDraftEn = markdown(model0, rowsD, { ...revDraft, shareNotes: true }, 'comment', '', findings(model0, { lang: 'en' }), { lang: 'en' });
+    const mdDraftVi = markdown(model0, rowsD, { ...revDraft, shareNotes: true }, 'comment', '', findings(model0, { lang: 'vi' }), { lang: 'vi' });
+    assert.equal(mdDraftEn.includes(escMd(draftCanary)), false, `Draft ${label} canary leaked in EN Markdown`);
+    assert.equal(mdDraftVi.includes(escMd(draftCanary)), false, `Draft ${label} canary leaked in VI Markdown`);
+    assert.equal(mdDraftEn.includes(escMd(canaryPublicKeep)), true, `Public draft note missing in EN Markdown (${label})`);
+    assert.equal(mdDraftVi.includes(escMd(canaryPublicKeep)), true, `Public draft note missing in VI Markdown (${label})`);
+
+    // Decided
+    const { rows: rowsC, review: revDecided } = makeReadyReview(model0);
+    revDecided.conflictNoteScopes = {};
+    revDecided.revokedScope = scope;
+    revDecided.conflictDecisions[secretConflict.key] = recordConflictDecision(model0, secretConflict, 'follow_source', decidedCanary, { chosenRef: 'org-a/app#70' });
+    revDecided.conflictDecisions[publicConflict.key] = recordConflictDecision(model0, publicConflict, 'follow_source', canaryPublicKeep, { chosenRef: 'org-a/app#70' });
+    recordConflictNote(revDecided, secretConflict, decidedCanary);
+    recordConflictNote(revDecided, publicConflict, canaryPublicKeep);
+    const mdDecEn = markdown(model0, rowsC, { ...revDecided, shareNotes: true }, 'approve', '', findings(model0, { lang: 'en' }), { lang: 'en' });
+    const mdDecVi = markdown(model0, rowsC, { ...revDecided, shareNotes: true }, 'approve', '', findings(model0, { lang: 'vi' }), { lang: 'vi' });
+    assert.equal(mdDecEn.includes(escMd(decidedCanary)), false, `Decided ${label} canary leaked in EN Markdown`);
+    assert.equal(mdDecVi.includes(escMd(decidedCanary)), false, `Decided ${label} canary leaked in VI Markdown`);
+    assert.equal(mdDecEn.includes(escMd(canaryPublicKeep)), true, `Public decided note missing in EN Markdown (${label})`);
+    assert.equal(mdDecVi.includes(escMd(canaryPublicKeep)), true, `Public decided note missing in VI Markdown (${label})`);
+  }
+
+  // (2) Combined revocation + 2b (PR changes link #70 -> #71) and 2c (Issue #70 returns 404) on same HEAD.
+  const keys0 = sessionKeys(model0);
+  const { review: savedDecided } = makeReadyReview(model0);
+  savedDecided.conflictNoteScopes = {};
+  savedDecided.revokedScope = fileRevokedScope;
+  savedDecided.conflictDecisions[secretConflict.key] = recordConflictDecision(model0, secretConflict, 'follow_source', canaryDecidedFile, { chosenRef: 'org-a/app#70' });
+  savedDecided.conflictDecisions[publicConflict.key] = recordConflictDecision(model0, publicConflict, 'follow_source', canaryPublicKeep, { chosenRef: 'org-a/app#70' });
+  recordConflictNote(savedDecided, secretConflict, canaryDecidedFile);
+  recordConflictNote(savedDecided, publicConflict, canaryPublicKeep);
+  assert.deepEqual(savedDecided.conflictNoteScopes[secretConflict.key], captureConflictScope(secretConflict));
+  assert.equal(savedDecided.conflictDecisions[secretConflict.key].location, secretConflict.location);
+  store.setItem(keys0.active, JSON.stringify(savedDecided));
+
+  const res2b = await loadPublicGitHubPr('https://github.com/org-a/app/pull/501', {
+    fetcher: makeTwoFileFetcher({
+      prBody: 'Closes #71\n- Enable secretDiscountFlag = true\n- Enable publicBetaFlag = true',
+      issue71: jsonResponse({ title: 'Replacement policy', body: '- All new flags enabled', state: 'open' }),
+    }),
+  });
+  const res2c = await loadPublicGitHubPr('https://github.com/org-a/app/pull/501', {
+    fetcher: makeTwoFileFetcher({
+      prBody: basePrBody,
+      issue70: jsonResponse({}, { status: 404 }),
+    }),
+  });
+
+  for (const [caseName, modelReload] of [
+    ['2b link changed', res2b.model],
+    ['2c Issue 404', res2c.model],
+  ]) {
+    assert.equal(modelReload.metadata.github.context.conflicts.some((c) => c.key === secretConflict.key), false, `${caseName} should drop active secret conflict`);
+    const revReload = localReview(modelReload, { notes: [], conflictDecisions: {}, conflictNotes: {}, conflictNoteScopes: {} }, store, sessionKeys(modelReload));
+    // Local review preserves reviewer's notes.
+    assert.equal(revReload.conflictDecisions[secretConflict.key].note, canaryDecidedFile);
+    assert.equal(revReload.conflictNotes[secretConflict.key], canaryDecidedFile);
+
+    const rowsR = checklist(modelReload, modelReload.metadata.task || '');
+    const mdEn = markdown(modelReload, rowsR, { ...revReload, shareNotes: true }, 'approve', '', findings(modelReload, { lang: 'en' }), { lang: 'en' });
+    const mdVi = markdown(modelReload, rowsR, { ...revReload, shareNotes: true }, 'approve', '', findings(modelReload, { lang: 'vi' }), { lang: 'vi' });
+    assert.equal(mdEn.includes(escMd(canaryDecidedFile)), false, `${caseName}: revoked decided canary leaked in EN Markdown`);
+    assert.equal(mdVi.includes(escMd(canaryDecidedFile)), false, `${caseName}: revoked decided canary leaked in VI Markdown`);
+    assert.equal(mdEn.includes(escMd(canaryPublicKeep)), true, `${caseName}: public note missing in EN Markdown`);
+    assert.equal(mdVi.includes(escMd(canaryPublicKeep)), true, `${caseName}: public note missing in VI Markdown`);
+
+    const exp = portable(modelReload, revReload, assess(modelReload, rowsR, revReload), true);
+    assert.equal(JSON.stringify(exp).includes(canaryDecidedFile), false, `${caseName}: revoked decided canary leaked in JSON export`);
+    assert.equal(JSON.stringify(exp).includes(canaryPublicKeep), true, `${caseName}: public note missing in JSON export`);
+    const imp = importSession(exp);
+    assert.equal(JSON.stringify(imp.review).includes(canaryDecidedFile), false, `${caseName}: revoked decided canary leaked after re-import`);
+    assert.equal(imp.review.conflictDecisions[publicConflict.key].note, canaryPublicKeep);
+    assert.equal(imp.review.conflictNotes[publicConflict.key], canaryPublicKeep);
+  }
+
+  // (2b/2c draft-only): note typed before choosing decision, conflict disappears on reload.
+  const { review: savedDraft } = makeReadyReview(model0);
+  savedDraft.conflictNoteScopes = {};
+  savedDraft.revokedScope = fileRevokedScope;
+  recordConflictNote(savedDraft, secretConflict, canaryDraftFile);
+  recordConflictNote(savedDraft, publicConflict, canaryPublicKeep);
+  store.setItem(keys0.active, JSON.stringify(savedDraft));
+  for (const [caseName, modelReload] of [
+    ['2b draft-only', res2b.model],
+    ['2c draft-only', res2c.model],
+  ]) {
+    const revReload = localReview(modelReload, { notes: [], conflictDecisions: {}, conflictNotes: {}, conflictNoteScopes: {} }, store, sessionKeys(modelReload));
+    assert.equal(revReload.conflictNotes[secretConflict.key], canaryDraftFile);
+    const rowsR = checklist(modelReload, modelReload.metadata.task || '');
+    const exp = portable(modelReload, revReload, assess(modelReload, rowsR, revReload), true);
+    assert.equal(JSON.stringify(exp).includes(canaryDraftFile), false, `${caseName}: revoked draft canary leaked in JSON export`);
+    assert.equal(JSON.stringify(exp).includes(canaryPublicKeep), true, `${caseName}: public draft note missing in JSON export`);
+    const imp = importSession(exp);
+    assert.equal(JSON.stringify(imp.review).includes(canaryDraftFile), false, `${caseName}: revoked draft canary leaked after re-import`);
+    assert.equal(imp.review.conflictNotes[publicConflict.key], canaryPublicKeep);
+  }
+
+  // (3) Fail-closed legacy record: no location / matchedNodeIds on decision or draft note, conflict vanished on 2c reload while revocation is active.
+  const canaryLegacyDecided = 'CANARY_R3_LEGACY_DECIDED';
+  const canaryLegacyDraft = 'CANARY_R3_LEGACY_DRAFT';
+  const legacyReview = makeReadyReview(model0).review;
+  legacyReview.revokedScope = fileRevokedScope;
+  const legacyDecision = recordConflictDecision(model0, secretConflict, 'follow_source', canaryLegacyDecided, { chosenRef: 'org-a/app#70' });
+  delete legacyDecision.location;
+  delete legacyDecision.matchedNodeIds;
+  legacyReview.conflictDecisions = { [secretConflict.key]: legacyDecision };
+  legacyReview.conflictNotes = { [secretConflict.key]: canaryLegacyDraft };
+  legacyReview.conflictNoteScopes = {};
+  store.setItem(keys0.active, JSON.stringify(legacyReview));
+
+  const revLegacy = localReview(res2c.model, { notes: [], conflictDecisions: {}, conflictNotes: {}, conflictNoteScopes: {} }, store, sessionKeys(res2c.model));
+  // Local review retains legacy notes.
+  assert.equal(revLegacy.conflictDecisions[secretConflict.key].note, canaryLegacyDecided);
+  assert.equal(revLegacy.conflictNotes[secretConflict.key], canaryLegacyDraft);
+
+  const rowsLegacy = checklist(res2c.model, res2c.model.metadata.task || '');
+  const mdLegacyEn = markdown(res2c.model, rowsLegacy, { ...revLegacy, shareNotes: true }, 'approve', '', findings(res2c.model, { lang: 'en' }), { lang: 'en' });
+  const mdLegacyVi = markdown(res2c.model, rowsLegacy, { ...revLegacy, shareNotes: true }, 'approve', '', findings(res2c.model, { lang: 'vi' }), { lang: 'vi' });
+  assert.equal(mdLegacyEn.includes(escMd(canaryLegacyDecided)), false, 'Legacy un-scoped note must be omitted in EN Markdown when revocation is active');
+  assert.equal(mdLegacyVi.includes(escMd(canaryLegacyDecided)), false, 'Legacy un-scoped note must be omitted in VI Markdown when revocation is active');
+
+  const expLegacy = portable(res2c.model, revLegacy, assess(res2c.model, rowsLegacy, revLegacy), true);
+  assert.equal(JSON.stringify(expLegacy).includes(canaryLegacyDecided), false, 'Legacy decided canary leaked in JSON export');
+  assert.equal(JSON.stringify(expLegacy).includes(canaryLegacyDraft), false, 'Legacy draft canary leaked in JSON export');
+  assert.ok(expLegacy.session.redactions.some((r) => r.kind === 'note' && r.reason === 'revoked_scope'));
+  const impLegacy = importSession(expLegacy);
+  assert.equal(JSON.stringify(impLegacy.review).includes(canaryLegacyDecided), false, 'Legacy decided canary leaked after re-import');
+  assert.equal(JSON.stringify(impLegacy.review).includes(canaryLegacyDraft), false, 'Legacy draft canary leaked after re-import');
 });

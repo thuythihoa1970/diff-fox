@@ -3,6 +3,7 @@ import { classifyPacketOutcomeState } from './ai.mjs';
 import { revisionOf, requirements } from './evidence.mjs';
 import { formatConflictSourceLabel } from './github-context.mjs';
 import { formatGitHubScopeLine, formatLocationLabel, isGitHubScopeIncomplete, t } from './i18n.mjs';
+import { collectEffectiveRevokedScope, isConflictInRevokedScope } from './session.mjs';
 
 export const locationOf = (node) =>
   node.path + ':' + (node.current || node.old).line + (node.current ? '' : ' (trước PR)');
@@ -252,6 +253,7 @@ export function markdown(model, rows, review, decision, summary = '', signals, {
         );
       }
       if (advice.conflictAudit?.entries?.length) {
+        const effectiveScope = collectEffectiveRevokedScope(review);
         out.push('', '#### ' + t(lang, 'md.conflictsTitle'), '');
         for (const entry of advice.conflictAudit.entries) {
           const statusLabel = t(lang, `conflict.status.${entry.status}`);
@@ -282,7 +284,11 @@ export function markdown(model, rows, review, decision, summary = '', signals, {
           if (right) {
             out.push('  - ' + clean(formatConflictSourceLabel(right)) + ': "' + clean(right.quote) + '"');
           }
-          if (review.shareNotes && entry.note?.trim()) {
+          if (
+            review.shareNotes &&
+            entry.note?.trim() &&
+            !isConflictInRevokedScope(entry.key, model, review, effectiveScope)
+          ) {
             out.push('  - ' + t(lang, 'md.reviewer') + ' · ' + clean(entry.note));
           }
         }

@@ -1338,6 +1338,39 @@ function resolveChosenSideForDecision(decision, chosenRef, left, right) {
   return { ok: false, reason: 'invalid_decision' };
 }
 
+export function captureConflictScope(conflict) {
+  return {
+    location: typeof conflict?.location === 'string' ? conflict.location : '',
+    matchedNodeIds: Array.isArray(conflict?.matchedNodeIds)
+      ? [...new Set(conflict.matchedNodeIds.filter((id) => typeof id === 'string' && id.trim()))]
+      : [],
+  };
+}
+
+export function recordConflictNote(review, conflict, noteText, fallbackKey = '') {
+  const key = conflict?.key || fallbackKey;
+  if (!review || !key) return '';
+  const value = String(noteText ?? '');
+  review.conflictNotes ??= {};
+  review.conflictNotes[key] = value;
+  if (conflict) {
+    const scope = captureConflictScope(conflict);
+    review.conflictNoteScopes ??= {};
+    review.conflictNoteScopes[key] = scope;
+    if (review.conflictDecisions?.[key]) {
+      const saved = review.conflictDecisions[key];
+      saved.note = value;
+      if (!saved.location && scope.location) saved.location = scope.location;
+      if ((!Array.isArray(saved.matchedNodeIds) || saved.matchedNodeIds.length === 0) && scope.matchedNodeIds.length > 0) {
+        saved.matchedNodeIds = [...scope.matchedNodeIds];
+      }
+    }
+  } else if (review.conflictDecisions?.[key]) {
+    review.conflictDecisions[key].note = value;
+  }
+  return value;
+}
+
 export function recordConflictDecision(model, conflict, decision, note = '', { chosenRef = null } = {}) {
   if (!VALID_CONFLICT_DECISIONS.includes(decision)) {
     throw new Error(`Invalid conflict decision: ${decision}`);
@@ -1368,6 +1401,7 @@ export function recordConflictDecision(model, conflict, decision, note = '', { c
     throw new Error(`Invalid conflict decision source (${check.reason})`);
   }
   const chosenSide = check.chosenSide;
+  const scope = captureConflictScope(conflict);
   return {
     key: conflict.key,
     id: conflict.id,
@@ -1378,6 +1412,8 @@ export function recordConflictDecision(model, conflict, decision, note = '', { c
     chosenRef: chosenSide?.ref ?? null,
     chosenDisplayRef: chosenSide ? formatConflictSourceLabel(chosenSide) : '',
     note: String(note ?? ''),
+    location: scope.location,
+    matchedNodeIds: scope.matchedNodeIds,
     left,
     right,
     binding: buildConflictDecisionBinding(model, conflict.subject, left, right),

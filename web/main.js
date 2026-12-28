@@ -28,10 +28,12 @@ import {
   parseGitHubPrUrl,
 } from '../src/github-pr.mjs';
 import {
+  captureConflictScope,
   formatConflictSourceLabel,
   getConflictDecisionOptions,
   reconcileConflictDecisions,
   recordConflictDecision,
+  recordConflictNote,
 } from '../src/github-context.mjs';
 import { formatLocationLabel, loadLocale, safeGetStorage, saveLocale, t } from '../src/i18n.mjs';
 import { esc as h, $, ico, btn, ib, basename, getStates, logo } from './ui.js';
@@ -159,6 +161,7 @@ function newReview() {
     confirm: false,
     conflictDecisions: {},
     conflictNotes: {},
+    conflictNoteScopes: {},
     revokedScope: { excludedPaths: [], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
     importMeta: null,
   };
@@ -856,11 +859,8 @@ function side() {
     ta.oninput = (e) => {
       const ck = e.target.dataset.conflictKey;
       if (!ck) return;
-      review.conflictNotes ??= {};
-      review.conflictNotes[ck] = e.target.value;
-      if (review.conflictDecisions?.[ck]) {
-        review.conflictDecisions[ck].note = e.target.value;
-      }
+      const conflict = (meta?.github?.context?.conflicts || []).find((c) => c.key === ck) || null;
+      recordConflictNote(review, conflict, e.target.value, ck);
       save();
     };
   }
@@ -2107,12 +2107,14 @@ document.addEventListener('click', async (e) => {
       if (!conflict) break;
       review.conflictDecisions ??= {};
       review.conflictNotes ??= {};
+      review.conflictNoteScopes ??= {};
       const existingNote = review.conflictNotes[ck] ?? review.conflictDecisions[ck]?.note ?? '';
       try {
         review.conflictDecisions[ck] = recordConflictDecision(model, conflict, val, existingNote, {
           chosenRef: b.dataset.chosenRef || null,
         });
         review.conflictNotes[ck] = existingNote;
+        review.conflictNoteScopes[ck] = captureConflictScope(conflict);
       } catch (err) {
         message(err?.message || 'Invalid conflict decision');
         break;
@@ -2127,9 +2129,10 @@ document.addEventListener('click', async (e) => {
     }
     case 'conflict-ack-obsolete': {
       const ck = b.dataset.conflictKey;
-      if (ck && (review.conflictDecisions?.[ck] || review.conflictNotes?.[ck])) {
+      if (ck && (review.conflictDecisions?.[ck] || review.conflictNotes?.[ck] || review.conflictNoteScopes?.[ck])) {
         if (review.conflictDecisions) delete review.conflictDecisions[ck];
         if (review.conflictNotes) delete review.conflictNotes[ck];
+        if (review.conflictNoteScopes) delete review.conflictNoteScopes[ck];
         review.confirm = false;
         save();
         side();

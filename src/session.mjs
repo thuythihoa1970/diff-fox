@@ -583,6 +583,98 @@ function isFindingInRevokedScope(fid, item, scope) {
   return false;
 }
 
+function hasConcreteConflictScope(record) {
+  if (!isPlainObject(record)) return false;
+  if (typeof record.location === 'string' && record.location.trim()) return true;
+  if (
+    Array.isArray(record.matchedNodeIds) &&
+    record.matchedNodeIds.some((id) => typeof id === 'string' && id.trim())
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isConflictScopeRecordRevoked(record, scope, lookup) {
+  if (!isPlainObject(record)) return false;
+  if (typeof record.location === 'string' && record.location.trim()) {
+    const loc = record.location.trim();
+    if (loc === '[REDACTED]') return true;
+    if (isLocationInRevokedScope(loc, scope)) return true;
+  }
+  if (Array.isArray(record.matchedNodeIds)) {
+    const { redactedNodeIds, revokedNodeNewIds, origNodesById, nodesById } = lookup;
+    for (const nid of record.matchedNodeIds) {
+      if (typeof nid !== 'string' || !nid.trim()) continue;
+      if (redactedNodeIds.has(nid) || revokedNodeNewIds.has(nid) || isExactRedactedNodeToken(nid)) {
+        return true;
+      }
+      const node = origNodesById?.get(nid) || nodesById?.get(nid);
+      if (
+        node &&
+        isSpanInRevokedScope(
+          {
+            path: node.path,
+            nodeId: node.id,
+            side: node.current ? 'current' : 'old',
+            line: (node.current || node.old)?.line,
+          },
+          scope,
+        )
+      ) {
+        return true;
+      }
+      const inferred = inferPathFromNodeId(nid);
+      if (inferred && isPathInRevokedScope(inferred, scope)) return true;
+    }
+  }
+  return false;
+}
+
+// Single pure revoked-scope check shared across portable() JSON and markdown() previews/exports.
+export function isConflictInRevokedScope(ck, model, review, effectiveScope = null, opts = {}) {
+  const scope = effectiveScope ? normalizeRevokedScope(effectiveScope) : collectEffectiveRevokedScope(review);
+  const redactedNodeIds = opts.redactedNodeIds instanceof Set ? opts.redactedNodeIds : new Set();
+  const revokedNodeNewIds = opts.revokedNodeNewIds instanceof Set ? opts.revokedNodeNewIds : new Set();
+  if (!hasAnyRevokedScope(scope) && redactedNodeIds.size === 0 && revokedNodeNewIds.size === 0) {
+    return false;
+  }
+  const activeConflict =
+    (model?.metadata?.github?.context?.conflicts || []).find((c) => c?.key === ck) || null;
+  const savedDecision = isPlainObject(review?.conflictDecisions?.[ck]) ? review.conflictDecisions[ck] : null;
+  const savedDraftScope = isPlainObject(review?.conflictNoteScopes?.[ck]) ? review.conflictNoteScopes[ck] : null;
+
+  const nodesById =
+    opts.nodesById instanceof Map
+      ? opts.nodesById
+      : new Map((model?.nodes || []).map((n) => [n.id, n]));
+  const lookup = {
+    redactedNodeIds,
+    revokedNodeNewIds,
+    origNodesById: opts.origNodesById instanceof Map ? opts.origNodesById : null,
+    nodesById,
+  };
+
+  if (
+    isConflictScopeRecordRevoked(activeConflict, scope, lookup) ||
+    isConflictScopeRecordRevoked(savedDecision, scope, lookup) ||
+    isConflictScopeRecordRevoked(savedDraftScope, scope, lookup)
+  ) {
+    return true;
+  }
+
+  // Fail-closed: if the conflict vanished (e.g. 2b link change / 2c Issue 404) and no saved concrete scope exists,
+  // treat the note as potentially revoked when any revocation is active.
+  if (
+    !activeConflict &&
+    !hasConcreteConflictScope(savedDecision) &&
+    !hasConcreteConflictScope(savedDraftScope)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 // Session state never derives approval, scope confirmation or CI trust from a file.
 export function preserveIssues(review, titles) {
   review.carried ??= [];
@@ -1917,45 +2009,14 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
     }
   }
 
-  // Shared revoked-scope check for both conflictDecisions and conflictNotes (files, dirs, spans, matched nodes).
-  const conflictByKey = new Map(
-    (model?.metadata?.github?.context?.conflicts || []).map((c) => [c.key, c]),
-  );
-  const isConflictInRevokedScope = (ck) => {
-    const conflictObj = conflictByKey.get(ck);
-    if (!conflictObj) return false;
-    if (typeof conflictObj.location === 'string' && isLocationInRevokedScope(conflictObj.location, effectiveScope)) {
-      return true;
-    }
-    if (Array.isArray(conflictObj.matchedNodeIds)) {
-      for (const nid of conflictObj.matchedNodeIds) {
-        if (redactedNodeIds.has(nid) || revokedNodeNewIds.has(nid)) return true;
-        const node = origNodesById.get(nid) || nodesById.get(nid);
-        if (
-          node &&
-          isSpanInRevokedScope(
-            {
-              path: node.path,
-              nodeId: node.id,
-              side: node.current ? 'current' : 'old',
-              line: (node.current || node.old)?.line,
-            },
-            effectiveScope,
-          )
-        ) {
-          return true;
-        }
-        const inferred = inferPathFromNodeId(nid);
-        if (inferred && isPathInRevokedScope(inferred, effectiveScope)) return true;
-      }
-    }
-    return false;
-  };
+  // Shared revoked-scope check for both conflictDecisions and conflictNotes (files, dirs, spans, matched nodes, and fail-closed stale records).
+  const conflictScopeLookup = { origNodesById, nodesById, redactedNodeIds, revokedNodeNewIds };
 
   const exportedConflictDecisions = {};
   if (isPlainObject(review.conflictDecisions)) {
     for (const [ck, cv] of Object.entries(review.conflictDecisions)) {
       if (!isPlainObject(cv)) continue;
+      const inRevokedScope = isConflictInRevokedScope(ck, model, review, effectiveScope, conflictScopeLookup);
       const entry = {
         key: typeof cv.key === 'string' ? cv.key : ck,
         id: typeof cv.id === 'string' ? cv.id : undefined,
@@ -1967,13 +2028,19 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
         ...(typeof cv.chosenDisplayRef === 'string' && cv.chosenDisplayRef
           ? { chosenDisplayRef: cv.chosenDisplayRef }
           : {}),
+        ...(!inRevokedScope && typeof cv.location === 'string' && cv.location.trim()
+          ? { location: cv.location }
+          : {}),
+        ...(!inRevokedScope && Array.isArray(cv.matchedNodeIds) && cv.matchedNodeIds.length > 0
+          ? { matchedNodeIds: cv.matchedNodeIds.filter((id) => typeof id === 'string' && id.trim()) }
+          : {}),
         left: isPlainObject(cv.left) ? redactDeep(cv.left, redactOpts) : undefined,
         right: isPlainObject(cv.right) ? redactDeep(cv.right, redactOpts) : undefined,
         binding: typeof cv.binding === 'string' ? cv.binding : '',
         date: typeof cv.date === 'string' ? cv.date : undefined,
       };
       if (withNotes && typeof cv.note === 'string' && cv.note.trim()) {
-        if (isConflictInRevokedScope(ck)) {
+        if (inRevokedScope) {
           redactions.push({ kind: 'note', location: ck, reason: 'revoked_scope' });
         } else {
           entry.note = redactSecrets(cv.note, redactOpts);
@@ -1984,14 +2051,24 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
   }
 
   const exportedConflictNotes = {};
+  const exportedConflictNoteScopes = {};
   if (withNotes && isPlainObject(review.conflictNotes)) {
     for (const [ck, noteText] of Object.entries(review.conflictNotes)) {
       if (typeof noteText !== 'string' || !noteText.trim()) continue;
-      if (isConflictInRevokedScope(ck)) {
+      if (isConflictInRevokedScope(ck, model, review, effectiveScope, conflictScopeLookup)) {
         redactions.push({ kind: 'note', location: ck, reason: 'revoked_scope' });
         continue;
       }
       exportedConflictNotes[ck] = redactSecrets(noteText, redactOpts);
+      const rawScope = review.conflictNoteScopes?.[ck];
+      if (isPlainObject(rawScope) && hasConcreteConflictScope(rawScope)) {
+        exportedConflictNoteScopes[ck] = {
+          location: typeof rawScope.location === 'string' ? rawScope.location : '',
+          matchedNodeIds: Array.isArray(rawScope.matchedNodeIds)
+            ? rawScope.matchedNodeIds.filter((id) => typeof id === 'string' && id.trim())
+            : [],
+        };
+      }
     }
   }
 
@@ -2063,6 +2140,9 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
           : {}),
         ...(withNotes && Object.keys(exportedConflictNotes).length > 0
           ? { conflictNotes: exportedConflictNotes }
+          : {}),
+        ...(withNotes && Object.keys(exportedConflictNoteScopes).length > 0
+          ? { conflictNoteScopes: exportedConflictNoteScopes }
           : {}),
       },
     },
@@ -2390,6 +2470,19 @@ function validateSessionBlock(rawSession, model) {
         Object.values(decisions.conflictNotes).some((v) => typeof v !== 'string'))
     ) {
       throw new SessionImportError('invalid_decisions', 'session.decisions.conflictNotes không hợp lệ.');
+    }
+    if (
+      decisions.conflictNoteScopes !== undefined &&
+      (!isPlainObject(decisions.conflictNoteScopes) ||
+        Object.values(decisions.conflictNoteScopes).some(
+          (v) =>
+            !isPlainObject(v) ||
+            (v.location !== undefined && typeof v.location !== 'string') ||
+            (v.matchedNodeIds !== undefined &&
+              (!Array.isArray(v.matchedNodeIds) || v.matchedNodeIds.some((id) => typeof id !== 'string'))),
+        ))
+    ) {
+      throw new SessionImportError('invalid_decisions', 'session.decisions.conflictNoteScopes không hợp lệ.');
     }
   }
   return rawSession;
@@ -3291,6 +3384,19 @@ export function importSession(rawOrObject, opts = {}) {
     }
   }
 
+  const conflictNoteScopes = {};
+  if (isPlainObject(decisions.conflictNoteScopes)) {
+    for (const [ck, rawScope] of Object.entries(decisions.conflictNoteScopes)) {
+      if (!isPlainObject(rawScope) || !hasConcreteConflictScope(rawScope)) continue;
+      conflictNoteScopes[ck] = {
+        location: typeof rawScope.location === 'string' ? rawScope.location : '',
+        matchedNodeIds: Array.isArray(rawScope.matchedNodeIds)
+          ? rawScope.matchedNodeIds.filter((id) => typeof id === 'string' && id.trim())
+          : [],
+      };
+    }
+  }
+
   const review = {
     findings,
     ai: verifiedAi,
@@ -3298,6 +3404,7 @@ export function importSession(rawOrObject, opts = {}) {
     carried,
     conflictDecisions,
     conflictNotes,
+    conflictNoteScopes,
     evidence: model.evidence || null,
     proofs: {},
     testsFailed: Boolean(decisions.testsFailed),
@@ -3373,6 +3480,7 @@ export function localReview(input, defaults, store, keys = sessionKeys(input)) {
   const result = { ...defaults, ...saved };
   if (!isPlainObject(result.conflictDecisions)) result.conflictDecisions = {};
   if (!isPlainObject(result.conflictNotes)) result.conflictNotes = {};
+  if (!isPlainObject(result.conflictNoteScopes)) result.conflictNoteScopes = {};
   if (defaults.revokedScope || saved.revokedScope) {
     mergeRevokedScope(result, defaults.revokedScope);
   }
