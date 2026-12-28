@@ -623,3 +623,93 @@ test('real DOM navigation leaving #alert-note without saving does not mislabel v
   assert.equal(ui.getEl('alert-note').value, v1OriginalNote);
   assert.equal(ui.getHtml().includes('Đã xác minh lại trên v2'), false);
 });
+
+test('v1 -> v2 -> v1 keeps screen 6, 8, 9 and Markdown consistent for code decisions and per-HEAD summary', () => {
+  const { data, app } = loadPrototypeRuntime();
+  let s = app.createInitialState(data);
+  s = app.reduceState(s, { type: 'START_PR_REVIEW', prId: 'pr-482' }, data);
+
+  // At v1: keep_current on cmp-reconcile (changed in v2) and cmp-flags (unchanged in v2), plus custom v1 summary
+  const reasonRecV1 = 'Giữ reconcile v1 để đối chiếu header cũ';
+  const reasonFlagsV1 = 'Giữ feature-flags v1 chờ PM chốt';
+  const commentV1 = 'Nhận xét tổng kết riêng cho bản v1 (9a4c1d2).';
+  s = app.reduceState(
+    s,
+    { type: 'SET_CODE_DECISION', codeId: 'cmp-reconcile', choice: 'keep_current', reason: reasonRecV1 },
+    data
+  );
+  s = app.reduceState(
+    s,
+    { type: 'SET_CODE_DECISION', codeId: 'cmp-flags', choice: 'keep_current', reason: reasonFlagsV1 },
+    data
+  );
+  s = app.reduceState(s, { type: 'SET_SUMMARY_DECISION', value: 'needs_more_check' }, data);
+  s = app.reduceState(s, { type: 'SET_SUMMARY_COMMENT', value: commentV1 }, data);
+
+  // Switch to v2, reconfirm BOTH alerts (ALERT-02 & ALERT-04), but leave cmp-reconcile undecided at screen 6
+  s = app.reduceState(s, { type: 'SWITCH_VERSION', version: 'v2' }, data);
+  s = app.reduceState(s, { type: 'RECONFIRM_ALERT', alertId: 'ALERT-02' }, data);
+  s = app.reduceState(s, { type: 'RECONFIRM_ALERT', alertId: 'ALERT-04' }, data);
+
+  // Screen 8 MUST NOT claim all changed items are rechecked; must show cmp-reconcile with link to screen 6
+  s = app.reduceState(s, { type: 'NAVIGATE', screen: 'rereview' }, data);
+  const rereviewV2 = app.renderScreenHtml(s, data);
+  assert.equal(
+    rereviewV2.includes('Tất cả mục đã thay đổi ở v2 đều đã được kiểm tra lại'),
+    false,
+    'Screen 8 must not report all done while screen 6 decision is invalidated'
+  );
+  assert.match(rereviewV2, /src\/webhook\/reconcile-handler\.ts/);
+  assert.match(rereviewV2, /QUYẾT ĐỊNH v1 MẤT HIỆU LỰC/);
+  assert.match(rereviewV2, /data-action="open-code" data-code="cmp-reconcile"/);
+  assert.match(rereviewV2, /src\/config\/feature-flags\.ts[\s\S]*GIỮ NGUYÊN · KHỐI KHÔNG ĐỔI Ở v2/);
+
+  // Screen 9 & Markdown at v2 MUST NOT apply v1 decision/comment as v2 decision/comment
+  const gateV2 = app.computeSummaryGate(s, data);
+  assert.equal(gateV2.invalidatedCodeDecisions.length, 1);
+  assert.equal(gateV2.invalidatedCodeDecisions[0].comparison.id, 'cmp-reconcile');
+
+  s = app.reduceState(s, { type: 'NAVIGATE', screen: 'summary' }, data);
+  const summaryHtmlV2 = app.renderScreenHtml(s, data);
+  assert.match(summaryHtmlV2, /Lịch sử tổng kết v1 \(9a4c1d2\) — không tự áp dụng cho v2/);
+  assert.ok(summaryHtmlV2.includes(commentV1));
+
+  const mdV2Clean = app.generateSummaryMarkdown(s, data);
+  assert.match(mdV2Clean, /Quyết định của reviewer:\*\* \*\*Yêu cầu sửa trước khi merge\*\*/);
+  assert.equal(mdV2Clean.includes(commentV1), false, 'v2 Markdown must not include v1 summary comment');
+  assert.match(mdV2Clean, /reconcile-handler\.ts[\s\S]*Cần xét lại ở v2 \(quyết định v1 mất hiệu lực\)/);
+
+  // Now update v2 summary & decide cmp-reconcile for v2 -> screen 8 clears invalidated section
+  const commentV2 = 'Nhận xét tổng kết riêng cho bản v2 (e7b3f80).';
+  s = app.reduceState(s, { type: 'SET_SUMMARY_DECISION', value: 'needs_more_check' }, data);
+  s = app.reduceState(s, { type: 'SET_SUMMARY_COMMENT', value: commentV2 }, data);
+  s = app.reduceState(
+    s,
+    { type: 'SET_CODE_DECISION', codeId: 'cmp-reconcile', choice: 'accept_suggestion', reason: 'Dùng dual-header ở v2' },
+    data
+  );
+
+  s = app.reduceState(s, { type: 'NAVIGATE', screen: 'rereview' }, data);
+  const rereviewV2Done = app.renderScreenHtml(s, data);
+  assert.match(rereviewV2Done, /Tất cả mục đã thay đổi ở v2 đều đã được kiểm tra lại/);
+
+  const mdV2Done = app.generateSummaryMarkdown(s, data);
+  assert.ok(mdV2Done.includes(commentV2));
+  assert.equal(mdV2Done.includes(commentV1), false);
+  assert.match(mdV2Done, /reconcile-handler\.ts[\s\S]*Áp dụng đề xuất\*\* \(v2\)/);
+
+  // Switch back v2 -> v1: screen 6, 9, and Markdown restore exact v1 state with zero v2 leakage
+  s = app.reduceState(s, { type: 'SWITCH_VERSION', version: 'v1' }, data);
+  s = app.reduceState(s, { type: 'OPEN_CODE_3WAY', codeId: 'cmp-reconcile', scrollY: 0 }, data);
+  const codeV1 = app.renderScreenHtml(s, data);
+  assert.match(codeV1, /btn-active" data-action="code-decision" data-choice="keep_current"/);
+  assert.ok(codeV1.includes(reasonRecV1));
+  assert.equal(codeV1.includes('Dùng dual-header ở v2'), false);
+
+  s = app.reduceState(s, { type: 'NAVIGATE', screen: 'summary' }, data);
+  const mdV1Restored = app.generateSummaryMarkdown(s, data);
+  assert.match(mdV1Restored, /Quyết định của reviewer:\*\* \*\*Cần kiểm chứng thêm/);
+  assert.ok(mdV1Restored.includes(commentV1));
+  assert.equal(mdV1Restored.includes(commentV2), false);
+  assert.match(mdV1Restored, /reconcile-handler\.ts[\s\S]*Giữ nguyên hiện tại\*\* \(v1\)/);
+});

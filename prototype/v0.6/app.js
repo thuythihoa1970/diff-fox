@@ -91,8 +91,9 @@
     return {
       version: 'v1',
       simulateMissingIssueCi: false,
-      summaryDecision: 'request_changes', // request_changes | needs_more_check
-      summaryComment: '',
+      summaryByVersion: {
+        v1: { decision: 'request_changes', comment: '' },
+      },
       activeAlertId: alerts.length ? alerts[0].id : null,
       activeCodeId: cmps.length ? cmps[0].id : null,
       codeDecisions: codeDecisions,
@@ -130,12 +131,46 @@
     return state.prDrafts[prId];
   }
 
+  function getSummaryForVersion(state, versionId, data) {
+    var d = data || getData();
+    var pr = getActivePr(state, d);
+    var draft = getActiveDraft(state, d);
+    var verId = versionId || draft.version || 'v1';
+    var map = draft.summaryByVersion || {};
+    var entry = map[verId] || { decision: 'request_changes', comment: '' };
+    var priorV1Summary = null;
+    if (verId === 'v2' && map.v1) {
+      var v1Entry = map.v1;
+      var hasCustomV1 =
+        (v1Entry.decision && v1Entry.decision !== 'request_changes') ||
+        Boolean(v1Entry.comment && v1Entry.comment.trim());
+      if (hasCustomV1) {
+        priorV1Summary = {
+          decision: v1Entry.decision || 'request_changes',
+          comment: v1Entry.comment || '',
+          sha: (pr.versions && pr.versions.v1 && pr.versions.v1.sha) || 'v1',
+        };
+      }
+    }
+    return {
+      versionId: verId,
+      decision: entry.decision || 'request_changes',
+      comment: entry.comment || '',
+      priorV1Summary: priorV1Summary,
+    };
+  }
+
   function syncActiveDraftMirrors(state, data) {
     var draft = ensureDraft(state, state.activePrId, data);
-    state.version = draft.version;
+    var activeVer = draft.version || 'v1';
+    if (!draft.summaryByVersion) {
+      draft.summaryByVersion = { v1: { decision: 'request_changes', comment: '' } };
+    }
+    var curSum = draft.summaryByVersion[activeVer] || { decision: 'request_changes', comment: '' };
+    state.version = activeVer;
     state.simulateMissingIssueCi = draft.simulateMissingIssueCi;
-    state.summaryDecision = draft.summaryDecision;
-    state.summaryComment = draft.summaryComment;
+    state.summaryDecision = curSum.decision || 'request_changes';
+    state.summaryComment = curSum.comment || '';
     state.activeAlertId = draft.activeAlertId;
     state.activeCodeId = draft.activeCodeId;
     state.codeDecisions = draft.codeDecisions;
@@ -432,8 +467,9 @@
     var versionId = draft.version || 'v1';
     var ver = getActiveVersionObj(pr, versionId);
     var gate = computeSummaryGate(state, d);
+    var sumObj = getSummaryForVersion(state, versionId, d);
     var decisionText =
-      draft.summaryDecision === 'request_changes'
+      sumObj.decision === 'request_changes'
         ? 'Yêu cầu sửa trước khi merge'
         : 'Cần kiểm chứng thêm (chưa đủ bằng chứng)';
 
@@ -524,10 +560,10 @@
       }
     }
 
-    if (draft.summaryComment && draft.summaryComment.trim()) {
+    if (sumObj.comment && sumObj.comment.trim()) {
       lines.push('');
       lines.push('### Nhận xét bổ sung của reviewer');
-      lines.push(draft.summaryComment.trim());
+      lines.push(sumObj.comment.trim());
     }
 
     lines.push('');
@@ -928,15 +964,32 @@
 
     if (type === 'SET_SUMMARY_DECISION') {
       var sumDecDraft = ensureDraft(state, state.activePrId, d);
-      sumDecDraft.summaryDecision =
-        action.value === 'needs_more_check' ? 'needs_more_check' : 'request_changes';
+      var sdVer = sumDecDraft.version || 'v1';
+      if (!sumDecDraft.summaryByVersion) sumDecDraft.summaryByVersion = {};
+      var prevSumDec = sumDecDraft.summaryByVersion[sdVer] || {
+        decision: 'request_changes',
+        comment: '',
+      };
+      sumDecDraft.summaryByVersion[sdVer] = {
+        decision: action.value === 'needs_more_check' ? 'needs_more_check' : 'request_changes',
+        comment: prevSumDec.comment || '',
+      };
       syncActiveDraftMirrors(state, d);
       return state;
     }
 
     if (type === 'SET_SUMMARY_COMMENT') {
       var sumComDraft = ensureDraft(state, state.activePrId, d);
-      sumComDraft.summaryComment = action.value || '';
+      var scVer = sumComDraft.version || 'v1';
+      if (!sumComDraft.summaryByVersion) sumComDraft.summaryByVersion = {};
+      var prevSumCom = sumComDraft.summaryByVersion[scVer] || {
+        decision: 'request_changes',
+        comment: '',
+      };
+      sumComDraft.summaryByVersion[scVer] = {
+        decision: prevSumCom.decision || 'request_changes',
+        comment: action.value || '',
+      };
       syncActiveDraftMirrors(state, d);
       return state;
     }
@@ -2169,6 +2222,46 @@
       }
     }
 
+    // Align screen 8 with screen 6 code decisions & screen 9 computeSummaryGate.
+    for (var cc = 0; cc < (pr.codeComparisons || []).length; cc++) {
+      var cmp = pr.codeComparisons[cc];
+      var cDec = getCodeDecisionInVersion(state, cmp, data);
+      if (isV2 && cDec.status === 'invalidated' && cDec.priorDecision) {
+        invalidatedHtml +=
+          '<div class="item-card invalid-card">' +
+          '<div class="item-top"><strong>Code 3 tầng · <code>' +
+          esc(cmp.file) +
+          '</code></strong><span class="badge badge-invalid">QUYẾT ĐỊNH v1 MẤT HIỆU LỰC</span></div>' +
+          '<p>Khối code đã thay đổi ở v2 (' +
+          esc(pr.versions.v2.sha) +
+          '). Quyết định từ v1 không còn hiệu lực cho v2.</p>' +
+          '<p><small>Lịch sử v1: <strong>' +
+          esc(formatCodeChoiceLabel(cDec.priorDecision.choice)) +
+          '</strong>' +
+          (cDec.priorDecision.reason ? ' — Lý do: ' + esc(cDec.priorDecision.reason) : '') +
+          '</small></p>' +
+          '<div class="btn-row">' +
+          '<button type="button" class="btn btn-primary btn-sm" data-action="open-code" data-code="' +
+          esc(cmp.id) +
+          '">Mở màn 6 xét lại cho v2 →</button>' +
+          '</div></div>';
+      } else if (isV2 && cDec.status === 'preserved') {
+        preservedHtml +=
+          '<div class="item-card preserved-card">' +
+          '<div class="item-top"><strong>Code 3 tầng · <code>' +
+          esc(cmp.file) +
+          '</code></strong><span class="badge badge-ok">GIỮ NGUYÊN · KHỐI KHÔNG ĐỔI Ở v2</span></div>' +
+          '<p>Quyết định từ v1: <strong>' +
+          esc(formatCodeChoiceLabel(cDec.choice)) +
+          '</strong>' +
+          (cDec.reason ? ' — Lý do: ' + esc(cDec.reason) : '') +
+          '</p>' +
+          '<button type="button" class="btn btn-sm" data-action="open-code" data-code="' +
+          esc(cmp.id) +
+          '">Xem lại màn 6</button></div>';
+      }
+    }
+
     return (
       '<section class="page-head"><div>' +
       '<h1>8. Tái review sau khi push — PR #' +
@@ -2234,6 +2327,8 @@
   function renderSummaryScreen(state, data) {
     var pr = getActivePr(state, data);
     var draft = getActiveDraft(state, data);
+    var versionId = draft.version || 'v1';
+    var sumObj = getSummaryForVersion(state, versionId, data);
     var gate = computeSummaryGate(state, data);
     var md = generateSummaryMarkdown(state, data);
 
@@ -2242,14 +2337,33 @@
       blockerHtml += '<li>' + esc(gate.blockers[i]) + '</li>';
     }
 
+    var priorV1Box = '';
+    if (sumObj.priorV1Summary) {
+      var p1 = sumObj.priorV1Summary;
+      var p1Label =
+        p1.decision === 'needs_more_check' ? 'Cần kiểm chứng thêm' : 'Yêu cầu sửa';
+      priorV1Box =
+        '<section class="callout callout-purple">' +
+        '<strong>Lịch sử tổng kết v1 (' +
+        esc(p1.sha) +
+        ') — không tự áp dụng cho v2</strong>' +
+        '<span>Quyết định cũ ở v1: <strong>' +
+        esc(p1Label) +
+        '</strong>' +
+        (p1.comment ? ' · Nhận xét v1: ' + esc(p1.comment) : '') +
+        '</span></section>';
+    }
+
     return (
       '<section class="page-head"><div>' +
       '<h1>9. Tổng kết &amp; soạn nhận xét — PR #' +
       pr.number +
       ' (không tự approve)</h1>' +
-      '<p class="page-sub">Bản nháp lưu riêng cho PR #' +
-      pr.number +
-      ' trên máy để reviewer kiểm tra và sao chép; prototype không đăng GitHub và không tự approve.</p>' +
+      '<p class="page-sub">Bản nháp lưu riêng theo từng PR và từng phiên bản HEAD (đang xem <strong>' +
+      esc(versionId) +
+      ' · ' +
+      esc(gate.sha) +
+      '</strong>); prototype không đăng GitHub và không tự approve.</p>' +
       '</div></section>' +
       '<section class="callout ' +
       (gate.blockers.length ? 'callout-critical' : 'callout-ok') +
@@ -2261,25 +2375,32 @@
       '</strong>' +
       (blockerHtml ? '<ul style="margin:4px 0 0 18px;padding:0">' + blockerHtml + '</ul>' : '') +
       '</section>' +
+      priorV1Box +
       '<section class="grid-2">' +
       '<div class="card">' +
       '<h2 class="card-title" style="margin-bottom:10px">Quyết định của reviewer (PR #' +
       pr.number +
+      ' · ' +
+      esc(versionId) +
+      ' · SHA ' +
+      esc(gate.sha) +
       ')</h2>' +
       '<div class="btn-row" style="margin-bottom:12px">' +
       '<button type="button" class="btn btn-sm' +
-      (draft.summaryDecision === 'request_changes' ? ' btn-danger' : '') +
+      (sumObj.decision === 'request_changes' ? ' btn-danger' : '') +
       '" data-action="summary-decision" data-val="request_changes">Yêu cầu sửa</button>' +
       '<button type="button" class="btn btn-sm' +
-      (draft.summaryDecision === 'needs_more_check' ? ' btn-warn' : '') +
+      (sumObj.decision === 'needs_more_check' ? ' btn-warn' : '') +
       '" data-action="summary-decision" data-val="needs_more_check">Cần kiểm chứng thêm</button>' +
       '<button type="button" class="btn btn-sm" disabled title="Prototype không tự approve và đang có mục chặn">Approve (bị khóa — không tự approve)</button>' +
       '</div>' +
       '<label class="field-label" for="summary-comment">Nhận xét bổ sung (riêng PR #' +
       pr.number +
+      ' · ' +
+      esc(versionId) +
       ')</label>' +
       '<textarea id="summary-comment" class="text-area" placeholder="Ghi yêu cầu kiểm chứng bổ sung hoặc câu hỏi cho tác giả PR...">' +
-      esc(draft.summaryComment) +
+      esc(sumObj.comment) +
       '</textarea>' +
       '<div class="btn-row" style="margin-top:10px">' +
       '<button type="button" class="btn btn-primary btn-sm" data-action="copy-md">Sao chép Markdown</button>' +
@@ -2288,6 +2409,8 @@
       '<div class="card">' +
       '<div class="card-header"><h2 class="card-title">Xem trước Markdown</h2><span class="badge">PR #' +
       pr.number +
+      ' · ' +
+      esc(versionId) +
       ' · SHA ' +
       esc(gate.sha) +
       '</span></div>' +
@@ -2318,6 +2441,7 @@
     getPrDraft: getPrDraft,
     getActiveDraft: getActiveDraft,
     getActiveVersionObj: getActiveVersionObj,
+    getSummaryForVersion: getSummaryForVersion,
     getCodeDecisionInVersion: getCodeDecisionInVersion,
     getAlertStatusInVersion: getAlertStatusInVersion,
     computeSummaryGate: computeSummaryGate,
@@ -2485,7 +2609,7 @@
     }
     var sumEl = document.getElementById('summary-comment');
     if (sumEl && state.screen === 'summary') {
-      ensureDraft(state, state.activePrId, DATA).summaryComment = sumEl.value;
+      state = reduceState(state, { type: 'SET_SUMMARY_COMMENT', value: sumEl.value }, DATA);
     }
     syncActiveDraftMirrors(state, DATA);
   }
@@ -2512,9 +2636,7 @@
     var sumComment = document.getElementById('summary-comment');
     if (sumComment) {
       sumComment.oninput = function (e) {
-        var draft = ensureDraft(state, state.activePrId, DATA);
-        draft.summaryComment = e.target.value;
-        syncActiveDraftMirrors(state, DATA);
+        state = reduceState(state, { type: 'SET_SUMMARY_COMMENT', value: e.target.value }, DATA);
         var out = document.getElementById('summary-md-output');
         if (out) out.value = generateSummaryMarkdown(state, DATA);
       };
