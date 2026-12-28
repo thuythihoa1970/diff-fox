@@ -1,4 +1,6 @@
 import { validateEvidence } from '../src/evidence.mjs';
+import { formatGitHubPrError } from '../src/github-pr.mjs';
+import { DEFAULT_LOCALE, normalizeLocale, t } from '../src/i18n.mjs';
 import { importSession } from '../src/session.mjs';
 
 export const SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -9,103 +11,72 @@ node bin/difffox.mjs --repo ../project \\
   --task task.md --out review.html`;
 
 export const DATA_GUARANTEES = Object.freeze([
-  'Phân tích tĩnh JS/TS cục bộ trên máy; mặc định 0 gọi mạng, 0 token.',
-  'Không tự gửi mã nguồn hay gọi AI (chỉ gửi phần reviewer duyệt tường minh khi chủ động mở AI review).',
-  'Không tự cấp quyền, không đăng bình luận/approve/merge lên GitHub, không quyết định thay reviewer.',
-  'Tiến độ & ghi chú chỉ lưu cục bộ trên localStorage của trình duyệt (chưa có lưu tiến độ đa commit v0.7 hay agent tự động).',
+  t('en', 'guarantee.1'),
+  t('en', 'guarantee.2'),
+  t('en', 'guarantee.3'),
+  t('en', 'guarantee.4'),
 ]);
+
+export function getDataGuarantees(lang = DEFAULT_LOCALE) {
+  return [
+    t(lang, 'guarantee.1'),
+    t(lang, 'guarantee.2'),
+    t(lang, 'guarantee.3'),
+    t(lang, 'guarantee.4'),
+  ];
+}
 
 export const START_GUIDE_STEPS = Object.freeze([
-  {
-    step: '1',
-    title: 'Chọn nguồn hoặc mở [MẪU]',
-    detail: 'Dùng ngay PR mẫu không cần token, hoặc nạp báo cáo JSON / chạy Git CLI cục bộ.',
-  },
-  {
-    step: '2',
-    title: 'Đối chiếu cảnh báo & dòng mã',
-    detail: 'Kiểm tra bảng Đối chiếu hành vi, mở đúng dòng mã tô sáng và theo dõi sơ đồ luồng.',
-  },
-  {
-    step: '3',
-    title: 'Tự xác minh & xuất tổng kết',
-    detail: 'Ghi nhận bằng chứng, quyết định thủ công và tải Markdown cục bộ (không đăng GitHub).',
-  },
+  { step: '1', title: t('en', 'guide.1.title'), detail: t('en', 'guide.1.detail') },
+  { step: '2', title: t('en', 'guide.2.title'), detail: t('en', 'guide.2.detail') },
+  { step: '3', title: t('en', 'guide.3.title'), detail: t('en', 'guide.3.detail') },
 ]);
 
-export const SOURCE_CATALOG = Object.freeze([
-  Object.freeze({
-    id: 'sample',
-    badge: '[MẪU]',
-    title: 'PR mẫu có sẵn',
-    description: 'northstar/storefront #248 · Lỗi làm tròn 21,59 → 21,5892 tại pricing.ts:6. Không cần token hay tệp.',
-    available: true,
-    group: 'ready',
-  }),
-  Object.freeze({
-    id: 'json',
-    badge: '[DÙNG NGAY]',
-    title: 'Báo cáo JSON / kết quả CI (.json)',
-    description: 'Mở báo cáo DiffFox (.json) hoặc nhập kết quả CI schema 2 cho đúng báo cáo đang mở.',
-    available: true,
-    group: 'ready',
-  }),
-  Object.freeze({
-    id: 'cli',
-    badge: '[DÙNG NGAY]',
-    title: 'Lệnh Git CLI chỉ đọc commit',
-    description: 'Chạy cục bộ để xuất review.html hoặc review.json. Chỉ đọc commit, không thực thi mã của PR.',
-    available: true,
-    group: 'ready',
-  }),
-  Object.freeze({
-    id: 'paste',
-    badge: '[NÂNG CAO v0.5]',
-    title: 'Dán code trước / sau',
-    description: 'So sánh nhanh một cặp tệp JS/TS trực tiếp trong trình duyệt khi môi trường hỗ trợ Worker.',
-    available: true,
-    group: 'ready',
-    requiresWorker: true,
-  }),
-  Object.freeze({
-    id: 'folders',
-    badge: '[NÂNG CAO v0.5]',
-    title: 'Hai thư mục JS/TS cục bộ',
-    description: 'Chọn hai thư mục gốc tương ứng để phân tích tĩnh nhiều tệp khi môi trường hỗ trợ Worker.',
-    available: true,
-    group: 'ready',
-    requiresWorker: true,
-  }),
-  Object.freeze({
-    id: 'github_pr',
-    badge: '[CHƯA TÍCH HỢP]',
-    title: 'Kết nối GitHub PR trực tiếp',
-    description: 'Chưa hỗ trợ đọc PR trực tiếp hoặc xác thực OAuth/token trên trình duyệt.',
-    available: false,
-    group: 'unavailable',
-    reason:
-      'Tính năng kết nối GitHub PR live đang ở trạng thái [CHƯA TÍCH HỢP]. DiffFox không thu token và không gọi mạng từ trang bắt đầu. Hãy dùng lệnh Git CLI chỉ đọc commit, mở báo cáo JSON cục bộ hoặc thử PR mẫu [MẪU].',
-    fallbackTab: 'cli',
-  }),
-  Object.freeze({
-    id: 'git_local',
-    badge: '[CHƯA TÍCH HỢP]',
-    title: 'Đọc kho Git local trực tiếp từ trình duyệt',
-    description: 'Chưa hỗ trợ mở thư mục .git hoặc liệt kê commit trực tiếp trong trình duyệt.',
-    available: false,
-    group: 'unavailable',
-    reason:
-      'Tính năng đọc Git local trực tiếp đang ở trạng thái [CHƯA TÍCH HỢP] vì trình duyệt không cấp quyền đọc .git an toàn. Hãy chạy lệnh Git CLI để xuất review.html/review.json cục bộ hoặc thử PR mẫu [MẪU].',
-    fallbackTab: 'cli',
-  }),
+export function getStartGuideSteps(lang = DEFAULT_LOCALE, { hasSample = true, smallReport = false } = {}) {
+  const step1 = hasSample
+    ? { step: '1', title: t(lang, 'guide.1.title'), detail: t(lang, 'guide.1.detail') }
+    : {
+        step: '1',
+        title: t(lang, 'guide.1.titleCli'),
+        detail: t(lang, smallReport ? 'guide.1.detailCliNoWorker' : 'guide.1.detailCliWorker'),
+      };
+  return [
+    step1,
+    { step: '2', title: t(lang, 'guide.2.title'), detail: t(lang, 'guide.2.detail') },
+    { step: '3', title: t(lang, 'guide.3.title'), detail: t(lang, 'guide.3.detail') },
+  ];
+}
+
+const SOURCE_DEFS = Object.freeze([
+  Object.freeze({ id: 'github_pr', available: true, group: 'ready', requiresWorker: true }),
+  Object.freeze({ id: 'sample', available: true, group: 'ready' }),
+  Object.freeze({ id: 'json', available: true, group: 'ready' }),
+  Object.freeze({ id: 'cli', available: true, group: 'ready' }),
+  Object.freeze({ id: 'paste', available: true, group: 'ready', requiresWorker: true }),
+  Object.freeze({ id: 'folders', available: true, group: 'ready', requiresWorker: true }),
+  Object.freeze({ id: 'git_local', available: false, group: 'unavailable', fallbackTab: 'cli' }),
 ]);
+
+export function getSourceCatalog(lang = DEFAULT_LOCALE, { hasSample = true } = {}) {
+  return SOURCE_DEFS.map((def) => ({
+    ...def,
+    badge: t(lang, `src.${def.id}.badge`),
+    title: t(lang, `src.${def.id}.title`),
+    description: t(lang, `src.${def.id}.desc`),
+    ...(def.id === 'git_local'
+      ? { reason: t(lang, hasSample ? 'src.git_local.reasonSample' : 'src.git_local.reasonNoSample') }
+      : {}),
+  }));
+}
+
+export const SOURCE_CATALOG = Object.freeze(getSourceCatalog(DEFAULT_LOCALE));
 
 export function resolveInitialView(initialModel) {
   return initialModel?.metadata?.demo === true ? 'start' : 'review';
 }
 
-export function getAvailableSources({ hasSample = false, smallReport = false } = {}) {
-  return SOURCE_CATALOG.filter((item) => {
+export function getAvailableSources({ hasSample = false, smallReport = false, lang = DEFAULT_LOCALE } = {}) {
+  return getSourceCatalog(lang, { hasSample }).filter((item) => {
     if (!item.available) return false;
     if (item.id === 'sample' && !hasSample) return false;
     if (item.requiresWorker && smallReport) return false;
@@ -113,36 +84,54 @@ export function getAvailableSources({ hasSample = false, smallReport = false } =
   });
 }
 
-function resolveSourceTag(meta, importMeta) {
-  if (meta.demo) return '[MẪU]';
-  if (meta.scope === 'paste') return '[DÁN CODE]';
-  if (meta.scope === 'folders') return '[HAI THƯ MỤC]';
-  if (importMeta?.mode === 'readOnlyHistory') return '[JSON · CHỈ ĐỌC]';
-  if (SHA_RE.test(meta.baseSha || '') && SHA_RE.test(meta.headSha || '')) return '[BÁO CÁO GIT]';
-  return '[BÁO CÁO CỤC BỘ]';
+function resolveSourceTag(meta, importMeta, lang) {
+  if (meta.demo) return t(lang, 'sourceTag.sample');
+  if (meta.github?.provider === 'github_public' || meta.scope === 'github_public') {
+    return t(lang, 'sourceTag.githubPublic');
+  }
+  if (meta.scope === 'paste') return t(lang, 'sourceTag.paste');
+  if (meta.scope === 'folders') return t(lang, 'sourceTag.folders');
+  if (importMeta?.mode === 'readOnlyHistory') return t(lang, 'sourceTag.readOnlyHistory');
+  if (SHA_RE.test(meta.baseSha || '') && SHA_RE.test(meta.headSha || '')) return t(lang, 'sourceTag.gitReport');
+  return t(lang, 'sourceTag.localReport');
 }
 
 // Build a grayscale-safe 5-field session identity. Short SHAs are display-only.
-export function formatSessionIdentity(report, importMeta = null) {
+export function formatSessionIdentity(report, importMeta = null, lang = DEFAULT_LOCALE) {
   const meta = report?.metadata || {};
-  const sourceTag = resolveSourceTag(meta, importMeta);
-  const repo = typeof meta.repo === 'string' && meta.repo.trim() ? meta.repo.trim() : 'Chưa rõ repo';
+  const gh = meta.github || null;
+  const sourceTag = resolveSourceTag(meta, importMeta, lang);
+  const repo = typeof meta.repo === 'string' && meta.repo.trim() ? meta.repo.trim() : t(lang, 'common.unknownRepo');
   const dir = typeof meta.dir === 'string' && meta.dir.trim() ? meta.dir.trim() : '';
   const prRaw = meta.pr != null ? String(meta.pr).trim().replace(/^#/, '') : '';
   const pr = prRaw ? `#${prRaw}` : '';
-  const prLabel = pr || 'Không có số PR';
+  const prLabel = pr || t(lang, 'common.noPrNumber');
   const head = typeof meta.head === 'string' && meta.head.trim() ? meta.head.trim() : 'head';
   const base = typeof meta.base === 'string' && meta.base.trim() ? meta.base.trim() : 'base';
-  const branchPair = `${head} → ${base}`;
-  const fullBaseSha = typeof meta.baseSha === 'string' ? meta.baseSha.trim() : '';
-  const fullHeadSha = typeof meta.headSha === 'string' ? meta.headSha.trim() : '';
+  const forkPrefix = gh?.isFork ? `${t(lang, 'ghScope.forkTag')} ` : '';
+  const branchPair = `${forkPrefix}${head} → ${base}`;
+  const fullBaseSha = typeof (gh?.mergeBaseSha || meta.baseSha) === 'string'
+    ? (gh?.mergeBaseSha || meta.baseSha).trim()
+    : '';
+  const fullHeadSha = typeof (gh?.headSha || meta.headSha) === 'string'
+    ? (gh?.headSha || meta.headSha).trim()
+    : '';
+  const baseTipSha = typeof gh?.baseTipSha === 'string' ? gh.baseTipSha.trim() : '';
   const hasGitSha = SHA_RE.test(fullBaseSha) && SHA_RE.test(fullHeadSha);
   const baseShort = hasGitSha ? fullBaseSha.slice(0, 8) : '';
   const headShort = hasGitSha ? fullHeadSha.slice(0, 8) : '';
-  const shaDisplay = hasGitSha ? `${baseShort}..${headShort}` : 'Chưa có SHA Git';
-  const shaTitle = hasGitSha
-    ? `base: ${fullBaseSha} / head: ${fullHeadSha}`
-    : 'Chưa có cặp SHA Git đầy đủ (40/64 ký tự hex)';
+  const shaDisplay = hasGitSha ? `${baseShort}..${headShort}` : t(lang, 'common.noGitSha');
+  let shaTitle;
+  if (!hasGitSha) {
+    shaTitle = t(lang, 'common.noGitShaTitle');
+  } else if (gh) {
+    shaTitle = `merge-base: ${fullBaseSha} / HEAD: ${fullHeadSha}`;
+    if (gh.baseAdvanced && baseTipSha) {
+      shaTitle += ` / base tip: ${baseTipSha} (+${gh.behindBy || 0})`;
+    }
+  } else {
+    shaTitle = `base: ${fullBaseSha} / head: ${fullHeadSha}`;
+  }
   const repoDisplay = dir ? `${repo} [${dir}]` : repo;
   const fields = [sourceTag, repoDisplay, prLabel, branchPair, shaDisplay];
 
@@ -156,9 +145,11 @@ export function formatSessionIdentity(report, importMeta = null) {
     head,
     base,
     branchPair,
+    isFork: Boolean(gh?.isFork),
     hasGitSha,
     baseSha: fullBaseSha,
     headSha: fullHeadSha,
+    baseTipSha,
     baseShort,
     headShort,
     shaDisplay,
@@ -168,40 +159,40 @@ export function formatSessionIdentity(report, importMeta = null) {
   };
 }
 
-export function formatDocumentTitle(view, report, importMeta = null) {
-  if (!report) return 'Bắt đầu · DiffFox';
-  const id = formatSessionIdentity(report, importMeta);
+export function formatDocumentTitle(view, report, importMeta = null, lang = DEFAULT_LOCALE) {
+  if (!report) return t(lang, 'title.start');
+  const id = formatSessionIdentity(report, importMeta, lang);
   const isDemo = report.metadata?.demo === true;
   const shortContext = isDemo
-    ? `[MẪU] ${id.repo}${id.pr ? ' ' + id.pr : ''}`
-    : `${id.repo}${id.pr ? ' ' + id.pr : ''}${id.dir ? ' [' + id.dir + ']' : ''} (${id.hasGitSha ? id.shaDisplay : 'cục bộ'})`;
+    ? `${id.sourceTag} ${id.repo}${id.pr ? ' ' + id.pr : ''}`
+    : `${id.repo}${id.pr ? ' ' + id.pr : ''}${id.dir ? ' [' + id.dir + ']' : ''} (${id.hasGitSha ? id.shaDisplay : t(lang, 'common.local')})`;
 
   if (view === 'start') {
-    return `Đổi nguồn · ${shortContext} · DiffFox`;
+    return t(lang, 'title.switchSource', { context: shortContext });
   }
   const title = typeof report.metadata?.title === 'string' && report.metadata.title.trim()
     ? report.metadata.title.trim()
     : 'DiffFox';
-  return `${shortContext} · ${title} · DiffFox`;
+  return t(lang, 'title.review', { context: shortContext, title });
 }
 
-function buildEvidenceMismatchMessage(data, activeModel) {
+function buildEvidenceMismatchMessage(data, activeModel, lang) {
   const m = activeModel?.metadata || {};
   const reasons = [];
   if (data.repository !== m.repo) {
-    reasons.push(`repo (${data.repository || 'trống'} ≠ ${m.repo || 'trống'})`);
+    reasons.push(`repo (${data.repository || 'empty'} ≠ ${m.repo || 'empty'})`);
   }
   if ((data.dir || '') !== (m.dir || '')) {
-    reasons.push(`thư mục (${data.dir || '.'} ≠ ${m.dir || '.'})`);
+    reasons.push(`${lang === 'vi' ? 'thư mục' : 'dir'} (${data.dir || '.'} ≠ ${m.dir || '.'})`);
   }
   if (data.baseSha !== m.baseSha) {
-    reasons.push(`base SHA (${String(data.baseSha || 'trống').slice(0, 8)} ≠ ${String(m.baseSha || 'trống').slice(0, 8)})`);
+    reasons.push(`base SHA (${String(data.baseSha || 'empty').slice(0, 8)} ≠ ${String(m.baseSha || 'empty').slice(0, 8)})`);
   }
   if (data.headSha !== m.headSha) {
-    reasons.push(`head SHA (${String(data.headSha || 'trống').slice(0, 8)} ≠ ${String(m.headSha || 'trống').slice(0, 8)})`);
+    reasons.push(`head SHA (${String(data.headSha || 'empty').slice(0, 8)} ≠ ${String(m.headSha || 'empty').slice(0, 8)})`);
   }
   if (reasons.length) {
-    return `Từ chối nhập kết quả CI schema 2 do lệch ${reasons.join(', ')}. Hãy mở đúng báo cáo của PR đó trước. Phiên hiện tại được giữ nguyên.`;
+    return t(lang, 'jsonErr.ciMismatch', { reasons: reasons.join(', ') });
   }
   return null;
 }
@@ -209,36 +200,28 @@ function buildEvidenceMismatchMessage(data, activeModel) {
 // Validate incoming JSON strictly without mutating the active session state.
 export function validateIncomingJsonPayload(
   rawText,
-  { activeModel = null, activeReview = null, hasActiveSession = false, hasSample = true } = {},
+  { activeModel = null, activeReview = null, hasActiveSession = false, hasSample = true, lang = DEFAULT_LOCALE } = {},
 ) {
+  const recovery = t(lang, hasSample ? 'jsonErr.recoverySample' : 'jsonErr.recoveryCli');
   if (typeof rawText !== 'string' || !rawText.trim()) {
-    const recovery = hasSample ? 'mở PR mẫu [MẪU]' : 'dùng lệnh Git CLI cục bộ';
-    throw new Error(
-      `Tệp JSON trống. Hãy chọn báo cáo DiffFox (.json) hợp lệ hoặc ${recovery}. Phiên hiện tại được giữ nguyên.`,
-    );
+    throw new Error(t(lang, 'jsonErr.emptyFile', { recovery }));
   }
   let parsed;
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    throw new Error(
-      'Không đọc được tệp JSON (cú pháp không hợp lệ). Hãy kiểm tra tệp và thử lại. Phiên hiện tại được giữ nguyên.',
-    );
+    throw new Error(t(lang, 'jsonErr.invalidSyntax'));
   }
 
   if (parsed?.schema === 2 && parsed.scenarios) {
     if (!hasActiveSession || !activeModel) {
-      throw new Error(
-        'Đây là tệp kết quả CI (schema 2). Chưa có báo cáo PR đang mở để đối chiếu. Hãy mở đúng báo cáo JSON/HTML của PR trước khi nhập kết quả CI.',
-      );
+      throw new Error(t(lang, 'jsonErr.ciNoActive'));
     }
     const m = activeModel.metadata || {};
     if (!SHA_RE.test(m.baseSha || '') || !SHA_RE.test(m.headSha || '')) {
-      throw new Error(
-        'Phiên đang mở chưa có cặp SHA Git đầy đủ (base/head), không thể nhập kết quả CI schema 2. Hãy mở báo cáo HTML/JSON xuất từ Git CLI trước. Phiên hiện tại được giữ nguyên.',
-      );
+      throw new Error(t(lang, 'jsonErr.ciNoSha'));
     }
-    const mismatch = buildEvidenceMismatchMessage(parsed, activeModel);
+    const mismatch = buildEvidenceMismatchMessage(parsed, activeModel, lang);
     if (mismatch) {
       throw new Error(mismatch);
     }
@@ -246,8 +229,8 @@ export function validateIncomingJsonPayload(
     try {
       validated = validateEvidence(parsed, activeModel, activeReview?.task || m.task || '');
     } catch (err) {
-      const detail = err?.message || 'Dữ liệu CI không khớp phiên hiện tại.';
-      throw new Error(`${detail} Phiên hiện tại được giữ nguyên.`);
+      const detail = err?.message || 'Invalid CI data.';
+      throw new Error(t(lang, 'jsonErr.ciInvalid', { detail }));
     }
     for (const old of activeReview?.evidence?.scenarios || []) {
       if (
@@ -255,9 +238,7 @@ export function validateIncomingJsonPayload(
           (s) => s.id === old.id && s.requirementId === old.requirementId && s.testId === old.testId,
         )
       ) {
-        throw new Error(
-          `Bộ CI mới thiếu kịch bản đang xét · ${old.id}. Nhập bộ đầy đủ hoặc mở báo cáo mới. Phiên hiện tại được giữ nguyên.`,
-        );
+        throw new Error(t(lang, 'jsonErr.ciMissingScenario', { id: old.id }));
       }
     }
     return { kind: 'evidence', evidence: validated, raw: parsed };
@@ -267,16 +248,17 @@ export function validateIncomingJsonPayload(
   try {
     imported = importSession(parsed);
   } catch (err) {
-    const detail = err?.message || 'Báo cáo JSON không hợp lệ hoặc chứa trường bị cấm.';
-    throw new Error(`${detail} Phiên hiện tại được giữ nguyên.`);
+    const detail = err?.message || 'Invalid report JSON or forbidden fields.';
+    throw new Error(t(lang, 'jsonErr.reportInvalid', { detail }));
   }
   if (!imported.model.files?.length && !imported.model.metadata?.skipped?.length) {
-    const recovery = hasSample ? 'mở PR mẫu [MẪU]' : 'dùng lệnh Git CLI cục bộ';
-    throw new Error(
-      `Báo cáo trống: không tìm thấy thay đổi trong tệp hỗ trợ (hoặc tệp ngoài phạm vi). Hãy chọn báo cáo khác hoặc ${recovery}. Phiên hiện tại được giữ nguyên.`,
-    );
+    throw new Error(t(lang, 'jsonErr.emptyReport', { recovery }));
   }
   return { kind: 'report', raw: parsed, imported };
+}
+
+function emptyGithubDraft() {
+  return { url: '' };
 }
 
 function emptyPasteDraft() {
@@ -287,17 +269,22 @@ function emptyFoldersDraft() {
   return { title: '', task: '' };
 }
 
-export function createStartFlowController({ initialModel = null, smallReport = false } = {}) {
+const VALID_TABS = ['github_pr', 'json', 'cli', 'paste', 'folders'];
+const WORKER_TABS = new Set(['github_pr', 'paste', 'folders']);
+
+export function createStartFlowController({ initialModel = null, smallReport = false, lang = DEFAULT_LOCALE } = {}) {
   const initialView = resolveInitialView(initialModel);
   const hasSample = initialModel?.metadata?.demo === true;
   const state = {
+    lang: normalizeLocale(lang),
     view: initialView,
     hasSample,
     hasActiveSession: false,
     activeModel: null,
     activeImportMeta: null,
-    sourceTab: 'json',
+    sourceTab: smallReport ? 'json' : 'github_pr',
     drafts: {
+      github_pr: emptyGithubDraft(),
       paste: emptyPasteDraft(),
       folders: emptyFoldersDraft(),
     },
@@ -309,19 +296,22 @@ export function createStartFlowController({ initialModel = null, smallReport = f
   };
 
   const getUnavailableSource = (id) =>
-    SOURCE_CATALOG.find((item) => item.id === id && item.available === false) || null;
+    getSourceCatalog(state.lang, { hasSample: state.hasSample }).find(
+      (item) => item.id === id && item.available === false,
+    ) || null;
 
   const getWorkerNotice = (tab) => ({
     id: tab,
-    badge: '[THIẾU WORKER]',
-    title: tab === 'paste' ? 'Dán code cần Web Worker' : 'Hai thư mục cần Web Worker',
-    message:
-      'Bản báo cáo HTML rút gọn mở qua file:// không nhúng bộ phân tích cục bộ (Worker). Hãy dùng thẻ JSON / kết quả CI, lệnh Git CLI chỉ đọc commit, hoặc mở bản đầy đủ release/DiffFox.html.',
+    kind: 'worker',
+    badge: t(state.lang, 'src.workerNotice.badge'),
+    title: t(state.lang, `src.workerNotice.title.${tab}`),
+    message: t(state.lang, 'src.workerNotice.msg'),
     fallbackTab: 'json',
   });
 
   function resetDrafts() {
     state.drafts = {
+      github_pr: emptyGithubDraft(),
       paste: emptyPasteDraft(),
       folders: emptyFoldersDraft(),
     };
@@ -331,6 +321,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     return {
       ...state,
       drafts: {
+        github_pr: { ...state.drafts.github_pr },
         paste: { ...state.drafts.paste },
         folders: { ...state.drafts.folders },
       },
@@ -350,8 +341,39 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     return Boolean(state.pendingLoad && state.pendingLoad.token === token && token === state.loadToken);
   }
 
+  // Switching locale preserves pending loads, drafts, and active session untouched.
+  function setLocale(nextLang) {
+    state.lang = normalizeLocale(nextLang);
+    if (state.error?.code && state.error.code.startsWith('gh_')) {
+      const ghCode = state.error.code.slice(3);
+      state.error = {
+        ...state.error,
+        message: formatGitHubPrError({ code: ghCode, details: state.error.details || {} }, state.lang),
+      };
+    }
+    if (state.unavailableNotice) {
+      if (state.unavailableNotice.kind === 'worker') {
+        state.unavailableNotice = getWorkerNotice(state.unavailableNotice.id);
+      } else {
+        const refreshed = getUnavailableSource(state.unavailableNotice.id);
+        if (refreshed) {
+          state.unavailableNotice = {
+            id: refreshed.id,
+            badge: refreshed.badge,
+            title: refreshed.title,
+            message: refreshed.reason,
+            fallbackTab: refreshed.fallbackTab || 'cli',
+          };
+        }
+      }
+    }
+    return snapshot();
+  }
+
   function setSourceDraft(kind, draft = {}) {
-    if (kind === 'paste') {
+    if (kind === 'github_pr') {
+      state.drafts.github_pr = { url: String(draft.url || '') };
+    } else if (kind === 'paste') {
       state.drafts.paste = {
         title: String(draft.title || ''),
         task: String(draft.task || ''),
@@ -389,8 +411,13 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     state.error = null;
     state.unavailableNotice = null;
     resetDrafts();
-    if (sourceTab && ['json', 'cli', 'paste', 'folders'].includes(sourceTab)) {
-      state.sourceTab = sourceTab;
+    if (sourceTab && VALID_TABS.includes(sourceTab)) {
+      if (state.smallReport && WORKER_TABS.has(sourceTab)) {
+        state.sourceTab = 'json';
+        state.unavailableNotice = getWorkerNotice(sourceTab);
+      } else {
+        state.sourceTab = sourceTab;
+      }
     }
     return snapshot();
   }
@@ -398,10 +425,10 @@ export function createStartFlowController({ initialModel = null, smallReport = f
   function selectSourceTab(tab) {
     invalidatePendingLoad();
     state.error = null;
-    if (!['json', 'cli', 'paste', 'folders'].includes(tab)) {
+    if (!VALID_TABS.includes(tab)) {
       return snapshot();
     }
-    if (state.smallReport && (tab === 'paste' || tab === 'folders')) {
+    if (state.smallReport && WORKER_TABS.has(tab)) {
       resetDrafts();
       state.unavailableNotice = getWorkerNotice(tab);
       state.sourceTab = 'json';
@@ -418,21 +445,11 @@ export function createStartFlowController({ initialModel = null, smallReport = f
   function inspectUnavailableSource(id) {
     const item = getUnavailableSource(id);
     if (!item) return snapshot();
-    const message =
-      id === 'github_pr'
-        ? state.hasSample
-          ? 'Tính năng kết nối GitHub PR live đang ở trạng thái [CHƯA TÍCH HỢP]. DiffFox không thu token và không gọi mạng từ trang bắt đầu. Hãy dùng lệnh Git CLI chỉ đọc commit, mở báo cáo JSON cục bộ hoặc thử PR mẫu [MẪU].'
-          : 'Tính năng kết nối GitHub PR live đang ở trạng thái [CHƯA TÍCH HỢP]. DiffFox không thu token và không gọi mạng từ trang đổi nguồn. Hãy dùng lệnh Git CLI chỉ đọc commit hoặc mở báo cáo JSON cục bộ.'
-        : id === 'git_local'
-          ? state.hasSample
-            ? 'Tính năng đọc Git local trực tiếp đang ở trạng thái [CHƯA TÍCH HỢP] vì trình duyệt không cấp quyền đọc .git an toàn. Hãy chạy lệnh Git CLI để xuất review.html/review.json cục bộ hoặc thử PR mẫu [MẪU].'
-            : 'Tính năng đọc Git local trực tiếp đang ở trạng thái [CHƯA TÍCH HỢP] vì trình duyệt không cấp quyền đọc .git an toàn. Hãy chạy lệnh Git CLI để xuất review.html/review.json cục bộ hoặc mở báo cáo JSON.'
-          : item.reason;
     state.unavailableNotice = {
       id: item.id,
       badge: item.badge,
       title: item.title,
-      message,
+      message: item.reason,
       fallbackTab: item.fallbackTab || 'cli',
     };
     return snapshot();
@@ -477,12 +494,16 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     return { committed: true, stale: false, state: snapshot() };
   }
 
-  function failLoad(token, message, code = 'load_error') {
+  function failLoad(token, message, code = 'load_error', details = null) {
     if (token !== null && !isCurrentLoad(token)) {
       return { applied: false, stale: true, state: snapshot() };
     }
     state.pendingLoad = null;
-    state.error = { message: String(message || 'Không thể tải nguồn đã chọn.'), code };
+    state.error = {
+      message: String(message || t(state.lang, 'ghErr.unknown')),
+      code,
+      ...(details ? { details } : {}),
+    };
     return { applied: true, stale: false, state: snapshot() };
   }
 
@@ -500,7 +521,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
   function openSampleImmediately() {
     invalidatePendingLoad();
     if (!initialModel || !hasSample) {
-      state.error = { message: 'Không có dữ liệu PR mẫu khả dụng.', code: 'missing_sample' };
+      state.error = { message: t(state.lang, 'jsonErr.missingSample'), code: 'missing_sample' };
       return { committed: false, stale: false, state: snapshot() };
     }
     return commitLoadedSession(null, initialModel, null);
@@ -508,6 +529,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
 
   return {
     getState: snapshot,
+    setLocale,
     openStartScreen,
     selectSourceTab,
     setSourceDraft,

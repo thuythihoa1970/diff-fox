@@ -157,7 +157,12 @@ export const btn = (action, text, icon = '', cls = '', extra = '') =>
 export const ib = (action, title, icon, extra = '') =>
   btn(action, '', icon, 'icon', `title="${title}" aria-label="${title}" ${extra}`);
 export const basename = (path) => path.split('/').at(-1);
-export const states = { added: 'Thêm mới', modified: 'Đã sửa', removed: 'Đã xoá', same: 'Không đổi' };
+export const states = { added: 'Added', modified: 'Modified', removed: 'Removed', same: 'Unchanged' };
+export function getStates(lang = 'en') {
+  return lang === 'vi'
+    ? { added: 'Thêm mới', modified: 'Đã sửa', removed: 'Đã xoá', same: 'Không đổi' }
+    : states;
+}
 export const logo = `<svg width="36" height="36" viewBox="0 0 42 42" fill="none" aria-hidden="true">
   <path d="M3 3L15 11H27L39 3L36 24L21 38L6 24Z" fill="#6550ec"/>
   <path d="M3 3L18 20L6 24Z" fill="#9987ff"/><path d="M39 3L24 20L36 24Z" fill="#4731bc"/>

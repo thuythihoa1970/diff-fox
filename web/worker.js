@@ -19,8 +19,17 @@ self.onmessage = async ({ data }) => {
       if (!map.size) throw new Error('Không có tệp JS hoặc TS phù hợp trong thư mục.');
       return map;
     }
-    const before = data.paste ? new Map([['review.tsx', data.before]]) : await snapshot(data.before);
-    const after = data.paste ? new Map([['review.tsx', data.after]]) : await snapshot(data.after);
+    let before;
+    let after;
+    if (data.entries) {
+      before = new Map(data.entries.before || []);
+      after = new Map(data.entries.after || []);
+      const result = analyze(before, after, data.metadata);
+      self.postMessage({ result });
+      return;
+    }
+    before = data.paste ? new Map([['review.tsx', data.before]]) : await snapshot(data.before);
+    after = data.paste ? new Map([['review.tsx', data.after]]) : await snapshot(data.after);
     for (const path of skipped) {
       before.delete(path);
       after.delete(path);

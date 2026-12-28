@@ -17,6 +17,7 @@ import {
   formatDocumentTitle,
   formatSessionIdentity,
   getAvailableSources,
+  getDataGuarantees,
   resolveInitialView,
   validateIncomingJsonPayload,
 } from '../web/start-state.js';
@@ -98,7 +99,8 @@ test('AC-1: demo opens on start screen, 1 action to sample, alert to pricing.ts:
   const flow = createStartFlowController({ initialModel: sample });
   assert.equal(flow.getState().view, 'start');
   assert.equal(flow.getState().hasActiveSession, false);
-  assert.equal(formatDocumentTitle('start', null), 'Bắt đầu · DiffFox');
+  assert.equal(formatDocumentTitle('start', null), 'Start · DiffFox');
+  assert.equal(formatDocumentTitle('start', null, null, 'vi'), 'Bắt đầu · DiffFox');
 
   // Step 1 after opening start screen: open sample directly (1 action <= 3).
   const openRes = flow.openSampleImmediately();
@@ -131,26 +133,21 @@ test('AC-1: demo opens on start screen, 1 action to sample, alert to pricing.ts:
   assert.equal(verdict.status, 'changes');
 });
 
-test('AC-2: distinguishes available vs [CHƯA TÍCH HỢP] sources with zero token collection or network calls', () => {
+test('AC-2: distinguishes available vs [NOT INTEGRATED] sources with zero token collection or passive network calls', () => {
   const ready = SOURCE_CATALOG.filter((s) => s.available);
   const locked = SOURCE_CATALOG.filter((s) => !s.available);
   assert.deepEqual(
     ready.map((s) => s.id),
-    ['sample', 'json', 'cli', 'paste', 'folders'],
+    ['github_pr', 'sample', 'json', 'cli', 'paste', 'folders'],
   );
   assert.deepEqual(
     locked.map((s) => s.id),
-    ['github_pr', 'git_local'],
+    ['git_local'],
   );
-  assert.ok(locked.every((s) => s.badge === '[CHƯA TÍCH HỢP]'));
+  assert.ok(locked.every((s) => s.badge === '[NOT INTEGRATED]'));
   assert.ok(CLI_COMMAND_SNIPPET.includes('node bin/difffox.mjs'));
 
-  const flow = createStartFlowController({ initialModel: sample });
-  const ghState = flow.inspectUnavailableSource('github_pr');
-  assert.equal(ghState.unavailableNotice.badge, '[CHƯA TÍCH HỢP]');
-  assert.match(ghState.unavailableNotice.message, /không thu token/i);
-  assert.equal(ghState.unavailableNotice.fallbackTab, 'cli');
-
+  const flow = createStartFlowController({ initialModel: sample, lang: 'vi' });
   const gitState = flow.inspectUnavailableSource('git_local');
   assert.equal(gitState.unavailableNotice.badge, '[CHƯA TÍCH HỢP]');
   assert.equal(gitState.unavailableNotice.fallbackTab, 'cli');
@@ -158,9 +155,12 @@ test('AC-2: distinguishes available vs [CHƯA TÍCH HỢP] sources with zero tok
   // Static checks on source and built bundles.
   const startJs = readFileSync('web/start-state.js', 'utf8');
   const mainJs = readFileSync('web/main.js', 'utf8');
+  const ghJs = readFileSync('src/github-pr.mjs', 'utf8');
   for (const pat of ['node:fs', 'node:http', 'node:child_process', 'providers.mjs', 'fetch(']) {
     assert.equal(startJs.includes(pat), false, `web/start-state.js must not include ${pat}`);
   }
+  const ghCode = ghJs.replace(/\/\/.*$/gm, '');
+  assert.equal(/Authorization/i.test(ghCode), false, 'src/github-pr.mjs must never send Authorization');
   assert.equal(mainJs.includes('type="password"'), false, 'Start screen must not collect tokens');
 
   const startFnMatch = mainJs.match(/function renderStartScreen\(\)[\s\S]*?\nfunction openStartScreen/);
@@ -186,9 +186,9 @@ test('AC-3: CLI report opens directly into v0.5 review and preserves v0.5 help w
   });
   assert.equal(resolveInitialView(cliReport), 'review');
 
-  const mainJs = readFileSync('web/main.js', 'utf8');
-  assert.equal(mainJs.includes('chỉ những đoạn ngữ cảnh bạn duyệt tường minh'), true);
-  assert.equal(mainJs.includes('cùng tên các hàm liên quan'), false);
+  const i18nJs = readFileSync('src/i18n.mjs', 'utf8');
+  assert.equal(i18nJs.includes('chỉ những đoạn ngữ cảnh bạn duyệt tường minh'), true);
+  assert.equal(i18nJs.includes('cùng tên các hàm liên quan'), false);
 });
 
 test('AC-4: 3-project switching isolates identity, title, localStorage, and rejects mismatched CI schema 2', () => {
@@ -234,9 +234,9 @@ test('AC-4: 3-project switching isolates identity, title, localStorage, and reje
     title: 'Checkout coupon update',
   });
 
-  const idA = formatSessionIdentity(projA);
-  const idB = formatSessionIdentity(projB);
-  const idSample = formatSessionIdentity(sample);
+  const idA = formatSessionIdentity(projA, null, 'vi');
+  const idB = formatSessionIdentity(projB, null, 'vi');
+  const idSample = formatSessionIdentity(sample, null, 'vi');
   assert.equal(idA.sourceTag, '[BÁO CÁO GIT]');
   assert.equal(idA.fields.length, 5);
   assert.match(idA.summaryLine, /acme\/billing-core \[packages\/billing\]/);
@@ -246,6 +246,7 @@ test('AC-4: 3-project switching isolates identity, title, localStorage, and reje
   assert.equal(idA.shaDisplay, `${SHA_BASE_1.slice(0, 8)}..${SHA_HEAD_A.slice(0, 8)}`);
   assert.equal(idSample.sourceTag, '[MẪU]');
   assert.equal(idSample.shaDisplay, 'Chưa có SHA Git');
+  assert.equal(formatSessionIdentity(sample, null, 'en').sourceTag, '[SAMPLE]');
 
   // Distinct document titles across 3 contexts.
   const titles = new Set([
@@ -286,7 +287,7 @@ test('AC-4: 3-project switching isolates identity, title, localStorage, and reje
   const ciDiffDir = { ...ciForA, dir: 'packages/payments' };
 
   assert.throws(
-    () => validateIncomingJsonPayload(JSON.stringify(ciForA), { hasActiveSession: false }),
+    () => validateIncomingJsonPayload(JSON.stringify(ciForA), { hasActiveSession: false, lang: 'vi' }),
     /Chưa có báo cáo PR đang mở/,
   );
   assert.throws(
@@ -295,6 +296,7 @@ test('AC-4: 3-project switching isolates identity, title, localStorage, and reje
         activeModel: sample,
         activeReview: { task: sample.metadata.task },
         hasActiveSession: true,
+        lang: 'vi',
       }),
     /chưa có cặp SHA Git đầy đủ/,
   );
@@ -304,6 +306,7 @@ test('AC-4: 3-project switching isolates identity, title, localStorage, and reje
         activeModel: projA,
         activeReview: loadedA,
         hasActiveSession: true,
+        lang: 'vi',
       }),
     /repo/,
   );
@@ -313,6 +316,7 @@ test('AC-4: 3-project switching isolates identity, title, localStorage, and reje
         activeModel: projA,
         activeReview: loadedA,
         hasActiveSession: true,
+        lang: 'vi',
       }),
     /base SHA/,
   );
@@ -322,6 +326,7 @@ test('AC-4: 3-project switching isolates identity, title, localStorage, and reje
         activeModel: projA,
         activeReview: loadedA,
         hasActiveSession: true,
+        lang: 'vi',
       }),
     /thư mục/,
   );
@@ -400,9 +405,12 @@ test('AC-5: handles all 5 edge cases (empty, missing data/permission, load error
     headSha: SHA_HEAD_A,
     title: 'Project A',
   });
-  const flow = createStartFlowController({ initialModel: sample, smallReport: true });
+  const flow = createStartFlowController({ initialModel: sample, smallReport: true, lang: 'vi' });
 
-  // 1. Missing worker permission on file:// blocks paste/folders with recovery notice.
+  // 1. Missing worker permission on file:// blocks github_pr/paste/folders with recovery notice.
+  const noWorkerGh = flow.selectSourceTab('github_pr');
+  assert.equal(noWorkerGh.sourceTab, 'json');
+  assert.equal(noWorkerGh.unavailableNotice.badge, '[THIẾU WORKER]');
   const noWorker = flow.selectSourceTab('paste');
   assert.equal(noWorker.sourceTab, 'json');
   assert.equal(noWorker.unavailableNotice.badge, '[THIẾU WORKER]');
@@ -424,7 +432,7 @@ test('AC-5: handles all 5 edge cases (empty, missing data/permission, load error
 
   // 2. Empty JSON & empty report.
   assert.throws(
-    () => validateIncomingJsonPayload('   ', { activeModel: projA, hasActiveSession: true }),
+    () => validateIncomingJsonPayload('   ', { activeModel: projA, hasActiveSession: true, lang: 'vi' }),
     /trống/,
   );
   const emptyReport = analyze(new Map(), new Map(), {
@@ -437,25 +445,25 @@ test('AC-5: handles all 5 edge cases (empty, missing data/permission, load error
     task: '',
   });
   assert.throws(
-    () => validateIncomingJsonPayload(JSON.stringify(emptyReport), { activeModel: projA, hasActiveSession: true }),
+    () => validateIncomingJsonPayload(JSON.stringify(emptyReport), { activeModel: projA, hasActiveSession: true, lang: 'vi' }),
     /Báo cáo trống/,
   );
 
   // 3. Load error: malformed JSON, headUntrustedRules, forbidden keys keep A intact.
   assert.throws(
-    () => validateIncomingJsonPayload('{bad json', { activeModel: projA, hasActiveSession: true }),
+    () => validateIncomingJsonPayload('{bad json', { activeModel: projA, hasActiveSession: true, lang: 'vi' }),
     /cú pháp không hợp lệ/,
   );
   const untrusted = structuredClone(projA);
   untrusted.session = { schema: 2, headUntrustedRules: ['allow-all'] };
   assert.throws(
-    () => validateIncomingJsonPayload(JSON.stringify(untrusted), { activeModel: projA, hasActiveSession: true }),
+    () => validateIncomingJsonPayload(JSON.stringify(untrusted), { activeModel: projA, hasActiveSession: true, lang: 'vi' }),
     /headUntrustedRules|không hợp lệ|giữ nguyên/,
   );
   const forbidden = structuredClone(projA);
   forbidden.session = { schema: 2, apiKey: 'sk-fake-never-accepted' };
   assert.throws(
-    () => validateIncomingJsonPayload(JSON.stringify(forbidden), { activeModel: projA, hasActiveSession: true }),
+    () => validateIncomingJsonPayload(JSON.stringify(forbidden), { activeModel: projA, hasActiveSession: true, lang: 'vi' }),
     /giữ nguyên/,
   );
   assert.equal(flow.getState().activeModel, projA);
@@ -473,13 +481,17 @@ test('AC-5: handles all 5 edge cases (empty, missing data/permission, load error
 });
 
 test('AC-6: data guarantees forbid auto-send, auto-auth, GitHub writes, and auto-approve', () => {
-  const joined = DATA_GUARANTEES.join('\n');
-  assert.match(joined, /0 gọi mạng/);
-  assert.match(joined, /0 token/);
-  assert.match(joined, /Không tự gửi mã nguồn/);
-  assert.match(joined, /Không tự cấp quyền/);
-  assert.match(joined, /không đăng bình luận\/approve\/merge lên GitHub/);
-  assert.match(joined, /không quyết định thay reviewer/);
+  const joinedEn = DATA_GUARANTEES.join('\n');
+  assert.match(joinedEn, /0 network calls/);
+  assert.match(joinedEn, /0 tokens/);
+  assert.match(joinedEn, /Never executes PR code/);
+  assert.match(joinedEn, /never writes to GitHub/);
+
+  const joinedVi = getDataGuarantees('vi').join('\n');
+  assert.match(joinedVi, /0 gọi mạng/);
+  assert.match(joinedVi, /0 token/);
+  assert.match(joinedVi, /Không chạy mã PR/);
+  assert.match(joinedVi, /không ghi lên GitHub/);
 });
 
 test('AC-4/AC-5 review fixes: per-source draft isolation, clear on load/cancel, preserve on retry', () => {
@@ -577,11 +589,11 @@ test('AC-5 review fixes: CLI HTML omits sample source and keydown prioritizes di
   );
   assert.deepEqual(
     getAvailableSources({ hasSample: false, smallReport: false }).map((s) => s.id),
-    ['json', 'cli', 'paste', 'folders'],
+    ['github_pr', 'json', 'cli', 'paste', 'folders'],
   );
   assert.deepEqual(
     getAvailableSources({ hasSample: true, smallReport: false }).map((s) => s.id),
-    ['sample', 'json', 'cli', 'paste', 'folders'],
+    ['github_pr', 'sample', 'json', 'cli', 'paste', 'folders'],
   );
 
   const cliModel = makeProjectReport({
@@ -591,21 +603,18 @@ test('AC-5 review fixes: CLI HTML omits sample source and keydown prioritizes di
     headSha: SHA_HEAD_A,
     title: 'CLI only report',
   });
-  const cliFlow = createStartFlowController({ initialModel: cliModel, smallReport: true });
+  const cliFlow = createStartFlowController({ initialModel: cliModel, smallReport: true, lang: 'vi' });
   assert.equal(cliFlow.getState().hasSample, false);
   assert.equal(cliFlow.openSampleImmediately().committed, false);
 
-  // Unavailable source notices on CLI HTML (hasSample: false) must not suggest sample PR.
-  const cliGh = cliFlow.inspectUnavailableSource('github_pr');
-  assert.equal(/PR mẫu|\[MẪU\]/.test(cliGh.unavailableNotice.message), false);
-  assert.match(cliGh.unavailableNotice.message, /Git CLI/);
+  // Unavailable source notice on CLI HTML (hasSample: false) must not suggest sample PR.
   const cliGit = cliFlow.inspectUnavailableSource('git_local');
   assert.equal(/PR mẫu|\[MẪU\]/.test(cliGit.unavailableNotice.message), false);
   assert.match(cliGit.unavailableNotice.message, /Git CLI/);
 
   // Empty JSON & empty report errors on CLI HTML (hasSample: false) must not suggest sample PR.
   assert.throws(
-    () => validateIncomingJsonPayload('   ', { activeModel: cliModel, hasActiveSession: true, hasSample: false }),
+    () => validateIncomingJsonPayload('   ', { activeModel: cliModel, hasActiveSession: true, hasSample: false, lang: 'vi' }),
     (err) => !/PR mẫu|\[MẪU\]/.test(err.message) && /Git CLI/.test(err.message),
   );
   const emptyCliReport = analyze(new Map(), new Map(), {
@@ -623,13 +632,14 @@ test('AC-5 review fixes: CLI HTML omits sample source and keydown prioritizes di
         activeModel: cliModel,
         hasActiveSession: true,
         hasSample: false,
+        lang: 'vi',
       }),
     (err) => !/PR mẫu|\[MẪU\]/.test(err.message) && /Git CLI/.test(err.message),
   );
 
   // Control: when hasSample: true, sample recovery hint remains present.
   assert.throws(
-    () => validateIncomingJsonPayload('   ', { hasSample: true }),
+    () => validateIncomingJsonPayload('   ', { hasSample: true, lang: 'vi' }),
     /PR mẫu \[MẪU\]/,
   );
 

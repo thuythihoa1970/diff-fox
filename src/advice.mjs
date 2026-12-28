@@ -1,5 +1,6 @@
 import { evaluate } from './decisions.mjs';
 import { reviewSignals } from './ai.mjs';
+import { isGitHubScopeIncomplete, t } from './i18n.mjs';
 // Advice is a pure function of report evidence and explicit reviewer decisions.
 // A heuristic never becomes a blocking finding without human confirmation.
 export const labels = {
@@ -13,6 +14,23 @@ export const tiers = {
   tip: 'Nên cải thiện',
   accepted: 'Đã xác minh',
 };
+
+export function getLabels(lang = 'vi') {
+  return {
+    changes: t(lang, 'advice.status.changes'),
+    review: t(lang, 'advice.status.review'),
+    ready: t(lang, 'advice.status.ready'),
+  };
+}
+
+export function getTiers(lang = 'vi') {
+  return {
+    block: t(lang, 'advice.tier.block'),
+    check: t(lang, 'advice.tier.check'),
+    tip: t(lang, 'advice.tier.tip'),
+    accepted: t(lang, 'advice.tier.accepted'),
+  };
+}
 
 export function validateChecks(data, headSha) {
   if (!headSha || data?.headSha !== headSha)
@@ -44,7 +62,7 @@ export function difference(before, after) {
     return false;
   });
 }
-function thresholdTests(before, after) {
+function thresholdTests(before, after, lang = 'vi') {
   const limits = [
     ...new Set(
       [
@@ -53,19 +71,17 @@ function thresholdTests(before, after) {
       ].map((m) => m[1]),
     ),
   ];
-  if (!limits.length) return 'Thử cả nhánh đúng và sai. Đối chiếu kết quả với yêu cầu cũ và mới.';
+  if (!limits.length) return t(lang, 'advice.finding.guardActionDefault');
   const examples = limits.slice(0, 2).flatMap((value) => {
     const step = 10 ** -(value.split('.')[1]?.length || 0);
     return [-1, 0, 1].map((i) => Number((Number(value) + step * i).toFixed(8)));
   });
-  return (
-    'Thêm test biên, thử các giá trị ' +
-    [...new Set(examples)].join(', ') +
-    '. Xác nhận nhánh cần chạy theo task.'
-  );
+  return t(lang, 'advice.finding.guardActionRange', {
+    values: [...new Set(examples)].join(', '),
+  });
 }
-function condition(text) {
-  return text || 'không có điều kiện trực tiếp';
+function condition(text, lang = 'vi') {
+  return text || t(lang, 'advice.finding.noCondition');
 }
 const short = (text) => String(text).replace(/\s+/g, ' ').trim().slice(0, 160);
 const changed = (a, b) => short(a) !== short(b);
@@ -74,7 +90,7 @@ function isProductionNode(n) {
 }
 const marker = (path, line) => (path ? path + (line ? ':' + line : '') : '');
 
-export function findings(model) {
+export function findings(model, { lang = 'vi' } = {}) {
   const out = [],
     nodes = new Map(model.nodes.map((n) => [n.id, n]));
   const add = (kind, id, title, detail, action, location = '', node = '', rule = '') => {
@@ -87,12 +103,9 @@ export function findings(model) {
     add(
       failed ? 'block' : 'check',
       'test:' + i,
-      (failed ? 'Test thất bại · ' : 'Chờ kết quả · ') + c.name,
-      c.detail || (failed ? 'Kết quả kiểm thử trong báo cáo là failed.' : 'Chưa có kết quả cuối cùng.'),
-      c.suggestion ||
-        (failed
-          ? 'Sửa nguyên nhân và chạy lại test này trên commit mới.'
-          : 'Đợi kiểm thử hoàn tất trước khi kết luận.'),
+      t(lang, failed ? 'advice.finding.testFailed' : 'advice.finding.testPending', { name: c.name }),
+      c.detail || t(lang, failed ? 'advice.finding.testFailedDetail' : 'advice.finding.testPendingDetail'),
+      c.suggestion || t(lang, failed ? 'advice.finding.testFailedAction' : 'advice.finding.testPendingAction'),
       marker(c.path, c.line),
       c.symbol,
       'test',
@@ -108,9 +121,9 @@ export function findings(model) {
     add(
       'block',
       'syntax:' + out.length,
-      'Lỗi cú pháp mới',
+      t(lang, 'advice.finding.syntaxTitle'),
       d.text,
-      'Sửa cú pháp ở dòng này rồi chạy lại trình biên dịch và DiffFox.',
+      t(lang, 'advice.finding.syntaxAction'),
       marker(d.path, d.line),
       '',
       'syntax',
@@ -119,11 +132,9 @@ export function findings(model) {
     add(
       'check',
       'baseline',
-      'Lỗi cú pháp có sẵn',
-      'Có ' +
-        (current.length - fresh.length) +
-        ' lỗi cú pháp tương tự bản trước. Sơ đồ có thể thiếu liên kết.',
-      'Kiểm tra bằng cấu hình dự án để xác nhận phạm vi bị ảnh hưởng.',
+      t(lang, 'advice.finding.baselineTitle'),
+      t(lang, 'advice.finding.baselineDetail', { count: current.length - fresh.length }),
+      t(lang, 'advice.finding.baselineAction'),
       '',
       '',
       'baseline',
@@ -133,11 +144,9 @@ export function findings(model) {
     add(
       'check',
       'contract:' + out.length,
-      args ? 'Lời gọi có thể sai số đối số' : 'Kiểm tra liên kết tới khai báo',
+      t(lang, args ? 'advice.finding.contractArity' : 'advice.finding.contractRef'),
       'TS' + d.code + ' · ' + d.text,
-      args
-        ? 'So sánh chữ ký hàm mới với lời gọi này. Cập nhật đối số hoặc giữ tương thích cho nơi gọi cũ.'
-        : 'Kiểm tra tên export, import và đường dẫn. Chạy kiểm tra kiểu bằng cấu hình thực của dự án.',
+      t(lang, args ? 'advice.finding.contractArityAction' : 'advice.finding.contractRefAction'),
       marker(d.path, d.line),
       d.owner,
       'contract',
@@ -156,14 +165,14 @@ export function findings(model) {
       add(
         'check',
         'lost:' + k,
-        still ? 'Không còn xác định được đích gọi ' + to.name : 'Mất liên kết tới ' + to.name,
+        t(lang, still ? 'advice.finding.lostStill' : 'advice.finding.lostGone', { name: to.name }),
         still
-          ? `${n.name} vẫn gọi ${still.name} ở dòng ${still.line}, nhưng bản mới không tìm được đích cũ.`
-          : `Trước PR, ${n.name} gọi ${site.invocation}. Bản mới không còn liên kết này.`,
+          ? t(lang, 'advice.finding.lostStillDetail', { from: n.name, call: still.name, line: still.line })
+          : t(lang, 'advice.finding.lostGoneDetail', { from: n.name, invocation: site.invocation }),
         still
-          ? 'Kiểm tra khai báo và import. Cập nhật nơi gọi nếu hàm đã đổi tên hoặc bị xoá.'
-          : `Kiểm tra bước thay thế cho ${to.name}. So sánh đầu ra của ${n.name} với cùng dữ liệu đầu vào trước và sau PR.`,
-        marker(n.path, still?.line || site.line) + (still ? '' : ' (trước PR)'),
+          ? t(lang, 'advice.finding.lostStillAction')
+          : t(lang, 'advice.finding.lostGoneAction', { name: to.name }),
+        marker(n.path, still?.line || site.line) + (still ? '' : t(lang, 'common.beforePrSuffix')),
         n.id,
         'removed',
       );
@@ -176,9 +185,9 @@ export function findings(model) {
       add(
         'check',
         'frequency:' + k,
-        'Số vị trí gọi ' + to.name + ' đã đổi',
-        `Trong ${n.name}, có ${prev.length} vị trí trước PR và ${post.length} vị trí sau PR.`,
-        'Kiểm tra đường đi từng nhánh để tránh bỏ sót hoặc lặp thao tác.',
+        t(lang, 'advice.finding.freqTitle', { name: to.name }),
+        t(lang, 'advice.finding.freqDetail', { from: n.name, before: prev.length, after: post.length }),
+        t(lang, 'advice.finding.freqAction'),
         marker(n.path, post[0].line),
         n.id,
         'frequency',
@@ -192,9 +201,9 @@ export function findings(model) {
         add(
           'check',
           'await:' + k + i,
-          'Đã bỏ await khi gọi ' + to.name,
-          `${n.name} không còn chờ trực tiếp kết quả của ${b.invocation}.`,
-          'Kiểm tra thứ tự xử lý và nhánh lỗi khi Promise bị từ chối. Giữ await nếu bước sau phụ thuộc kết quả.',
+          t(lang, 'advice.finding.awaitTitle', { name: to.name }),
+          t(lang, 'advice.finding.awaitDetail', { from: n.name, invocation: b.invocation }),
+          t(lang, 'advice.finding.awaitAction'),
           marker(n.path, b.line),
           n.id,
           'await',
@@ -204,9 +213,9 @@ export function findings(model) {
       add(
         'check',
         'guard:' + k + i,
-        'Điều kiện gọi ' + to.name + ' đã đổi',
-        `${condition(a.guard)} → ${condition(b.guard)}`,
-        thresholdTests(a.guard, b.guard),
+        t(lang, 'advice.finding.guardTitle', { name: to.name }),
+        `${condition(a.guard, lang)} → ${condition(b.guard, lang)}`,
+        thresholdTests(a.guard, b.guard, lang),
         marker(n.path, b.line),
         n.id,
         'guard',
@@ -234,9 +243,9 @@ export function findings(model) {
         add(
           'check',
           'branch:' + n.id,
-          'Nhánh xử lý thay đổi trong ' + n.name,
-          `${a || 'chưa có nhánh'} → ${b || 'đã bỏ nhánh'}`,
-          thresholdTests(a, b),
+          t(lang, 'advice.finding.branchTitle', { name: n.name }),
+          `${a || t(lang, 'advice.finding.branchNoneBefore')} → ${b || t(lang, 'advice.finding.branchNoneAfter')}`,
+          thresholdTests(a, b, lang),
           marker(n.path, after[i]?.line || n.current.line),
           n.id,
           'guard',
@@ -255,9 +264,13 @@ export function findings(model) {
       add(
         'tip',
         'return:' + n.id,
-        'Bổ sung test hồi quy cho ' + n.name,
-        `${affected.length} luồng cũ có thể nhận kết quả khác. ${short(a) || 'Không có return'} → ${short(b) || 'Không có return'}.`,
-        'So sánh kết quả trước và sau với cùng dữ liệu ở ' + affected.slice(0, 3).join(', ') + '.',
+        t(lang, 'advice.finding.returnTitle', { name: n.name }),
+        t(lang, 'advice.finding.returnDetail', {
+          count: affected.length,
+          before: short(a) || t(lang, 'advice.finding.returnNone'),
+          after: short(b) || t(lang, 'advice.finding.returnNone'),
+        }),
+        t(lang, 'advice.finding.returnAction', { targets: affected.slice(0, 3).join(', ') }),
         marker(n.path, n.current.steps.find((s) => s.kind === 'return')?.line || n.current.line),
         n.id,
         'returns',
@@ -273,11 +286,11 @@ export function findings(model) {
     add(
       'tip',
       'tests',
-      'Chưa thấy thay đổi ở tệp test',
-      'Có thay đổi mã nguồn, nhưng không có tệp kiểm thử được nhận diện trong diff. Test cũ có thể đã bao phủ.',
-      'Kiểm tra bộ test hiện tại' +
-        (n ? ' cho ' + n.name : '') +
-        '. Bổ sung một ca thành công và một ca biên nếu còn thiếu.',
+      t(lang, 'advice.finding.noTestsTitle'),
+      t(lang, 'advice.finding.noTestsDetail'),
+      t(lang, 'advice.finding.noTestsAction', {
+        target: n ? (lang === 'en' ? ' for ' : ' cho ') + n.name : '',
+      }),
       n ? marker(n.path, n.current.line) : '',
       n?.id,
       'coverage',
@@ -286,15 +299,16 @@ export function findings(model) {
   return out;
 }
 
-export function assess(model, rows, review, signals = findings(model)) {
+export function assess(model, rows, review, signals = findings(model, { lang: 'vi' }), { lang = 'vi' } = {}) {
+  const localizedLabels = getLabels(lang);
   const cases = evaluate(model, rows, review),
     tasks = rows.filter((r) => r.kind === 'task');
   const previous = (review.carried || []).map((f) => ({
     ...f,
     rule: 'carried',
     kind: 'check',
-    detail: 'Vấn đề được giữ từ lần kiểm tra trước. Cần reviewer đánh giá lại.',
-    action: 'Đối chiếu bằng chứng mới trước khi đóng vấn đề này.',
+    detail: t(lang, 'advice.finding.carriedDetail'),
+    action: t(lang, 'advice.finding.carriedAction'),
   }));
   const items = [...signals, ...reviewSignals(model, review), ...previous].map((f) => {
     const choice = review.findings?.[f.id];
@@ -332,7 +346,9 @@ export function assess(model, rows, review, signals = findings(model)) {
       row: c.row.key,
       title: c.row.requirementId + ' · ' + c.reason,
       detail: c.row.text,
-      action: 'Đối chiếu ' + (c.scenario?.testId || 'biên bản') + ' và kiểm tra lại sau khi sửa.',
+      action: t(lang, 'advice.finding.behaviorAction', {
+        test: c.scenario?.testId || (lang === 'en' ? 'record' : 'biên bản'),
+      }),
       location: c.scenario?.path ? c.scenario.path + ':' + c.scenario.line : '',
     });
   const failed = rows.filter((r) => review.results[r.key]?.status === 'fail');
@@ -341,9 +357,9 @@ export function assess(model, rows, review, signals = findings(model)) {
       tier: 'block',
       kind: 'block',
       id: row.key,
-      title: 'Reviewer đã báo vấn đề · ' + row.text,
-      detail: review.results[row.key].note || 'Mục này chưa đạt yêu cầu.',
-      action: 'Xử lý nhận xét rồi kiểm tra lại mục này.',
+      title: t(lang, 'advice.finding.reviewerIssue', { text: row.text }),
+      detail: review.results[row.key].note || t(lang, 'advice.finding.reviewerIssueDefault'),
+      action: t(lang, 'advice.finding.reviewerIssueAction'),
       row: row.key,
       node: row.ids[0],
     });
@@ -352,47 +368,59 @@ export function assess(model, rows, review, signals = findings(model)) {
       tier: 'block',
       kind: 'block',
       id: 'reviewer-tests',
-      title: 'Reviewer báo test thất bại',
-      detail: 'Kết quả kiểm thử chưa đạt.',
-      action: 'Sửa lỗi và chạy lại bộ test trên phiên bản mới.',
+      title: t(lang, 'advice.finding.reviewerTests'),
+      detail: t(lang, 'advice.finding.reviewerTestsDetail'),
+      action: t(lang, 'advice.finding.reviewerTestsAction'),
     });
   const levels = ['block', 'check', 'tip', 'accepted'];
   items.sort((a, b) => levels.indexOf(a.tier) - levels.indexOf(b.tier));
   const counts = Object.fromEntries(levels.map((t) => [t, items.filter((x) => x.tier === t).length]));
   const pending = [];
+  // Incomplete or unverified GitHub PR scope ALWAYS blocks `ready`, even if review.outside === true.
+  if (isGitHubScopeIncomplete(model)) {
+    const gh = model.metadata.github;
+    const reasonList = Array.isArray(gh?.incompleteReasons) && gh.incompleteReasons.length
+      ? gh.incompleteReasons.join(', ')
+      : 'incomplete_scope';
+    pending.push(t(lang, 'advice.pending.githubIncomplete', { reasons: reasonList }));
+  }
   const missing = cases.filter((c) => c.state === 'unknown');
   if (missing.length)
     pending.push(
-      missing.length + ' ca chưa xác minh. ' + missing[0].row.requirementId + ' · ' + missing[0].reason,
+      t(lang, 'advice.pending.unknownCases', {
+        count: missing.length,
+        req: missing[0].row.requirementId,
+        reason: missing[0].reason,
+      }),
     );
-  if (review.outdated) pending.push('Kết quả nhập cần được đối chiếu lại với phiên bản này.');
-  if (!model.files.length) pending.push('Chưa có thay đổi mã hỗ trợ để đánh giá.');
-  if (!rows.some((r) => r.kind === 'task')) pending.push('Thêm yêu cầu task trước khi kết luận.');
+  if (review.outdated) pending.push(t(lang, 'advice.pending.outdated'));
+  if (!model.files.length) pending.push(t(lang, 'advice.pending.noFiles'));
+  if (!rows.some((r) => r.kind === 'task')) pending.push(t(lang, 'advice.pending.noTask'));
   const remaining = rows.filter((r) => !['pass', 'fail'].includes(review.results[r.key]?.status)).length;
-  if (remaining) pending.push('Kiểm tra ' + remaining + ' mục trong checklist.');
+  if (remaining) pending.push(t(lang, 'advice.pending.checklist', { count: remaining }));
   const viewed = new Set(review.viewed);
   const unread = model.files.filter((f) => !viewed.has(f.path)).length;
-  if (unread) pending.push('Xem ' + unread + ' tệp còn lại.');
-  if (model.metadata.skipped?.length && !review.outside) pending.push('Kiểm tra các tệp ngoài phạm vi.');
-  if (!review.confirm && !review.testsFailed)
-    pending.push('Xác nhận kết quả test và phạm vi trong Tổng kết review.');
+  if (unread) pending.push(t(lang, 'advice.pending.unread', { count: unread }));
+  if (model.metadata.skipped?.length && !review.outside) pending.push(t(lang, 'advice.pending.outside'));
+  if (!review.confirm && !review.testsFailed) pending.push(t(lang, 'advice.pending.confirm'));
   const status = counts.block ? 'changes' : counts.check || pending.length ? 'review' : 'ready';
   const lead = items[0];
   const reason =
     counts.block || counts.check
       ? lead.title
       : status === 'ready'
-        ? 'Các mục đã xác nhận, không còn vấn đề chặn merge trong phạm vi đã xem.'
-        : 'Chưa thấy lỗi chặn merge. ' + pending[0];
-  return { status, label: labels[status], reason, pending, counts, items, cases };
+        ? t(lang, 'advice.readyReason')
+        : t(lang, 'advice.reviewLead', { pending: pending[0] });
+  return { status, label: localizedLabels[status], reason, pending, counts, items, cases };
 }
 
-export function commentFor(item) {
+export function commentFor(item, { lang = 'vi' } = {}) {
   return [
     (item.location ? item.location + ' · ' : '') + item.title,
     item.quote
-      ? 'Khớp dòng mã · ' +
-        (item.reasoning === 'unverified' ? 'Chưa xác minh nội dung' : 'Reviewer đã đánh giá')
+      ? t(lang, 'advice.matchedLine') +
+        ' · ' +
+        t(lang, item.reasoning === 'unverified' ? 'advice.reasoning.unverified' : 'advice.reasoning.dismissed')
       : '',
     item.detail,
     item.action,

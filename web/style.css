@@ -2810,3 +2810,155 @@ main {
     grid-template-columns: 1fr;
   }
 }
+
+/* DF-603: EN/VI toggle, Public GitHub PR preview, and inline scope strip (grayscale-safe) */
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #cfd5e3;
+  border-radius: 999px;
+  background: #f5f6fa;
+  padding: 2px;
+  gap: 2px;
+  flex: none;
+}
+.lang-btn {
+  min-width: 34px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #464f66;
+  border: 1px solid transparent;
+}
+.lang-btn:hover {
+  background: #e9ecf5;
+  color: #202336;
+}
+.lang-btn.active {
+  background: #202336;
+  color: #ffffff;
+  border-color: #202336;
+}
+.gh-target-line {
+  font-size: 0.83rem;
+  line-height: 1.45;
+  color: #2d354a;
+  background: #f6f7fb;
+  border: 1px solid #d7dce8;
+  border-radius: 9px;
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+}
+.gh-target-line.is-error {
+  border: 1.5px solid #9f2938;
+  background: #fff3f4;
+  color: #6d1925;
+}
+.gh-tech-details {
+  border: 1px solid #dde2ed;
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: #fbfcfe;
+  font-size: 0.82rem;
+}
+.gh-tech-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: #363e54;
+}
+.gh-tech-details ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 5px;
+  color: #4a5368;
+}
+.gh-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.83rem;
+  font-weight: 600;
+  color: #202336;
+  background: #f0edff;
+  border: 1px solid #cbc1ff;
+  border-radius: 999px;
+  padding: 5px 12px;
+}
+.gh-scope-bar {
+  margin: 12px 0;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gh-scope-bar.is-incomplete {
+  border: 2px solid #202336;
+  background: #fff7ed;
+}
+.gh-scope-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.gh-scope-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1.5px solid #202336;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: #ffffff;
+  color: #202336;
+  flex: none;
+}
+.gh-scope-badge.is-incomplete {
+  background: #202336;
+  color: #ffffff;
+}
+.gh-scope-details {
+  font-size: 0.82rem;
+  color: #363e54;
+}
+.gh-scope-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: #2d354a;
+}
+.gh-scope-body {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #dde2ed;
+  display: grid;
+  gap: 8px;
+}
+.gh-scope-shas {
+  display: grid;
+  gap: 3px;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+.gh-scope-warn {
+  margin: 0;
+  color: #6d1925;
+  font-weight: 600;
+}
+.gh-scope-group ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+.gh-scope-group code {
+  font-size: 0.77rem;
+}
