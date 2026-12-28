@@ -49,6 +49,7 @@ export function getStartGuideSteps(lang = DEFAULT_LOCALE, { hasSample = true, sm
 
 const SOURCE_DEFS = Object.freeze([
   Object.freeze({ id: 'git_local', available: true, group: 'ready' }),
+  Object.freeze({ id: 'github_private', available: true, group: 'ready' }),
   Object.freeze({ id: 'github_pr', available: true, group: 'ready', requiresWorker: true }),
   Object.freeze({ id: 'sample', available: true, group: 'ready' }),
   Object.freeze({ id: 'json', available: true, group: 'ready' }),
@@ -88,6 +89,9 @@ function resolveSourceTag(meta, importMeta, lang) {
   if (meta.demo) return t(lang, 'sourceTag.sample');
   if (meta.localGit?.provider === 'local_git' || meta.scope === 'local_git') {
     return t(lang, 'sourceTag.localGit');
+  }
+  if (meta.github?.provider === 'github_private' || meta.scope === 'github_private') {
+    return t(lang, 'sourceTag.githubPrivate');
   }
   if (meta.github?.provider === 'github_public' || meta.scope === 'github_public') {
     return t(lang, 'sourceTag.githubPublic');
@@ -281,6 +285,10 @@ function emptyLocalGitDraft() {
   };
 }
 
+function emptyGithubPrivateDraft() {
+  return { profileId: '', repo: '', prNumber: '' };
+}
+
 function emptyGithubDraft() {
   return { url: '' };
 }
@@ -293,7 +301,7 @@ function emptyFoldersDraft() {
   return { title: '', task: '' };
 }
 
-const VALID_TABS = ['git_local', 'github_pr', 'json', 'cli', 'paste', 'folders'];
+const VALID_TABS = ['git_local', 'github_private', 'github_pr', 'json', 'cli', 'paste', 'folders'];
 const WORKER_TABS = new Set(['github_pr', 'paste', 'folders']);
 
 export function createStartFlowController({ initialModel = null, smallReport = false, lang = DEFAULT_LOCALE } = {}) {
@@ -309,6 +317,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
     sourceTab: smallReport ? 'json' : 'git_local',
     drafts: {
       git_local: emptyLocalGitDraft(),
+      github_private: emptyGithubPrivateDraft(),
       github_pr: emptyGithubDraft(),
       paste: emptyPasteDraft(),
       folders: emptyFoldersDraft(),
@@ -337,6 +346,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
   function resetDrafts() {
     state.drafts = {
       git_local: emptyLocalGitDraft(),
+      github_private: emptyGithubPrivateDraft(),
       github_pr: emptyGithubDraft(),
       paste: emptyPasteDraft(),
       folders: emptyFoldersDraft(),
@@ -348,6 +358,7 @@ export function createStartFlowController({ initialModel = null, smallReport = f
       ...state,
       drafts: {
         git_local: { ...state.drafts.git_local },
+        github_private: { ...state.drafts.github_private },
         github_pr: { ...state.drafts.github_pr },
         paste: { ...state.drafts.paste },
         folders: { ...state.drafts.folders },
@@ -383,6 +394,14 @@ export function createStartFlowController({ initialModel = null, smallReport = f
         ...state.error,
         message: formatLocalGitError({ code: lgCode }, state.lang),
       };
+    } else if (state.error?.code && state.error.code.startsWith('ghpriv_')) {
+      const privCode = state.error.code.slice(7);
+      const msgKey = `ghPriv.err.${privCode}`;
+      const localized = t(state.lang, msgKey);
+      state.error = {
+        ...state.error,
+        message: localized === msgKey ? t(state.lang, 'ghPriv.err.github_private_error') : localized,
+      };
     }
     if (state.unavailableNotice) {
       if (state.unavailableNotice.kind === 'worker') {
@@ -417,6 +436,13 @@ export function createStartFlowController({ initialModel = null, smallReport = f
         dir: draft.dir !== undefined ? String(draft.dir || '') : prev.dir,
         includeUntracked:
           draft.includeUntracked !== undefined ? Boolean(draft.includeUntracked) : prev.includeUntracked,
+      };
+    } else if (kind === 'github_private') {
+      const prev = state.drafts.github_private;
+      state.drafts.github_private = {
+        profileId: draft.profileId !== undefined ? String(draft.profileId || '') : prev.profileId,
+        repo: draft.repo !== undefined ? String(draft.repo || '') : prev.repo,
+        prNumber: draft.prNumber !== undefined ? String(draft.prNumber || '') : prev.prNumber,
       };
     } else if (kind === 'github_pr') {
       state.drafts.github_pr = { url: String(draft.url || '') };

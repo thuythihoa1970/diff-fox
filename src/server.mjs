@@ -12,6 +12,10 @@ import {
   inspectLocalRepo,
   loadLocalGitReview,
 } from './git-local.mjs';
+import {
+  PrivateGitHubError,
+  createPrivateGitHubRegistry,
+} from './github-private.mjs';
 import { sanitizeReportForOutput } from './session.mjs';
 import { redactSecrets } from './shared.mjs';
 
@@ -22,8 +26,21 @@ const LOCAL_GIT_ENDPOINTS = new Set([
   '/api/local-git/check',
 ]);
 
-function safeErrText(msg, fallback = 'Yêu cầu không hợp lệ.') {
-  return redactSecrets(String(msg || fallback), { redactLocalPaths: true });
+const PRIVATE_GITHUB_ENDPOINTS = new Set([
+  '/api/github-private/pair',
+  '/api/github-private/status',
+  '/api/github-private/load',
+  '/api/github-private/check',
+  '/api/github-private/switch-account',
+  '/api/github-private/revoke-repo',
+  '/api/github-private/revoke-account',
+]);
+
+function safeErrText(msg, fallback = 'Yêu cầu không hợp lệ.', extraSecrets = []) {
+  return redactSecrets(String(msg || fallback), {
+    secrets: extraSecrets,
+    redactLocalPaths: true,
+  });
 }
 
 function equal(a, b) {
@@ -38,9 +55,14 @@ export function server({
   fetcher,
   repos = [],
   localGitTestHooks = null,
+  githubPrivate = null,
 } = {}) {
   const localRepoRegistry = createLocalRepoRegistry(repos);
-  return createServer(async (req, res) => {
+  const privateGitHubRegistry = createPrivateGitHubRegistry({
+    env,
+    ...(githubPrivate && typeof githubPrivate === 'object' ? githubPrivate : {}),
+  });
+  const srv = createServer(async (req, res) => {
     const path = req.url;
     const port = req.socket.localPort;
     const origin = req.headers.origin;
@@ -144,6 +166,152 @@ export function server({
         return null;
       }
     };
+
+    if (PRIVATE_GITHUB_ENDPOINTS.has(path)) {
+      const own = origin === 'http://' + host;
+      const paired = !!pair && !!allowedOrigin && origin === allowedOrigin;
+      if (!own && !paired) {
+        return json(
+          { error: 'Origin not allowed for private GitHub bridge.', code: 'forbidden_origin' },
+          403,
+        );
+      }
+      if (paired) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-DiffFox-Private-Pair');
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      }
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204).end();
+        return;
+      }
+      if (req.method !== 'POST' || !req.headers['content-type']?.startsWith('application/json')) {
+        return json({ error: 'Invalid request method or content type.', code: 'invalid_request' }, 400);
+      }
+      const rawPairHeader = req.headers['x-difffox-private-pair'];
+      const pairCode = typeof rawPairHeader === 'string' ? rawPairHeader.trim() : '';
+      if (!pairCode) {
+        return json({ error: 'Private pairing code required.', code: 'pairing_required' }, 403);
+      }
+      if (pairCode === 'local' || !privateGitHubRegistry.findGrant(pairCode)) {
+        return json({ error: 'Invalid or expired private pairing code.', code: 'invalid_pairing' }, 403);
+      }
+      const controller = new AbortController();
+      res.once('close', () => {
+        if (!res.writableEnded) controller.abort();
+      });
+      const chunks = [];
+      let bytes = 0;
+      for await (const chunk of req) {
+        bytes += chunk.length;
+        if (bytes > 200000) {
+          return json({ error: 'Request payload too large.', code: 'payload_too_large' }, 413);
+        }
+        chunks.push(chunk);
+      }
+      let input;
+      try {
+        input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        return json({ error: 'Invalid JSON payload.', code: 'invalid_json' }, 400);
+      }
+      try {
+        if (path === '/api/github-private/pair') {
+          return json(privateGitHubRegistry.pair({ pairCode, profileId: input?.profileId || null }));
+        }
+        if (path === '/api/github-private/status') {
+          return json(
+            privateGitHubRegistry.status({
+              pairCode,
+              bridgeSessionId: input?.bridgeSessionId,
+              expectedEpoch: input?.expectedEpoch,
+            }),
+          );
+        }
+        if (path === '/api/github-private/switch-account') {
+          return json(
+            privateGitHubRegistry.switchAccount({
+              pairCode,
+              bridgeSessionId: input?.bridgeSessionId,
+              expectedEpoch: input?.expectedEpoch,
+              targetProfileId: input?.targetProfileId ?? input?.profileId,
+            }),
+          );
+        }
+        if (path === '/api/github-private/revoke-repo') {
+          return json(
+            privateGitHubRegistry.revokeRepo({
+              pairCode,
+              bridgeSessionId: input?.bridgeSessionId,
+              expectedEpoch: input?.expectedEpoch,
+              profileId: input?.profileId,
+              repo: input?.repo,
+            }),
+          );
+        }
+        if (path === '/api/github-private/revoke-account') {
+          return json(
+            privateGitHubRegistry.revokeAccount({
+              pairCode,
+              bridgeSessionId: input?.bridgeSessionId,
+              expectedEpoch: input?.expectedEpoch,
+              profileId: input?.profileId,
+            }),
+          );
+        }
+        if (path === '/api/github-private/load') {
+          const result = await privateGitHubRegistry.loadPr({
+            pairCode,
+            bridgeSessionId: input?.bridgeSessionId,
+            expectedEpoch: input?.expectedEpoch,
+            profileId: input?.profileId,
+            repo: input?.repo,
+            prNumber: input?.prNumber,
+            signal: controller.signal,
+          });
+          return json(result);
+        }
+        if (path === '/api/github-private/check') {
+          const result = await privateGitHubRegistry.checkPr({
+            pairCode,
+            bridgeSessionId: input?.bridgeSessionId,
+            expectedEpoch: input?.expectedEpoch,
+            profileId: input?.profileId,
+            repo: input?.repo,
+            prNumber: input?.prNumber,
+            expectedHeadSha: input?.expectedHeadSha || '',
+            expectedBaseSha: input?.expectedBaseSha || '',
+            probedSources: input?.probedSources || {},
+            trigger: input?.trigger || 'action',
+            signal: controller.signal,
+          });
+          return json(result, result.ok === false ? 403 : 200);
+        }
+      } catch (err) {
+        if (res.destroyed || res.writableEnded) return;
+        const secrets = privateGitHubRegistry.getRedactionSecrets();
+        if (err instanceof PrivateGitHubError) {
+          const payload = {
+            error: safeErrText(err.message, err.code, secrets),
+            code: err.code,
+          };
+          if (err.details?.resetAt) payload.resetAt = err.details.resetAt;
+          if (err.details?.oldHeadSha) payload.oldHeadSha = err.details.oldHeadSha;
+          if (err.details?.newHeadSha) payload.newHeadSha = err.details.newHeadSha;
+          return json(payload, err.status || 400);
+        }
+        return json(
+          {
+            error: safeErrText(err?.message, 'Private GitHub bridge error.', secrets),
+            code: 'github_private_error',
+          },
+          500,
+        );
+      }
+      return;
+    }
 
     if (LOCAL_GIT_ENDPOINTS.has(path)) {
       const guarded = await guardLoopbackPost();
@@ -396,4 +564,6 @@ export function server({
       res.writeHead(500).end('Run npm run build');
     }
   });
+  srv.githubPrivateRegistry = privateGitHubRegistry;
+  return srv;
 }

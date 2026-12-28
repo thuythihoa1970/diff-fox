@@ -9,6 +9,12 @@ import {
   verifyPacketReview,
 } from './ai.mjs';
 import { extractSideSource } from './context.mjs';
+import {
+  buildRedactedPrivateMetadata,
+  isPrivateGitHubModel,
+  PRIVATE_REVOKED_BLOCKER_TITLE,
+  privateProgressKey,
+} from './github-private-state.mjs';
 import { modelName, providerName } from './models.mjs';
 import { computeTaskVersion, planReview } from './plan.mjs';
 import { packetHash, sanitizeOutgoingPacket } from './run-core.mjs';
@@ -37,6 +43,14 @@ export const FORBIDDEN_AI_EXPORT_KEYS = Object.freeze([
   'pairing',
   'pairingCode',
   'token',
+  'githubToken',
+  'accessToken',
+  'installationToken',
+  'authHeader',
+  'credentials',
+  'privateGrant',
+  'privatePairCode',
+  'bridgeSessionId',
 ]);
 
 export const FORBIDDEN_SESSION_KEYS = Object.freeze([
@@ -52,6 +66,14 @@ export const FORBIDDEN_SESSION_KEYS = Object.freeze([
   'env',
   'headers',
   'headUntrustedRules',
+  'githubToken',
+  'accessToken',
+  'installationToken',
+  'authHeader',
+  'credentials',
+  'privateGrant',
+  'privatePairCode',
+  'bridgeSessionId',
 ]);
 
 const UNTRUSTED_RULES_SOURCES = new Set(['head', 'pr-head', 'pr_head', 'pr/head', 'untrusted']);
@@ -1867,13 +1889,66 @@ function sanitizeModelCore(
 }
 
 export function portable(model, review = {}, advice = { items: [], cases: [] }, withNotes = false, opts = {}) {
-  const effectiveScope = collectEffectiveRevokedScope(review, opts.revokedScope);
   const redactOpts = {
     env: opts.env || null,
     secretEnvOnly: true,
     secrets: opts.secrets || [],
     redactLocalPaths: true,
   };
+  // DF-606: Full revocation or expired auth lease exports a neutral redacted skeleton only.
+  if (isPrivateGitHubModel(model)) {
+    const authState = review?.privateAuthState || model?.metadata?.github?.privateBridge?.authState;
+    if (
+      authState?.status === 'repo_revoked' ||
+      authState?.status === 'account_revoked' ||
+      authState?.status === 'lease_expired'
+    ) {
+      const isLease = authState.status === 'lease_expired';
+      const blockerCount = Number(authState.neutralBlockerCount || review?.privateNeutralBlockers || 0);
+      return redactDeep(
+        {
+          schema: model?.schema || 1,
+          files: [],
+          nodes: [],
+          edges: [],
+          stats: { diagnostics: [], contracts: [] },
+          impacts: [],
+          metadata: buildRedactedPrivateMetadata(model, authState),
+          openIssues:
+            blockerCount > 0
+              ? [{ title: PRIVATE_REVOKED_BLOCKER_TITLE, count: blockerCount, redacted: true }]
+              : [],
+          observations: [],
+          revocationRedacted: !isLease,
+          leaseExpiredRedacted: isLease,
+          session: {
+            sessionSchema: SESSION_SCHEMA,
+            exportedWithNotes: false,
+            scope: { dir: '', excludedPaths: [], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
+            redactions: [
+              {
+                kind: 'private_auth',
+                reason: isLease ? 'auth_lease_expired' : authState.reason || 'access_revoked',
+              },
+            ],
+            decisions: {
+              results: {},
+              findings: {},
+              links: {},
+              viewed: [],
+              testsFailed: false,
+              outside: false,
+              summary: '',
+              retainedAI: [],
+              carried: [],
+            },
+          },
+        },
+        redactOpts,
+      );
+    }
+  }
+  const effectiveScope = collectEffectiveRevokedScope(review, opts.revokedScope);
   const redactions = [];
   const priorRedactions = Array.isArray(review?.importMeta?.redactions) ? review.importMeta.redactions : [];
   for (const r of priorRedactions) {
@@ -3601,6 +3676,12 @@ export function importSession(rawOrObject, opts = {}) {
 export function sessionKeys(input) {
   const fullTag = fingerprint(JSON.stringify(input));
   const m = input?.metadata || {};
+  if (isPrivateGitHubModel(input)) {
+    return {
+      active: privateProgressKey(input),
+      legacy: [],
+    };
+  }
   const isLocalGit = m.localGit?.provider === 'local_git' || m.scope === 'local_git';
   if (isLocalGit) {
     const lg = m.localGit || {};
