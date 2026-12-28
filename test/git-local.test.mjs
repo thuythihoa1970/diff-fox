@@ -840,3 +840,164 @@ test('3-project isolation (including duplicate basenames), EN/VI localization, a
   assert.match(mainJs, /case 'json-out':[\s\S]{0,2500}ensureLocalGitFreshBeforeAction/);
   assert.match(mainJs, /case 'download-json':[\s\S]{0,200}ensureLocalGitFreshBeforeAction/);
 });
+
+test('AC-2: core.fileMode=false still tracks Git-recorded mode-only changes in staged, commits, and working while ignoring working-tree chmod', async (t) => {
+  const root = makeTempDir('difffox-fm-false-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repoDir = join(root, 'repo');
+  mkdirSync(join(repoDir, 'src'), { recursive: true });
+  const git = initRepo(repoDir);
+  writeFileSync(join(repoDir, 'src/script.sh'), '#!/bin/sh\necho ok\n');
+  chmodSync(join(repoDir, 'src/script.sh'), 0o644);
+  commitAll(git, 'base');
+
+  // Switch core.fileMode=false and stage an index-only executable bit change.
+  git('config', 'core.fileMode', 'false');
+  git('update-index', '--chmod=+x', 'src/script.sh');
+  const gitCachedRaw = git('diff', '--cached', '--raw').toString('utf8');
+  assert.match(gitCachedRaw, /:100644 100755 .*\tsrc\/script\.sh/);
+
+  const bridge = await startBridge({ repos: [repoDir] });
+  t.after(bridge.close);
+  const st = await fetchLocalGitStatus(bridge.clientOpts());
+  const repoId = st.repos[0].repoId;
+
+  // 1. Staged scope detects 100644 -> 100755 across Scope Strip, Markdown, and JSON.
+  const staged = (await loadLocalGitSession({ repoId, scopeMode: 'staged' }, bridge.clientOpts())).model;
+  assert.equal(staged.metadata.localGit.fileModeTracked, false);
+  assert.deepEqual(staged.metadata.localGit.modeChanges, [
+    { path: 'src/script.sh', oldMode: '100644', newMode: '100755', bucket: 'staged', contentUnchanged: true },
+  ]);
+  assert.match(formatLocalGitScopeLine(staged.metadata.localGit, 'en'), /1 mode-only/);
+  assert.match(formatLocalGitScopeLine(staged.metadata.localGit, 'vi'), /1 chỉ đổi quyền/);
+  const stagedR = makeReadyReview(staged, '');
+  const stagedMd = markdown(staged, stagedR.rows, stagedR.review, 'comment', '', [], { lang: 'en' });
+  assert.match(stagedMd, /100644 → 100755/);
+  assert.match(stagedMd, /commit\/index modes tracked/);
+  const stagedJson = portable(staged, stagedR.review, assess(staged, stagedR.rows, stagedR.review), true);
+  assert.equal(stagedJson.metadata.localGit.modeChanges.length, 1);
+  assert.equal(stagedJson.metadata.localGit.modeChanges[0].bucket, 'staged');
+
+  // 2. Working scope also includes the staged mode change (matching `git diff HEAD`), NOT misclassified as reverted.
+  const working = (await loadLocalGitSession({ repoId, scopeMode: 'working' }, bridge.clientOpts())).model;
+  assert.equal(working.metadata.localGit.coverage.unverified.length, 0);
+  assert.deepEqual(working.metadata.localGit.modeChanges, [
+    { path: 'src/script.sh', oldMode: '100644', newMode: '100755', bucket: 'staged', contentUnchanged: true },
+  ]);
+
+  // 3. Unstaged scope stays no_diff even if working-tree chmod toggles when core.fileMode=false.
+  chmodSync(join(repoDir, 'src/script.sh'), 0o755);
+  await assert.rejects(
+    () => loadLocalGitSession({ repoId, scopeMode: 'unstaged' }, bridge.clientOpts()),
+    (err) => err.code === 'no_diff',
+  );
+  chmodSync(join(repoDir, 'src/script.sh'), 0o644);
+  await assert.rejects(
+    () => loadLocalGitSession({ repoId, scopeMode: 'unstaged' }, bridge.clientOpts()),
+    (err) => err.code === 'no_diff',
+  );
+
+  // 4. Commit the mode-only change and verify `commits` scope detects 100644 -> 100755.
+  const baseSha = git('rev-parse', 'HEAD').toString('utf8').trim();
+  git('commit', '-qm', 'chmod +x script');
+  const commits = (
+    await loadLocalGitSession(
+      { repoId, scopeMode: 'commits', baseRef: baseSha, headRef: 'HEAD', direct: true },
+      bridge.clientOpts(),
+    )
+  ).model;
+  assert.deepEqual(commits.metadata.localGit.modeChanges, [
+    { path: 'src/script.sh', oldMode: '100644', newMode: '100755', bucket: 'commits', contentUnchanged: true },
+  ]);
+  assert.match(formatLocalGitScopeLine(commits.metadata.localGit, 'en'), /1 mode-only/);
+  const commitsR = makeReadyReview(commits, '');
+  const commitsMd = markdown(commits, commitsR.rows, commitsR.review, 'comment', '', [], { lang: 'vi' });
+  assert.match(commitsMd, /100644 → 100755/);
+  assert.match(commitsMd, /vẫn theo dõi mode commit\/index/);
+  const commitsJson = portable(commits, commitsR.review, assess(commits, commitsR.rows, commitsR.review), true);
+  assert.equal(commitsJson.metadata.localGit.modeChanges[0].bucket, 'commits');
+});
+
+test('AC-3: detects conversion rule drift via .git/info/attributes and untracked .gitattributes in T1->T2 and post-open freshness check', async (t) => {
+  const root = makeTempDir('difffox-conv-drift-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repoDir = join(root, 'repo');
+  mkdirSync(join(repoDir, 'src'), { recursive: true });
+  const git = initRepo(repoDir);
+  writeFileSync(join(repoDir, 'src/a.ts'), 'export function price() { return 10; }\n');
+  commitAll(git, 'base');
+  writeFileSync(join(repoDir, 'src/a.ts'), 'export function price() { return 20; }\n');
+
+  const infoAttrPath = join(repoDir, '.git/info/attributes');
+  mkdirSync(join(repoDir, '.git/info'), { recursive: true });
+
+  let injectAttrOnT1 = false;
+  const hooks = {
+    onAfterT1: () => {
+      if (injectAttrOnT1) {
+        injectAttrOnT1 = false;
+        writeFileSync(infoAttrPath, '*.ts filter=trap\n');
+      }
+    },
+  };
+  const bridge = await startBridge({ repos: [repoDir], localGitTestHooks: hooks });
+  t.after(bridge.close);
+  const st = await fetchLocalGitStatus(bridge.clientOpts());
+  const repoId = st.repos[0].repoId;
+
+  // Case A: Post-open .git/info/attributes change while HEAD, index, and working-tree bytes stay identical.
+  for (const mode of ['working', 'unstaged']) {
+    if (existsSync(infoAttrPath)) rmSync(infoAttrPath);
+    const loaded = (await loadLocalGitSession({ repoId, scopeMode: mode }, bridge.clientOpts())).model;
+    const { rows, review } = makeReadyReview(loaded, '[REQ-01] Price [price]');
+    assert.equal(canApprove(loaded, rows, review), true);
+
+    writeFileSync(infoAttrPath, '*.ts filter=trap\n');
+    const check = await verifyLocalGitSessionFreshness(loaded, review, bridge.clientOpts());
+    assert.equal(check.verified, false);
+    assert.equal(check.status, 'source_changed');
+    assert.ok(check.changedParts.includes('conversion_rules'), `Expected conversion_rules in ${check.changedParts}`);
+    assert.equal(review.confirm, false);
+    assert.equal(review.notes[0].text, 'Keep this reviewer note!');
+    assert.equal(canApprove(loaded, rows, review), false);
+
+    const md = markdown(loaded, rows, review, 'approve', '', findings(loaded, { lang: 'en' }), { lang: 'en' });
+    assert.match(md, /## Comment/);
+    assert.match(md, /source\\?_changed/);
+    assert.match(md, /conversion\\?_rules/);
+
+    const exported = portable(loaded, review, assess(loaded, rows, review), true);
+    assert.equal(exported.metadata.localGit.exportedFreshness.status, 'source_changed');
+    assert.equal(exported.session.decisions.localGitFreshness.status, 'source_changed');
+    assert.ok(exported.session.decisions.localGitFreshness.changedParts.includes('conversion_rules'));
+    const reimported = importSession(exported);
+    assert.equal(isLocalGitFreshnessBlocked(reimported.model, reimported.review), true);
+    assert.equal(canApprove(reimported.model, rows, reimported.review), false);
+  }
+
+  // Case B: T1 -> T2 drift via .git/info/attributes returns HTTP 409 source_changed with conversion_rules.
+  rmSync(infoAttrPath);
+  injectAttrOnT1 = true;
+  await assert.rejects(
+    () => loadLocalGitSession({ repoId, scopeMode: 'working' }, bridge.clientOpts()),
+    (err) =>
+      err.status === 409 &&
+      err.code === 'source_changed' &&
+      Array.isArray(err.details?.changedParts) &&
+      err.details.changedParts.includes('conversion_rules'),
+  );
+  rmSync(infoAttrPath);
+
+  // Case C: Untracked .gitattributes change after open triggers source_changed (conversion_rules).
+  const loadedC = (await loadLocalGitSession({ repoId, scopeMode: 'working' }, bridge.clientOpts())).model;
+  const rC = makeReadyReview(loadedC, '[REQ-01] Price [price]');
+  assert.equal(canApprove(loadedC, rC.rows, rC.review), true);
+  writeFileSync(join(repoDir, '.gitattributes'), '*.ts working-tree-encoding=UTF-16\n');
+  const checkC = await verifyLocalGitSessionFreshness(loadedC, rC.review, bridge.clientOpts());
+  assert.equal(checkC.verified, false);
+  assert.equal(checkC.status, 'source_changed');
+  assert.ok(checkC.changedParts.includes('conversion_rules'));
+  assert.equal(rC.review.confirm, false);
+  assert.equal(rC.review.notes[0].text, 'Keep this reviewer note!');
+  assert.equal(canApprove(loadedC, rC.rows, rC.review), false);
+});

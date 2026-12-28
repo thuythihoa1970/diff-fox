@@ -3260,3 +3260,9 @@ main {
   padding: 7px 10px;
   font-size: 0.81rem;
 }
+.btn.primary.tiny {
+  color: #fff;
+  padding: 3px 10px;
+  justify-content: center;
+  text-align: center;
+}

@@ -923,6 +923,7 @@ function evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, candidate
   const rulesDetected = new Set();
   const affectedPaths = new Set();
   const unverifiedPaths = new Map(); // path -> rules array
+  const perPathRules = [];
 
   const hasAutoCrlf = configInfo.autocrlf === 'true' || configInfo.autocrlf === 'input';
   if (hasAutoCrlf) rulesDetected.add(`core.autocrlf=${configInfo.autocrlf}`);
@@ -945,36 +946,47 @@ function evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, candidate
     }
 
     const fileUnverifiedReasons = [];
+    const fileRuleLabels = [];
     let fileAffected = hasAutoCrlf;
 
     if (typeof resolved.filter === 'string' && resolved.filter) {
       const label = `filter=${resolved.filter}`;
       rulesDetected.add(label);
       fileUnverifiedReasons.push(label);
+      fileRuleLabels.push(label);
       fileAffected = true;
     }
     if (typeof resolved['working-tree-encoding'] === 'string' && resolved['working-tree-encoding']) {
       const label = `working-tree-encoding=${resolved['working-tree-encoding']}`;
       rulesDetected.add(label);
       fileUnverifiedReasons.push(label);
+      fileRuleLabels.push(label);
       fileAffected = true;
     }
     if (typeof resolved.eol === 'string' && resolved.eol) {
-      rulesDetected.add(`eol=${resolved.eol}`);
+      const label = `eol=${resolved.eol}`;
+      rulesDetected.add(label);
+      fileRuleLabels.push(label);
       fileAffected = true;
     }
     if (resolved.text === true) {
       rulesDetected.add('text');
+      fileRuleLabels.push('text');
       fileAffected = true;
     } else if (resolved.text === 'auto') {
       rulesDetected.add('text=auto');
+      fileRuleLabels.push('text=auto');
       fileAffected = true;
     }
     if (resolved.ident === true) {
       rulesDetected.add('ident');
+      fileRuleLabels.push('ident');
       fileAffected = true;
     }
 
+    if (fileRuleLabels.length > 0) {
+      perPathRules.push([relPath, fileRuleLabels.sort()]);
+    }
     if (fileAffected) affectedPaths.add(relPath);
     if (fileUnverifiedReasons.length > 0) unverifiedPaths.set(relPath, fileUnverifiedReasons);
   }
@@ -984,7 +996,24 @@ function evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, candidate
     rulesDetected: [...rulesDetected].sort(),
     affectedPaths: [...affectedPaths].sort(),
     unverifiedPaths,
+    perPathRules,
   };
+}
+
+function buildConversionRulesDigest(configInfo, conv) {
+  return sha256Full(
+    JSON.stringify({
+      autocrlf: configInfo?.autocrlf || '',
+      coreEol: configInfo?.coreEol || '',
+      fileModeTracked: Boolean(configInfo?.fileModeTracked),
+      rulesDetected: conv?.rulesDetected || [],
+      affectedPaths: conv?.affectedPaths || [],
+      unverifiedEntries: conv?.unverifiedPaths
+        ? [...conv.unverifiedPaths.entries()].sort(([a], [b]) => a.localeCompare(b))
+        : [],
+      perPathRules: conv?.perPathRules || [],
+    }),
+  );
 }
 
 async function getObjectFormat(repoReal, configInfo, signal) {
@@ -1249,9 +1278,9 @@ function computeTrackedLayerState(repoReal, headMap, indexInfo, dir, { objectFor
     const ixOid = ix?.oid || null;
 
     const stagedContentChanged = Boolean(hOid !== ixOid);
+    // Git always records mode changes between HEAD and index regardless of core.fileMode.
     const stagedModeChanged = Boolean(
-      fileModeTracked &&
-        h &&
+      h &&
         ix &&
         hMode.startsWith('100') &&
         ixMode.startsWith('100') &&
@@ -1275,6 +1304,7 @@ function computeTrackedLayerState(repoReal, headMap, indexInfo, dir, { objectFor
         const wOid = w.oid;
         const wMode = fileModeTracked ? w.normalizedMode : null;
         const contentDiff = wOid !== ixOid;
+        // core.fileMode governs ONLY working-tree mode comparisons (index -> working).
         const modeDiff = Boolean(
           fileModeTracked &&
             ixMode.startsWith('100') &&
@@ -1293,11 +1323,14 @@ function computeTrackedLayerState(repoReal, headMap, indexInfo, dir, { objectFor
           }
         }
         // Detect staged change reverted in working tree (HEAD === Working !== Index).
+        // When core.fileMode=false, working tree inherits index mode per Git so staged mode edits are not reverted.
+        const effectiveWorkMode = fileModeTracked ? wMode : ixMode;
         if (
           isStaged &&
           h &&
           w.oid === hOid &&
-          (!fileModeTracked || (!w.modeUnverifiable && wMode === hMode))
+          (!fileModeTracked || !w.modeUnverifiable) &&
+          effectiveWorkMode === hMode
         ) {
           revertedInWorkingPaths.push(p);
         }
@@ -1326,6 +1359,8 @@ function sha256Full(text) {
 
 function computeSnapshotParts({
   repoReal,
+  dotGit,
+  configInfo,
   headState,
   baseSha,
   headRefSha,
@@ -1394,19 +1429,37 @@ function computeSnapshotParts({
   const parts = {
     head: headDigest,
   };
+  let conv = null;
   if (scopeMode === 'staged') {
     parts.index = indexDigest;
-  } else if (scopeMode === 'unstaged') {
+  } else if (scopeMode === 'unstaged' || scopeMode === 'working') {
     parts.index = indexDigest;
-    parts.working_tree = sha256Full(JSON.stringify(trackedWorkRows));
-    if (fileModeTracked) parts.working_tree_mode = sha256Full(JSON.stringify(trackedModeRows));
-  } else if (scopeMode === 'working') {
-    parts.index = indexDigest;
-    parts.working_tree = sha256Full(JSON.stringify([...trackedWorkRows, ...untrackedRows]));
-    if (fileModeTracked) parts.working_tree_mode = sha256Full(JSON.stringify(trackedModeRows));
-    if (includeUntracked) {
-      parts.untracked = sha256Full(JSON.stringify(untrackedPaths.filter((p) => inDir(p, dir))));
+    if (scopeMode === 'unstaged') {
+      parts.working_tree = sha256Full(JSON.stringify(trackedWorkRows));
+    } else {
+      parts.working_tree = sha256Full(JSON.stringify([...trackedWorkRows, ...untrackedRows]));
+      if (includeUntracked) {
+        parts.untracked = sha256Full(JSON.stringify(untrackedPaths.filter((p) => inDir(p, dir))));
+      }
     }
+    if (fileModeTracked) parts.working_tree_mode = sha256Full(JSON.stringify(trackedModeRows));
+    const candidateAttrPaths = new Set();
+    for (const p of workPaths) candidateAttrPaths.add(p);
+    if (includeUntracked && scopeMode === 'working') {
+      for (const p of untrackedPaths) {
+        if (inDir(p, dir)) candidateAttrPaths.add(p);
+      }
+    }
+    conv = evaluateConversionRulesForPaths(
+      repoReal,
+      dotGit,
+      configInfo || { autocrlf: '', coreEol: '', fileModeTracked },
+      [...candidateAttrPaths].sort(),
+    );
+    parts.conversion_rules = buildConversionRulesDigest(
+      configInfo || { autocrlf: '', coreEol: '', fileModeTracked },
+      conv,
+    );
   }
 
   const fingerprint = sha256Full(
@@ -1418,7 +1471,7 @@ function computeSnapshotParts({
       parts,
     }),
   );
-  return { fingerprint, parts };
+  return { fingerprint, parts, conv };
 }
 
 function diffPartNames(prevParts = {}, nextParts = {}) {
@@ -1432,7 +1485,7 @@ function diffPartNames(prevParts = {}, nextParts = {}) {
 
 export async function inspectLocalRepo(entry, { dir = '', signal = null, testHooks = null } = {}) {
   const safeDir = validateDirOption(dir);
-  const { repoReal, configInfo } = validateLocalRepoRoot(entry.rawPath, entry.name);
+  const { repoReal, dotGit, configInfo } = validateLocalRepoRoot(entry.rawPath, entry.name);
   const objectFormat = await getObjectFormat(repoReal, configInfo, signal);
   const headState = await resolveHeadState(repoReal, configInfo, signal);
   const refs = await listRefs(repoReal, configInfo, signal);
@@ -1524,10 +1577,11 @@ export async function loadLocalGitReview(entry, opts = {}) {
   const testHooks = opts.testHooks || null;
   const task = typeof opts.task === 'string' ? opts.task : '';
 
-  const { repoReal, dotGit, configInfo } = validateLocalRepoRoot(entry.rawPath, entry.name);
-  const objectFormat = await getObjectFormat(repoReal, configInfo, signal);
+  const initialRoot = validateLocalRepoRoot(entry.rawPath, entry.name);
+  const objectFormat = await getObjectFormat(initialRoot.repoReal, initialRoot.configInfo, signal);
 
   const captureState = async () => {
+    const { repoReal, dotGit, configInfo } = validateLocalRepoRoot(entry.rawPath, entry.name);
     const headState = await resolveHeadState(repoReal, configInfo, signal);
     let baseRef = '';
     let baseSha = '';
@@ -1590,6 +1644,8 @@ export async function loadLocalGitReview(entry, opts = {}) {
 
     const snap = computeSnapshotParts({
       repoReal,
+      dotGit,
+      configInfo,
       headState,
       baseSha,
       headRefSha: headSha,
@@ -1607,6 +1663,9 @@ export async function loadLocalGitReview(entry, opts = {}) {
     });
 
     return {
+      repoReal,
+      dotGit,
+      configInfo,
       headState,
       baseRef,
       baseSha,
@@ -1620,11 +1679,13 @@ export async function loadLocalGitReview(entry, opts = {}) {
       untrackedInDir,
       layers,
       snap,
+      conv: snap.conv,
     };
   };
 
   // Phase 1 snapshot (T1) before reading contents or running static analysis.
   const t1 = await captureState();
+  const { repoReal, dotGit, configInfo } = t1;
   if (typeof testHooks?.onAfterT1 === 'function') {
     await testHooks.onAfterT1({ repoReal, scopeMode, t1 });
   }
@@ -1668,7 +1729,7 @@ export async function loadLocalGitReview(entry, opts = {}) {
       const a = t1.baseMap.get(p);
       const b = t1.headMap.get(p);
       if (!a && !b) continue;
-      if (a && b && a.oid === b.oid && (!configInfo.fileModeTracked || a.mode === b.mode)) continue;
+      if (a && b && a.oid === b.oid && a.mode === b.mode) continue;
       changedPaths.push(p);
     }
     buckets.committed = changedPaths.length;
@@ -1696,7 +1757,7 @@ export async function loadLocalGitReview(entry, opts = {}) {
         pushUniqueUnverified({ path: displayPath, previousPath: displayPrev, reason: 'symlink' });
         continue;
       }
-      if (!displayPrev && a && b && a.oid === b.oid && configInfo.fileModeTracked && a.mode !== b.mode) {
+      if (!displayPrev && a && b && a.oid === b.oid && a.mode !== b.mode) {
         modeChanges.push({
           path: displayPath,
           oldMode: a.mode,
@@ -1766,7 +1827,7 @@ export async function loadLocalGitReview(entry, opts = {}) {
         pushUniqueUnverified({ path: displayPath, previousPath: displayPrev, reason: 'symlink' });
         continue;
       }
-      if (!displayPrev && a && b && a.oid === b.oid && configInfo.fileModeTracked && a.mode !== b.mode) {
+      if (!displayPrev && a && b && a.oid === b.oid && a.mode !== b.mode) {
         modeChanges.push({
           path: displayPath,
           oldMode: a.mode,
@@ -1798,12 +1859,7 @@ export async function loadLocalGitReview(entry, opts = {}) {
   } else {
     // Working-tree modes: 'unstaged' (Index -> Working) or 'working' (HEAD -> Working).
     const isWorkingMode = scopeMode === 'working';
-    const candidateAttrPaths = new Set();
-    for (const p of t1.layers.workEntries.keys()) if (inDir(p, safeDir)) candidateAttrPaths.add(p);
-    if (includeUntracked) {
-      for (const p of t1.untrackedInDir) candidateAttrPaths.add(p);
-    }
-    const conv = evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, [...candidateAttrPaths].sort());
+    const conv = t1.conv || evaluateConversionRulesForPaths(repoReal, dotGit, configInfo, []);
     rawByteComparison = {
       active: conv.active,
       rulesDetected: conv.rulesDetected,
@@ -1885,15 +1941,22 @@ export async function loadLocalGitReview(entry, opts = {}) {
       const oldOid = baseEntry?.oid || null;
       const newOid = workEntry?.kind === 'file' ? workEntry.oid : null;
       const oldMode = baseEntry?.mode || null;
-      const newMode = workEntry?.kind === 'file' && configInfo.fileModeTracked ? workEntry.normalizedMode : null;
+      const indexEntry = isUntracked ? null : t1.indexInfo.stage0.get(p);
+      // In working mode (HEAD -> working), when core.fileMode=false a tracked file inherits its index mode (matching Git).
+      const newMode =
+        workEntry?.kind === 'file'
+          ? configInfo.fileModeTracked
+            ? workEntry.normalizedMode
+            : indexEntry?.mode || null
+          : null;
       const contentChanged = oldOid !== newOid;
       const modeChanged = Boolean(
-        configInfo.fileModeTracked &&
-          baseEntry &&
+        baseEntry &&
           workEntry?.kind === 'file' &&
           oldMode?.startsWith('100') &&
           newMode?.startsWith('100') &&
-          oldMode !== newMode,
+          oldMode !== newMode &&
+          (configInfo.fileModeTracked || isWorkingMode),
       );
 
       if (!contentChanged && !modeChanged) continue;
@@ -2151,7 +2214,7 @@ export async function checkLocalGitSnapshot(entry, opts = {}) {
   const signal = opts.signal || null;
   const testHooks = opts.testHooks || null;
 
-  const { repoReal, configInfo } = validateLocalRepoRoot(entry.rawPath, entry.name);
+  const { repoReal, dotGit, configInfo } = validateLocalRepoRoot(entry.rawPath, entry.name);
   const objectFormat = await getObjectFormat(repoReal, configInfo, signal);
   const headState = await resolveHeadState(repoReal, configInfo, signal);
 
@@ -2208,6 +2271,8 @@ export async function checkLocalGitSnapshot(entry, opts = {}) {
   });
   const snap = computeSnapshotParts({
     repoReal,
+    dotGit,
+    configInfo,
     headState,
     baseSha,
     headRefSha,
