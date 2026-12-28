@@ -209,11 +209,12 @@ function buildEvidenceMismatchMessage(data, activeModel) {
 // Validate incoming JSON strictly without mutating the active session state.
 export function validateIncomingJsonPayload(
   rawText,
-  { activeModel = null, activeReview = null, hasActiveSession = false } = {},
+  { activeModel = null, activeReview = null, hasActiveSession = false, hasSample = true } = {},
 ) {
   if (typeof rawText !== 'string' || !rawText.trim()) {
+    const recovery = hasSample ? 'mở PR mẫu [MẪU]' : 'dùng lệnh Git CLI cục bộ';
     throw new Error(
-      'Tệp JSON trống. Hãy chọn báo cáo DiffFox (.json) hợp lệ hoặc mở PR mẫu [MẪU]. Phiên hiện tại được giữ nguyên.',
+      `Tệp JSON trống. Hãy chọn báo cáo DiffFox (.json) hợp lệ hoặc ${recovery}. Phiên hiện tại được giữ nguyên.`,
     );
   }
   let parsed;
@@ -270,8 +271,9 @@ export function validateIncomingJsonPayload(
     throw new Error(`${detail} Phiên hiện tại được giữ nguyên.`);
   }
   if (!imported.model.files?.length && !imported.model.metadata?.skipped?.length) {
+    const recovery = hasSample ? 'mở PR mẫu [MẪU]' : 'dùng lệnh Git CLI cục bộ';
     throw new Error(
-      'Báo cáo trống: không tìm thấy thay đổi trong tệp hỗ trợ (hoặc tệp ngoài phạm vi). Hãy chọn báo cáo khác hoặc mở PR mẫu [MẪU]. Phiên hiện tại được giữ nguyên.',
+      `Báo cáo trống: không tìm thấy thay đổi trong tệp hỗ trợ (hoặc tệp ngoài phạm vi). Hãy chọn báo cáo khác hoặc ${recovery}. Phiên hiện tại được giữ nguyên.`,
     );
   }
   return { kind: 'report', raw: parsed, imported };
@@ -416,11 +418,21 @@ export function createStartFlowController({ initialModel = null, smallReport = f
   function inspectUnavailableSource(id) {
     const item = getUnavailableSource(id);
     if (!item) return snapshot();
+    const message =
+      id === 'github_pr'
+        ? state.hasSample
+          ? 'Tính năng kết nối GitHub PR live đang ở trạng thái [CHƯA TÍCH HỢP]. DiffFox không thu token và không gọi mạng từ trang bắt đầu. Hãy dùng lệnh Git CLI chỉ đọc commit, mở báo cáo JSON cục bộ hoặc thử PR mẫu [MẪU].'
+          : 'Tính năng kết nối GitHub PR live đang ở trạng thái [CHƯA TÍCH HỢP]. DiffFox không thu token và không gọi mạng từ trang đổi nguồn. Hãy dùng lệnh Git CLI chỉ đọc commit hoặc mở báo cáo JSON cục bộ.'
+        : id === 'git_local'
+          ? state.hasSample
+            ? 'Tính năng đọc Git local trực tiếp đang ở trạng thái [CHƯA TÍCH HỢP] vì trình duyệt không cấp quyền đọc .git an toàn. Hãy chạy lệnh Git CLI để xuất review.html/review.json cục bộ hoặc thử PR mẫu [MẪU].'
+            : 'Tính năng đọc Git local trực tiếp đang ở trạng thái [CHƯA TÍCH HỢP] vì trình duyệt không cấp quyền đọc .git an toàn. Hãy chạy lệnh Git CLI để xuất review.html/review.json cục bộ hoặc mở báo cáo JSON.'
+          : item.reason;
     state.unavailableNotice = {
       id: item.id,
       badge: item.badge,
       title: item.title,
-      message: item.reason,
+      message,
       fallbackTab: item.fallbackTab || 'cli',
     };
     return snapshot();

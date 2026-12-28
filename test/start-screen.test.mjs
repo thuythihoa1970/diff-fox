@@ -595,6 +595,44 @@ test('AC-5 review fixes: CLI HTML omits sample source and keydown prioritizes di
   assert.equal(cliFlow.getState().hasSample, false);
   assert.equal(cliFlow.openSampleImmediately().committed, false);
 
+  // Unavailable source notices on CLI HTML (hasSample: false) must not suggest sample PR.
+  const cliGh = cliFlow.inspectUnavailableSource('github_pr');
+  assert.equal(/PR mẫu|\[MẪU\]/.test(cliGh.unavailableNotice.message), false);
+  assert.match(cliGh.unavailableNotice.message, /Git CLI/);
+  const cliGit = cliFlow.inspectUnavailableSource('git_local');
+  assert.equal(/PR mẫu|\[MẪU\]/.test(cliGit.unavailableNotice.message), false);
+  assert.match(cliGit.unavailableNotice.message, /Git CLI/);
+
+  // Empty JSON & empty report errors on CLI HTML (hasSample: false) must not suggest sample PR.
+  assert.throws(
+    () => validateIncomingJsonPayload('   ', { activeModel: cliModel, hasActiveSession: true, hasSample: false }),
+    (err) => !/PR mẫu|\[MẪU\]/.test(err.message) && /Git CLI/.test(err.message),
+  );
+  const emptyCliReport = analyze(new Map(), new Map(), {
+    repo: 'acme/empty',
+    base: 'main',
+    head: 'feat/none',
+    baseSha: SHA_BASE_1,
+    headSha: SHA_HEAD_A,
+    title: 'Empty',
+    task: '',
+  });
+  assert.throws(
+    () =>
+      validateIncomingJsonPayload(JSON.stringify(emptyCliReport), {
+        activeModel: cliModel,
+        hasActiveSession: true,
+        hasSample: false,
+      }),
+    (err) => !/PR mẫu|\[MẪU\]/.test(err.message) && /Git CLI/.test(err.message),
+  );
+
+  // Control: when hasSample: true, sample recovery hint remains present.
+  assert.throws(
+    () => validateIncomingJsonPayload('   ', { hasSample: true }),
+    /PR mẫu \[MẪU\]/,
+  );
+
   const mainJs = readFileSync('web/main.js', 'utf8');
   assert.equal(mainJs.includes('let startDraft'), false, 'Shared global startDraft must be removed');
   const keydownMatch = mainJs.match(/document\.addEventListener\('keydown',[\s\S]*?\}\);/);

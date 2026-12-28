@@ -208,7 +208,7 @@ function startSourceForm(state) {
       <p>Mở báo cáo JSON đã xuất từ CLI, hoặc nhập kết quả CI <code>schema: 2</code> khớp đúng repo, thư mục và đầy đủ hai SHA của phiên đang mở.</p>
       <div class="row wrap start-actions">
         ${btn('start-analyze', pending ? 'Đang mở…' : 'Mở báo cáo JSON', 'FolderOpen', 'primary', `data-val="json"${pending ? ' disabled' : ''}`)}
-        ${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}
+        <span id="start-cancel-slot">${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}</span>
       </div>`;
   } else if (kind === 'cli') {
     body = `<p>Từ thư mục DiffFox, chạy lệnh chỉ đọc commit bên dưới (không chạy mã của PR, không gửi dữ liệu ra mạng):</p>
@@ -230,7 +230,7 @@ function startSourceForm(state) {
       <p>Dán hai phiên bản của cùng một tệp. Phân tích tĩnh bằng Web Worker cục bộ trên máy.</p>
       <div class="row wrap start-actions">
         ${btn('start-analyze', pending ? 'Đang phân tích…' : 'Phân tích mã', 'Workflow', 'primary', `data-val="paste"${pending ? ' disabled' : ''}`)}
-        ${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}
+        <span id="start-cancel-slot">${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}</span>
       </div>`;
   } else {
     const draft = state.drafts?.folders || { title: '', task: '' };
@@ -243,7 +243,7 @@ function startSourceForm(state) {
       <p>Chọn hai thư mục gốc tương ứng. Chỉ đọc JS, TS và tsconfig.json. Không đối chiếu tệp ngoài phạm vi như CSS, SQL hay tài nguyên.</p>
       <div class="row wrap start-actions">
         ${btn('start-analyze', pending ? 'Đang phân tích…' : 'Phân tích hai thư mục', 'Workflow', 'primary', `data-val="folders"${pending ? ' disabled' : ''}`)}
-        ${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}
+        <span id="start-cancel-slot">${pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : ''}</span>
       </div>`;
   }
 
@@ -261,6 +261,72 @@ function startSourceForm(state) {
         .join('')}
     </div>
     <div class="start-form-body">${body}</div>`;
+}
+
+function renderStartFeedbackHtml(state) {
+  const active = state.hasActiveSession ? state.activeModel : null;
+  const errorBox = state.error
+    ? `<div class="start-alert" role="alert">
+        <div class="start-alert-head">${ico('CircleAlert', 18)}<strong>Không thể mở nguồn đã chọn</strong></div>
+        <p>${h(state.error.message)}</p>
+        <div class="row wrap start-actions">
+          ${btn('retry-start', 'Thử lại', 'RotateCcw', 'outline tiny')}
+          ${initial.metadata?.demo ? btn('start-sample', 'Mở PR mẫu [MẪU]', 'FlaskConical', 'outline tiny') : ''}
+          ${active ? btn('cancel-switch', 'Quay lại phiên đang mở', 'Undo2', 'primary tiny') : ''}
+        </div>
+      </div>`
+    : '';
+
+  const noticeBox = state.unavailableNotice
+    ? `<div class="start-notice" role="status">
+        <div class="start-alert-head">${ico('Info', 18)}<span class="start-badge">${h(state.unavailableNotice.badge)}</span><strong>${h(state.unavailableNotice.title)}</strong></div>
+        <p>${h(state.unavailableNotice.message)}</p>
+        <div class="row wrap start-actions">
+          ${btn('start-tab', state.unavailableNotice.fallbackTab === 'cli' ? 'Mở hướng dẫn Git CLI' : 'Mở thẻ JSON / CI', 'ChevronRight', 'outline tiny', `data-val="${h(state.unavailableNotice.fallbackTab || 'cli')}"`)}
+          ${btn('dismiss-notice', 'Đã hiểu', 'Check', 'link tiny')}
+        </div>
+      </div>`
+    : '';
+
+  return `${errorBox}${noticeBox}`;
+}
+
+function updateStartFeedback(pendingKind = null) {
+  const state = startFlow.getState();
+  const box = $('#start-feedback');
+  if (box) box.innerHTML = renderStartFeedbackHtml(state);
+  const kind = pendingKind || state.sourceTab;
+  const pending = Boolean(state.pendingLoad);
+  const submitBtn = $(`[data-action="start-analyze"][data-val="${kind}"]`);
+  if (submitBtn) {
+    submitBtn.disabled = pending;
+    const idleLabel =
+      kind === 'json' ? 'Mở báo cáo JSON' : kind === 'paste' ? 'Phân tích mã' : 'Phân tích hai thư mục';
+    const busyLabel = kind === 'json' ? 'Đang mở…' : 'Đang phân tích…';
+    const icon = kind === 'json' ? 'FolderOpen' : 'Workflow';
+    submitBtn.innerHTML = ico(icon) + (pending ? busyLabel : idleLabel);
+  }
+  const cancelSlot = $('#start-cancel-slot');
+  if (cancelSlot) {
+    cancelSlot.innerHTML = pending ? btn('cancel-load', 'Hủy đang tải', 'X', 'outline') : '';
+  }
+}
+
+function syncStartDraftFromDom() {
+  const state = startFlow.getState();
+  if (state.sourceTab === 'paste') {
+    startFlow.setSourceDraft('paste', {
+      title: $('#start-title')?.value || '',
+      task: $('#start-requirements')?.value || '',
+      before: $('#start-before')?.value || '',
+      after: $('#start-after')?.value || '',
+    });
+  } else if (state.sourceTab === 'folders') {
+    startFlow.setSourceDraft('folders', {
+      title: $('#start-title')?.value || '',
+      task: $('#start-requirements')?.value || '',
+    });
+  }
 }
 
 function renderStartScreen() {
@@ -318,29 +384,6 @@ function renderStartScreen() {
       </section>`
     : '';
 
-  const errorBox = state.error
-    ? `<div class="start-alert" role="alert">
-        <div class="start-alert-head">${ico('CircleAlert', 18)}<strong>Không thể mở nguồn đã chọn</strong></div>
-        <p>${h(state.error.message)}</p>
-        <div class="row wrap start-actions">
-          ${btn('retry-start', 'Thử lại', 'RotateCcw', 'outline tiny')}
-          ${initial.metadata?.demo ? btn('start-sample', 'Mở PR mẫu [MẪU]', 'FlaskConical', 'outline tiny') : ''}
-          ${active ? btn('cancel-switch', 'Quay lại phiên đang mở', 'Undo2', 'primary tiny') : ''}
-        </div>
-      </div>`
-    : '';
-
-  const noticeBox = state.unavailableNotice
-    ? `<div class="start-notice" role="status">
-        <div class="start-alert-head">${ico('Info', 18)}<span class="start-badge">${h(state.unavailableNotice.badge)}</span><strong>${h(state.unavailableNotice.title)}</strong></div>
-        <p>${h(state.unavailableNotice.message)}</p>
-        <div class="row wrap start-actions">
-          ${btn('start-tab', state.unavailableNotice.fallbackTab === 'cli' ? 'Mở hướng dẫn Git CLI' : 'Mở thẻ JSON / CI', 'ChevronRight', 'outline tiny', `data-val="${h(state.unavailableNotice.fallbackTab || 'cli')}"`)}
-          ${btn('dismiss-notice', 'Đã hiểu', 'Check', 'link tiny')}
-        </div>
-      </div>`
-    : '';
-
   $('#app').innerHTML = `<header><div class="top">
       <div class="brand">${logo}DiffFox</div><div class="sep"></div>
       <span class="start-badge">[CỤC BỘ · 0 MẠNG · 0 TOKEN]</span>
@@ -371,8 +414,7 @@ function renderStartScreen() {
           .join('')}
       </section>
 
-      ${errorBox}
-      ${noticeBox}
+      <div id="start-feedback">${renderStartFeedbackHtml(state)}</div>
 
       <div class="start-grid">
         <section class="card start-card">
@@ -957,6 +999,7 @@ async function run(kind, button) {
         activeModel: model,
         activeReview: review,
         hasActiveSession: startFlow.getState().hasActiveSession,
+        hasSample: startFlow.getState().hasSample,
       });
       if (validated.kind === 'evidence') {
         const blocked = recommendation()
@@ -1035,7 +1078,7 @@ async function runStartAnalysis(kind, button) {
     if (token !== null && !startFlow.isCurrentLoad(token)) return;
     terminateWorker();
     startFlow.failLoad(token, text);
-    if (startFlow.getState().view === 'start') renderStartScreen();
+    if (startFlow.getState().view === 'start') updateStartFeedback(kind);
   };
   try {
     if (kind === 'json') {
@@ -1044,7 +1087,7 @@ async function runStartAnalysis(kind, button) {
       if (!file) throw new Error('Chọn một báo cáo DiffFox hoặc kết quả CI (.json) trước khi mở.');
       terminateWorker();
       token = startFlow.beginLoad('json', file.name || 'json');
-      renderStartScreen();
+      updateStartFeedback('json');
       const rawText = await file.text();
       if (!startFlow.isCurrentLoad(token)) return;
       const state = startFlow.getState();
@@ -1052,6 +1095,7 @@ async function runStartAnalysis(kind, button) {
         activeModel: state.activeModel,
         activeReview: review,
         hasActiveSession: state.hasActiveSession,
+        hasSample: state.hasSample,
       });
       if (validated.kind === 'evidence') {
         const blocked = recommendation()
@@ -1092,7 +1136,7 @@ async function runStartAnalysis(kind, button) {
     terminateWorker();
     token = startFlow.beginLoad(kind, title);
     if (button) button.disabled = true;
-    renderStartScreen();
+    updateStartFeedback(kind);
     const embedded = $('#offline-engine');
     if (embedded) {
       const data = Uint8Array.from(atob(embedded.textContent), (c) => c.charCodeAt(0));
@@ -1456,15 +1500,17 @@ document.addEventListener('click', async (e) => {
       break;
     case 'unavailable-source':
       startFlow.inspectUnavailableSource(val);
-      renderStartScreen();
+      updateStartFeedback();
       break;
     case 'dismiss-notice':
       startFlow.clearNotice();
-      renderStartScreen();
+      updateStartFeedback();
       break;
     case 'retry-start':
+      syncStartDraftFromDom();
       startFlow.clearError();
-      renderStartScreen();
+      updateStartFeedback();
+      ($('#start-json') || $('#start-before') || $('#start-title'))?.focus();
       break;
     case 'copy-cli':
       try {
