@@ -688,3 +688,168 @@ test('Review Fix 3: draft conflict notes before choosing decision stay unresolve
   assert.equal(decidedAudit.entries[0].status, 'valid');
   assert.equal(decidedAudit.entries[0].note, 'Check with PM before deciding');
 });
+
+test('Review Round 2 Fix 1: revoked file/span strips conflict note from BOTH conflictDecisions and conflictNotes while preserving outside notes', async () => {
+  const fetcher = makeMockFetcher((url) => {
+    if (url.endsWith('/repos/org-a/app/pulls/500')) {
+      return jsonResponse({
+        title: 'Flags and pricing',
+        body: 'Closes #70\n- Enable secretDiscountFlag = true\n- Enable publicBetaFlag = true',
+        changed_files: 2,
+        base: { sha: BASE_TIP_SHA, ref: 'main', repo: { full_name: 'org-a/app', owner: { login: 'org-a' } } },
+        head: { sha: HEAD_SHA, ref: 'feat/flags', repo: { full_name: 'org-a/app', owner: { login: 'org-a' } } },
+      });
+    }
+    if (url.includes('/compare/')) return jsonResponse({ merge_base_commit: { sha: MERGE_BASE_SHA }, behind_by: 0 });
+    if (url.includes('/pulls/500/files')) {
+      return jsonResponse([
+        { filename: 'src/secret-pricing.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@' },
+        { filename: 'src/public-flags.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@' },
+      ]);
+    }
+    if (url.endsWith('/src/secret-pricing.ts')) {
+      return rawResponse(
+        url.includes(`/${MERGE_BASE_SHA}/`)
+          ? 'export const secretDiscountFlag = false;\n'
+          : 'export const secretDiscountFlag = true;\n',
+      );
+    }
+    if (url.endsWith('/src/public-flags.ts')) {
+      return rawResponse(
+        url.includes(`/${MERGE_BASE_SHA}/`)
+          ? 'export const publicBetaFlag = false;\n'
+          : 'export const publicBetaFlag = true;\n',
+      );
+    }
+    if (url.endsWith('/issues/70')) {
+      return jsonResponse({
+        title: 'Flag policy',
+        body: '- secretDiscountFlag default must stay false\n- publicBetaFlag default must stay false',
+        state: 'open',
+      });
+    }
+    if (url.includes('/check-runs')) {
+      return jsonResponse({
+        total_count: 1,
+        check_runs: [{ id: 1, name: 'unit', head_sha: HEAD_SHA, status: 'completed', conclusion: 'success', app: { id: 15368, slug: 'github-actions' }, check_suite: { id: 1 } }],
+      });
+    }
+    if (url.includes('/status?')) {
+      return jsonResponse({ sha: HEAD_SHA, repository: { full_name: 'org-a/app' }, total_count: 0, statuses: [] });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  });
+
+  const { model } = await loadPublicGitHubPr('https://github.com/org-a/app/pull/500', { fetcher });
+  const conflicts = model.metadata.github.context.conflicts;
+  const secretConflict = conflicts.find((c) => c.subject === 'secretdiscountflag');
+  const publicConflict = conflicts.find((c) => c.subject === 'publicbetaflag');
+  assert.ok(secretConflict && publicConflict, 'Expected both secret and public conflicts');
+  assert.match(secretConflict.location, /^src\/secret-pricing\.ts:/);
+  assert.match(publicConflict.location, /^src\/public-flags\.ts:/);
+
+  const canaryFile = 'CANARY_REVOKED_CONFLICT_NOTE_FILE';
+  const canarySpan = 'CANARY_REVOKED_CONFLICT_NOTE_SPAN';
+  const canaryKeep = 'CANARY_PUBLIC_CONFLICT_NOTE_KEEP';
+
+  // (a) Revoked by excluded file path.
+  const { rows, review: revFile } = makeReadyReview(model);
+  revFile.conflictNotes = { [secretConflict.key]: canaryFile, [publicConflict.key]: canaryKeep };
+  revFile.conflictDecisions = {
+    [secretConflict.key]: recordConflictDecision(model, secretConflict, 'follow_source', canaryFile, { chosenRef: 'org-a/app#70' }),
+    [publicConflict.key]: recordConflictDecision(model, publicConflict, 'follow_source', canaryKeep, { chosenRef: 'org-a/app#70' }),
+  };
+  revFile.revokedScope = { excludedPaths: ['src/secret-pricing.ts'], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] };
+
+  const expFile = portable(model, revFile, assess(model, rows, revFile), true);
+  assert.equal(JSON.stringify(expFile).includes(canaryFile), false, 'Revoked file conflict note leaked in export');
+  assert.equal(JSON.stringify(expFile).includes(canaryKeep), true, 'Public conflict note must be preserved');
+  assert.ok(expFile.session.redactions.some((r) => r.kind === 'note' && r.reason === 'revoked_scope'));
+
+  const impFile = importSession(expFile);
+  assert.equal(JSON.stringify(impFile.review).includes(canaryFile), false, 'Revoked file conflict note leaked after import');
+  assert.equal(impFile.review.conflictDecisions[publicConflict.key].note, canaryKeep);
+  assert.equal(impFile.review.conflictNotes[publicConflict.key], canaryKeep);
+
+  // (b) Revoked by line span.
+  const { review: revSpan } = makeReadyReview(model);
+  revSpan.conflictNotes = { [secretConflict.key]: canarySpan, [publicConflict.key]: canaryKeep };
+  revSpan.conflictDecisions = {
+    [secretConflict.key]: recordConflictDecision(model, secretConflict, 'follow_source', canarySpan, { chosenRef: 'org-a/app#70' }),
+    [publicConflict.key]: recordConflictDecision(model, publicConflict, 'follow_source', canaryKeep, { chosenRef: 'org-a/app#70' }),
+  };
+  revSpan.revokedScope = {
+    excludedPaths: [],
+    revokedPaths: [],
+    revokedSnippetIds: [],
+    revokedSpans: [{ path: 'src/secret-pricing.ts', startLine: 1, endLine: 2 }],
+  };
+
+  const expSpan = portable(model, revSpan, assess(model, rows, revSpan), true);
+  assert.equal(JSON.stringify(expSpan).includes(canarySpan), false, 'Revoked span conflict note leaked in export');
+  assert.equal(JSON.stringify(expSpan).includes(canaryKeep), true, 'Public conflict note must be preserved');
+  assert.ok(expSpan.session.redactions.some((r) => r.kind === 'note' && r.reason === 'revoked_scope'));
+
+  const impSpan = importSession(expSpan);
+  assert.equal(JSON.stringify(impSpan.review).includes(canarySpan), false, 'Revoked span conflict note leaked after import');
+  assert.equal(impSpan.review.conflictDecisions[publicConflict.key].note, canaryKeep);
+});
+
+test('Review Round 2 Fix 2: long conflict note (2,001 chars + sentinel) survives decision, follow-up edit, EN/VI, reload, and export/import without truncation', async () => {
+  const mem = new Map();
+  const store = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+  const prBody = 'Closes #410\n- Set newDiscountEngine = true by default';
+  const issue410 = { title: 'Flag', body: '- newDiscountEngine default must stay false', state: 'open' };
+
+  const res = await loadPublicGitHubPr('https://github.com/org-a/app/pull/482', {
+    fetcher: makePrRouteFetcher({ prBody, issuesByApiPath: { '/repos/org-a/app/issues/410': jsonResponse(issue410) } }),
+  });
+  const conflict = res.model.metadata.github.context.conflicts[0];
+  const { rows, review } = makeReadyReview(res.model);
+
+  const longNote = 'A'.repeat(1984) + 'END_SENTINEL_2001';
+  assert.equal(longNote.length, 2001);
+
+  // Draft note -> choose source: full 2,001 chars must survive without truncation.
+  review.conflictNotes = { [conflict.key]: longNote };
+  review.conflictDecisions[conflict.key] = recordConflictDecision(
+    res.model,
+    conflict,
+    'follow_source',
+    review.conflictNotes[conflict.key],
+    { chosenRef: 'org-a/app#410' },
+  );
+  assert.equal(review.conflictDecisions[conflict.key].note.length, 2001);
+  assert.equal(review.conflictDecisions[conflict.key].note, longNote);
+  assert.equal(reconcileConflictDecisions(res.model, review).entries[0].note, longNote);
+
+  // Follow-up edit on top of the decided long note.
+  const editedNote = longNote + '_EDITED';
+  assert.equal(editedNote.length, 2008);
+  review.conflictNotes[conflict.key] = editedNote;
+  review.conflictDecisions[conflict.key].note = editedNote;
+
+  // EN & VI Markdown preserve the trailing sentinel (clean() escapes underscores for Markdown).
+  const mdEn = markdown(res.model, rows, { ...review, shareNotes: true }, 'approve', '', findings(res.model, { lang: 'en' }), { lang: 'en' });
+  const mdVi = markdown(res.model, rows, { ...review, shareNotes: true }, 'approve', '', findings(res.model, { lang: 'vi' }), { lang: 'vi' });
+  assert.ok(mdEn.includes('END\\_SENTINEL\\_2001\\_EDITED'));
+  assert.ok(mdVi.includes('END\\_SENTINEL\\_2001\\_EDITED'));
+
+  // Same-SHA reload via localStorage preserves full 2,008 chars.
+  const keys = sessionKeys(res.model);
+  store.setItem(keys.active, JSON.stringify(review));
+  const reloaded = localReview(res.model, { notes: [], conflictDecisions: {}, conflictNotes: {} }, store, keys);
+  assert.equal(reloaded.conflictNotes[conflict.key], editedNote);
+  assert.equal(reloaded.conflictDecisions[conflict.key].note, editedNote);
+  assert.equal(reconcileConflictDecisions(res.model, reloaded).entries[0].note, editedNote);
+
+  // Export withNotes=true -> importSession preserves full 2,008 chars.
+  const exported = portable(res.model, review, assess(res.model, rows, review), true);
+  const reimported = importSession(exported);
+  assert.equal(reimported.review.conflictNotes[conflict.key], editedNote);
+  assert.equal(reimported.review.conflictDecisions[conflict.key].note, editedNote);
+  assert.equal(reconcileConflictDecisions(reimported.model, reimported.review).entries[0].note, editedNote);
+});

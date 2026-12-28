@@ -1377,7 +1377,7 @@ export function recordConflictDecision(model, conflict, decision, note = '', { c
     decision,
     chosenRef: chosenSide?.ref ?? null,
     chosenDisplayRef: chosenSide ? formatConflictSourceLabel(chosenSide) : '',
-    note: String(note ?? '').slice(0, 2000),
+    note: String(note ?? ''),
     left,
     right,
     binding: buildConflictDecisionBinding(model, conflict.subject, left, right),

@@ -1917,17 +1917,40 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
     }
   }
 
-  // Sanitize and dedupe redactions deterministically.
-  const uniqueRedactions = [];
-  const seenRedactions = new Set();
-  for (const r of redactions) {
-    const cleanEntry = redactDeep(sanitizeRedactionEntry(r, effectiveScope, redactedNodeIds), redactOpts);
-    const rk = JSON.stringify(cleanEntry);
-    if (!seenRedactions.has(rk)) {
-      seenRedactions.add(rk);
-      uniqueRedactions.push(cleanEntry);
+  // Shared revoked-scope check for both conflictDecisions and conflictNotes (files, dirs, spans, matched nodes).
+  const conflictByKey = new Map(
+    (model?.metadata?.github?.context?.conflicts || []).map((c) => [c.key, c]),
+  );
+  const isConflictInRevokedScope = (ck) => {
+    const conflictObj = conflictByKey.get(ck);
+    if (!conflictObj) return false;
+    if (typeof conflictObj.location === 'string' && isLocationInRevokedScope(conflictObj.location, effectiveScope)) {
+      return true;
     }
-  }
+    if (Array.isArray(conflictObj.matchedNodeIds)) {
+      for (const nid of conflictObj.matchedNodeIds) {
+        if (redactedNodeIds.has(nid) || revokedNodeNewIds.has(nid)) return true;
+        const node = origNodesById.get(nid) || nodesById.get(nid);
+        if (
+          node &&
+          isSpanInRevokedScope(
+            {
+              path: node.path,
+              nodeId: node.id,
+              side: node.current ? 'current' : 'old',
+              line: (node.current || node.old)?.line,
+            },
+            effectiveScope,
+          )
+        ) {
+          return true;
+        }
+        const inferred = inferPathFromNodeId(nid);
+        if (inferred && isPathInRevokedScope(inferred, effectiveScope)) return true;
+      }
+    }
+    return false;
+  };
 
   const exportedConflictDecisions = {};
   if (isPlainObject(review.conflictDecisions)) {
@@ -1950,7 +1973,11 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
         date: typeof cv.date === 'string' ? cv.date : undefined,
       };
       if (withNotes && typeof cv.note === 'string' && cv.note.trim()) {
-        entry.note = redactSecrets(cv.note, redactOpts);
+        if (isConflictInRevokedScope(ck)) {
+          redactions.push({ kind: 'note', location: ck, reason: 'revoked_scope' });
+        } else {
+          entry.note = redactSecrets(cv.note, redactOpts);
+        }
       }
       exportedConflictDecisions[ck] = entry;
     }
@@ -1958,17 +1985,25 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
 
   const exportedConflictNotes = {};
   if (withNotes && isPlainObject(review.conflictNotes)) {
-    const conflictByKey = new Map(
-      (model?.metadata?.github?.context?.conflicts || []).map((c) => [c.key, c]),
-    );
     for (const [ck, noteText] of Object.entries(review.conflictNotes)) {
       if (typeof noteText !== 'string' || !noteText.trim()) continue;
-      const conflictObj = conflictByKey.get(ck);
-      if (conflictObj?.location && isLocationInRevokedScope(conflictObj.location, effectiveScope)) {
+      if (isConflictInRevokedScope(ck)) {
         redactions.push({ kind: 'note', location: ck, reason: 'revoked_scope' });
         continue;
       }
       exportedConflictNotes[ck] = redactSecrets(noteText, redactOpts);
+    }
+  }
+
+  // Sanitize and dedupe redactions deterministically.
+  const uniqueRedactions = [];
+  const seenRedactions = new Set();
+  for (const r of redactions) {
+    const cleanEntry = redactDeep(sanitizeRedactionEntry(r, effectiveScope, redactedNodeIds), redactOpts);
+    const rk = JSON.stringify(cleanEntry);
+    if (!seenRedactions.has(rk)) {
+      seenRedactions.add(rk);
+      uniqueRedactions.push(cleanEntry);
     }
   }
 
