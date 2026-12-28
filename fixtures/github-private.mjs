@@ -402,6 +402,7 @@ export function createDefaultPrivateFixtureState() {
       force403RateLimit: false,
       force429: false,
       retryAfter: null,
+      checkRunsRateLimited: false,
     },
     headShaOverride: {},
     ciHeadShaMismatch: false,
@@ -696,6 +697,14 @@ export function createFixturePrivateGitHubFetcher(state = createDefaultPrivateFi
     const crMatch = /^\/commits\/([a-f0-9]{40})\/check-runs$/i.exec(rest);
     if (crMatch) {
       const pr = findPrBySha(repoObj, crMatch[1]);
+      if (state.rateLimit?.checkRunsRateLimited) {
+        return jsonResp(
+          { message: 'API rate limit exceeded' },
+          403,
+          { 'x-ratelimit-remaining': '0' },
+          state,
+        );
+      }
       if (state.checkRunsStatusOverride && state.checkRunsStatusOverride !== 200) {
         return jsonResp({ message: 'Forbidden' }, state.checkRunsStatusOverride, {}, state);
       }

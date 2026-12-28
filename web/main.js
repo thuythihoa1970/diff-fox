@@ -51,6 +51,7 @@ import {
   PRIVATE_PAIR_COMMAND,
   createPrivateGitHubClient,
   createPrivateSyncBus,
+  reconcilePrivateCheckOutcome,
 } from './github-private-client.js';
 import {
   formatLocalGitError,
@@ -489,8 +490,18 @@ function renderPrivateRevokedView() {
   const authState = review?.privateAuthState || meta?.github?.privateBridge?.authState || {};
   const isLease = authState.status === 'lease_expired';
   const count = Number(authState.neutralBlockerCount || review?.privateNeutralBlockers || 0);
+  if (typeof dialog !== 'undefined' && dialog?.open) {
+    dialog.onclick = null;
+    dialog.close();
+    dialog.innerHTML = '';
+  }
+  const toastEl = $('#toast');
+  if (toastEl) {
+    toastEl.textContent = '';
+    toastEl.hidden = true;
+  }
   document.title = (isLease ? '[AUTH LEASE EXPIRED]' : '[ACCESS REVOKED]') + ' · DiffFox';
-  $('#app').innerHTML = `<header class="start-header"><div class="brand">${logo()}<strong>DiffFox</strong></div>
+  $('#app').innerHTML = `<header class="start-header"><div class="brand">${logo}<strong>DiffFox</strong></div>
     <div class="grow"></div>${renderLangSwitch()}</header>
     <main class="start-main"><section class="card ghpriv-revoked-card" role="alert">
       <h1>${h(L(isLease ? 'ghPriv.leaseExpiredTitle' : 'ghPriv.revokedTitle'))}</h1>
@@ -533,7 +544,7 @@ function handlePrivateCrossTabSignal(sig) {
     return;
   }
   if (sig.type === 'revoke_repo') {
-    if (!sig.repoHash || sig.repoHash === priv.repoHash) {
+    if (sig.repoHash && priv.repoHash && sig.repoHash === priv.repoHash) {
       purgePrivateStorage(safeGetStorage(), { accountHash: priv.accountHash, repoHash: priv.repoHash });
       applyPrivateFullScrub(model, review, { kind: 'repo_revoked', reason: 'access_revoked' });
       stopPrivatePeriodicCheck();
@@ -665,70 +676,46 @@ async function ensurePrivateGitHubFreshBeforeAction({ trigger = 'action' } = {})
   if (slot) slot.innerHTML = renderPrivateGitHubScopeStrip();
   try {
     const res = await ghPrivClient.checkPr({ model, trigger });
-    if (res.superseded) return { allowFullExport: false, status: 'superseded' };
-    if (res.ok === false && res.code === 'access_revoked') {
-      purgePrivateStorage(safeGetStorage(), { accountHash: priv.accountHash, repoHash: priv.repoHash });
-      ghPrivSyncBus.broadcast({ type: 'revoke_repo', accountHash: priv.accountHash, repoHash: priv.repoHash, epoch: res.sessionEpoch || 0 });
-      applyPrivateFullScrub(model, review, { kind: 'repo_revoked', reason: 'access_revoked' });
+    const outcome = reconcilePrivateCheckOutcome({
+      client: ghPrivClient,
+      syncBus: ghPrivSyncBus,
+      store: safeGetStorage(),
+      model,
+      review,
+      result: res,
+    });
+    if (outcome.scrubbed) {
       stopPrivatePeriodicCheck();
       renderPrivateRevokedView();
-      return { allowFullExport: false, status: 'repo_revoked' };
+      return outcome;
     }
-    if (res.skippedReason || res.rateLimited || res.offline) {
-      review.confirm = false;
-      const reason = res.skippedReason || (res.offline ? 'bridge_offline' : 'rate_limited');
-      review.privateAuthState = {
-        status: res.leaseStatus === 'expired' ? 'lease_expired' : 'expiring',
-        reason,
-        verifiedAt: priv.verifiedAt,
-        authLeaseTtlMs: priv.authLeaseTtlMs,
-      };
-      if (res.leaseStatus === 'expired') {
-        applyPrivateFullScrub(model, review, { kind: 'lease_expired', reason: 'auth_lease_expired' });
-        ghPrivSyncBus.broadcast({ type: 'lease_expired', accountHash: priv.accountHash, repoHash: priv.repoHash });
-        stopPrivatePeriodicCheck();
-        renderPrivateRevokedView();
-        return { allowFullExport: false, status: 'lease_expired' };
-      }
-      refreshAdvice();
-      if ($('#ghpriv-scope-slot')) $('#ghpriv-scope-slot').innerHTML = renderPrivateGitHubScopeStrip();
-      return { allowFullExport: false, status: 'expiring' };
-    }
-    if (res.verifiedAt && model.metadata.github.privateBridge) {
-      model.metadata.github.privateBridge.verifiedAt = res.verifiedAt;
-      review.privateAuthState = { status: 'valid', reason: 'ok', verifiedAt: res.verifiedAt, authLeaseTtlMs: priv.authLeaseTtlMs };
-    }
-    if (res.headChanged) {
-      review.privateHeadChanged = true;
-      review.confirm = false;
-    }
-    if (res.hasPartialRevocations && res.partialRevocations) {
-      const pr = res.partialRevocations;
-      applyPrivatePartialRevocation(model, review, pr);
-      if (pr.contents) ghPrivSyncBus.broadcast({ type: 'partial_revoke', resource: 'contents', accountHash: priv.accountHash, repoHash: priv.repoHash });
-      if (pr.issues?.length) ghPrivSyncBus.broadcast({ type: 'partial_revoke', resource: 'issue', issueHashes: pr.issues.map((i) => i.hash).filter(Boolean), accountHash: priv.accountHash, repoHash: priv.repoHash });
-      if (pr.ciChecks) ghPrivSyncBus.broadcast({ type: 'partial_revoke', resource: 'ci_checks', accountHash: priv.accountHash, repoHash: priv.repoHash });
-      if (pr.ciStatuses) ghPrivSyncBus.broadcast({ type: 'partial_revoke', resource: 'ci_statuses', accountHash: priv.accountHash, repoHash: priv.repoHash });
-      if (pr.ciActions) ghPrivSyncBus.broadcast({ type: 'partial_revoke', resource: 'ci_actions', accountHash: priv.accountHash, repoHash: priv.repoHash });
+    if (outcome.partialApplied.length > 0) {
       refreshRows();
       render();
-      return { allowFullExport: true, status: 'partial_revoked' };
+      return outcome;
     }
-    refreshAdvice();
-    if ($('#ghpriv-scope-slot')) $('#ghpriv-scope-slot').innerHTML = renderPrivateGitHubScopeStrip();
-    return { allowFullExport: !review.privateHeadChanged, status: review.privateHeadChanged ? 'head_changed' : 'valid' };
+    if (outcome.status !== 'superseded') {
+      refreshAdvice();
+      if ($('#ghpriv-scope-slot')) $('#ghpriv-scope-slot').innerHTML = renderPrivateGitHubScopeStrip();
+    }
+    return outcome;
   } catch (err) {
-    if (err?.code === 'token_expired' || err?.code === 'access_revoked') {
-      purgePrivateStorage(safeGetStorage(), { accountHash: priv.accountHash });
-      ghPrivSyncBus.broadcast({ type: 'revoke_account', accountHash: priv.accountHash });
-      ghPrivClient.clearSessionLocal();
-      applyPrivateFullScrub(model, review, { kind: 'account_revoked', reason: err.code });
+    const outcome = reconcilePrivateCheckOutcome({
+      client: ghPrivClient,
+      syncBus: ghPrivSyncBus,
+      store: safeGetStorage(),
+      model,
+      review,
+      err,
+    });
+    if (outcome.scrubbed) {
       stopPrivatePeriodicCheck();
       renderPrivateRevokedView();
-      return { allowFullExport: false, status: 'account_revoked' };
+    } else {
+      refreshAdvice();
+      if ($('#ghpriv-scope-slot')) $('#ghpriv-scope-slot').innerHTML = renderPrivateGitHubScopeStrip();
     }
-    review.confirm = false;
-    return { allowFullExport: false, status: 'error' };
+    return outcome;
   } finally {
     ghPrivChecking = false;
   }
@@ -1081,7 +1068,19 @@ function bindStartInputs() {
     $('#ghpriv-repo-select').onchange = () => syncStartDraftFromDom();
   }
   if ($('#ghpriv-pr-number')) {
-    $('#ghpriv-pr-number').oninput = () => syncStartDraftFromDom();
+    $('#ghpriv-pr-number').oninput = () => {
+      syncStartDraftFromDom();
+      const snap = ghPrivClient.getSnapshot();
+      const draft = startFlow.getState().drafts?.github_private || {};
+      const submitBtn = $('[data-action="start-analyze"][data-val="github_private"]');
+      if (submitBtn) {
+        submitBtn.disabled =
+          Boolean(startFlow.getState().pendingLoad) ||
+          !snap.paired ||
+          !draft.repo ||
+          !/^[1-9]\d*$/.test(String(draft.prNumber || '').trim());
+      }
+    };
   }
   if ($('#lg-pair-code')) {
     $('#lg-pair-code').oninput = (ev) => {
@@ -3469,7 +3468,11 @@ document.addEventListener('click', async (e) => {
         await ensureLocalGitFreshBeforeAction();
       }
       if (isPrivateGitHubModel(model)) {
-        await ensurePrivateGitHubFreshBeforeAction({ trigger: 'action' });
+        const resCheck = await ensurePrivateGitHubFreshBeforeAction({ trigger: 'action' });
+        if (!resCheck.allowFullExport && !resCheck.scrubbed) {
+          message(L('ghPriv.leaseExpiringBanner', { reason: resCheck.status || 'expiring', sec: 0 }));
+          break;
+        }
       }
       if (!model) break;
       saveAs(
@@ -3686,6 +3689,10 @@ document.addEventListener('click', async (e) => {
       if (isPrivateGitHubModel(model)) {
         const resCheck = await ensurePrivateGitHubFreshBeforeAction({ trigger: 'action' });
         if (!model) break;
+        if (!resCheck.allowFullExport && !resCheck.scrubbed) {
+          message(L('ghPriv.leaseExpiringBanner', { reason: resCheck.status || 'expiring', sec: 0 }));
+          break;
+        }
         const mdText = markdown(
           model,
           rows,
@@ -3727,6 +3734,10 @@ document.addEventListener('click', async (e) => {
       } else if (isPrivateGitHubModel(model)) {
         const resCheck = await ensurePrivateGitHubFreshBeforeAction({ trigger: 'action' });
         if (!model) break;
+        if (!resCheck.allowFullExport && !resCheck.scrubbed) {
+          message(L('ghPriv.leaseExpiringBanner', { reason: resCheck.status || 'expiring', sec: 0 }));
+          break;
+        }
         copyText = markdown(
           model,
           rows,

@@ -41,6 +41,7 @@ import { redactSecrets, sha256Hex16 } from '../src/shared.mjs';
 import {
   createPrivateGitHubClient,
   createPrivateSyncBus,
+  reconcilePrivateCheckOutcome,
   requestPrivateGitHubApi,
 } from '../web/github-private-client.js';
 import {
@@ -973,4 +974,280 @@ test('AC-6/AC-8: contents_revoked, ci_checks_revoked, ci_statuses_revoked, 403 r
       }),
     (err) => err instanceof PrivateGitHubError && err.status === 401 && err.code === 'token_expired',
   );
+});
+
+test('PR #45 review 1: repo-scoped 403 access_revoked on Tab 1 scrubs Tab 1 & Tab 1b ONLY; Tab 2 on repo-2 keeps session, notes, storage & valid /check', async () => {
+  const { baseUrl, registry, close } = await startTestServer({});
+  try {
+    const fixtureState = registry.fixtureState;
+    const codeA = registry.pairCodesByProfile['acct-reviewer-a'];
+    const store = createMemoryStorage();
+    const hub = createFakeBroadcastHub();
+    const client = createPrivateGitHubClient({
+      baseUrl,
+      fetcher: makeLoopbackClientFetcher(baseUrl),
+    });
+    const paired = await client.pair({ pairCode: codeA });
+    assert.equal(paired.activeProfile.allowedRepos.length, 3);
+
+    // Tab 1 & Tab 1b open acme/billing-private #101; Tab 2 opens acme/auth-private #205 under SAME account.
+    const r1 = await client.loadPr({ repo: 'acme/billing-private', prNumber: 101 });
+    const r2 = await client.loadPr({ repo: 'acme/auth-private', prNumber: 205 });
+    const mTab1 = structuredClone(r1.model);
+    const mTab1b = structuredClone(r1.model);
+    const mTab2 = structuredClone(r2.model);
+    const t1 = makeReview(mTab1, { notes: [{ location: 'src/pricing.ts:4', text: 'TAB1_BILLING_NOTE' }] });
+    const t1b = makeReview(mTab1b, { notes: [{ location: 'src/pricing.ts:4', text: 'TAB1B_BILLING_NOTE' }] });
+    const t2 = makeReview(mTab2, { notes: [{ location: 'src/session-guard.ts:2', text: 'TAB2_AUTH_NOTE_MUST_SURVIVE' }] });
+
+    const k1 = privateProgressKey(mTab1);
+    const k2 = privateProgressKey(mTab2);
+    store.setItem(k1, JSON.stringify(serializePrivateProgress(mTab1, t1.rows, t1.review)));
+    store.setItem(k2, JSON.stringify(serializePrivateProgress(mTab2, t2.rows, t2.review)));
+
+    const applySignal = (m, rev) => (sig) => {
+      if (sig.type === 'revoke_account') {
+        applyPrivateFullScrub(m, rev, { kind: 'account_revoked', reason: 'revoke_account' });
+      } else if (sig.type === 'revoke_repo') {
+        if (sig.repoHash && sig.repoHash === m.metadata?.github?.privateBridge?.repoHash) {
+          applyPrivateFullScrub(m, rev, { kind: 'repo_revoked', reason: 'access_revoked' });
+        }
+      }
+    };
+    const bus1 = createPrivateSyncBus({ channelFactory: () => hub.createChannel() });
+    const bus1b = createPrivateSyncBus({ channelFactory: () => hub.createChannel(), onSignal: applySignal(mTab1b, t1b.review) });
+    const bus2 = createPrivateSyncBus({ channelFactory: () => hub.createChannel(), onSignal: applySignal(mTab2, t2.review) });
+
+    // Revoke ONLY acme/billing-private PR on GitHub side (403 non-rate-limit).
+    fixtureState.prStatusOverrides['acme/billing-private#101'] = 403;
+    const checkRes1 = await client.checkPr({ model: mTab1, trigger: 'action' });
+    assert.equal(checkRes1.ok, false);
+    assert.equal(checkRes1.scope, 'repo');
+
+    const outcome1 = reconcilePrivateCheckOutcome({
+      client,
+      syncBus: bus1,
+      store,
+      model: mTab1,
+      review: t1.review,
+      result: checkRes1,
+    });
+    assert.equal(outcome1.status, 'repo_revoked');
+    assert.equal(outcome1.scrubbed, true);
+    // Bridge session for account MUST remain paired!
+    assert.equal(client.getSnapshot().paired, true);
+
+    // Tab 1 and Tab 1b scrubbed + billing storage purged + neutral redacted exports.
+    for (const [m, rev] of [[mTab1, t1.review], [mTab1b, t1b.review]]) {
+      assert.equal(m.files.length, 0);
+      assert.equal(rev.notes.length, 0);
+      assert.equal(rev.privateAuthState?.status, 'repo_revoked');
+      const md = markdown(m, [], rev, 'approve', '', [], { lang: 'en' });
+      const js = JSON.stringify(portable(m, rev, { items: [], cases: [] }, true));
+      assert.equal(md.includes('TAB1'), false);
+      assert.equal(js.includes(FIXTURE_CANARIES.billingCode), false);
+    }
+    assert.equal(store.getItem(k1), null);
+
+    // Tab 2 on repo-2 under SAME account MUST stay 100% intact and pass /check!
+    assert.equal(mTab2.files.length, 1);
+    assert.equal(t2.review.notes[0]?.text, 'TAB2_AUTH_NOTE_MUST_SURVIVE');
+    assert.ok(store.getItem(k2));
+    const checkRes2 = await client.checkPr({ model: mTab2, trigger: 'action' });
+    assert.equal(checkRes2.ok, true);
+    assert.ok(checkRes2.verifiedAt);
+    const outcome2 = reconcilePrivateCheckOutcome({
+      client,
+      syncBus: bus2,
+      store,
+      model: mTab2,
+      review: t2.review,
+      result: checkRes2,
+    });
+    assert.equal(outcome2.status, 'valid');
+    assert.equal(outcome2.allowFullExport, true);
+
+    bus1.close();
+    bus1b.close();
+    bus2.close();
+  } finally {
+    await close();
+  }
+});
+
+test('PR #45 review 2: mixed /check (Issue #88 403 + CI check-runs 403 rate limit) applies Issue revoke immediately, does NOT renew verifiedAt, and syncs 2 tabs', async () => {
+  const { baseUrl, registry, close } = await startTestServer({});
+  try {
+    const fixtureState = registry.fixtureState;
+    const client = createPrivateGitHubClient({
+      baseUrl,
+      fetcher: makeLoopbackClientFetcher(baseUrl),
+    });
+    await client.pair({ pairCode: registry.pairCodesByProfile['acct-reviewer-a'] });
+    const loaded = await client.loadPr({ repo: 'acme/billing-private', prNumber: 101 });
+    const initialVerifiedAt = loaded.verifiedAt;
+
+    const mTab1 = structuredClone(loaded.model);
+    const mTab2 = structuredClone(loaded.model);
+    const t1 = makeReview(mTab1, {
+      confirm: true,
+      conflictNotes: { 'conflict-1': 'MIXED_ISSUE_88_NOTE' },
+      conflictNoteScopes: { 'conflict-1': { sourceKeys: ['issue:acme/billing-private#88'] } },
+    });
+    const t2 = makeReview(mTab2, {
+      confirm: true,
+      conflictNotes: { 'conflict-1': 'MIXED_ISSUE_88_NOTE' },
+      conflictNoteScopes: { 'conflict-1': { sourceKeys: ['issue:acme/billing-private#88'] } },
+    });
+    const hub = createFakeBroadcastHub();
+    const bus1 = createPrivateSyncBus({ channelFactory: () => hub.createChannel() });
+    const bus2 = createPrivateSyncBus({
+      channelFactory: () => hub.createChannel(),
+      onSignal: (sig) => {
+        if (sig.type === 'partial_revoke' && sig.resource === 'issue') {
+          applyPrivatePartialRevocation(mTab2, t2.review, { issues: sig.issueHashes });
+        }
+      },
+    });
+
+    // Simultaneous: Issue #88 403 permission denied + check-runs 403 rate limit!
+    fixtureState.issueStatusOverrides['acme/billing-private#88'] = 403;
+    fixtureState.rateLimit.checkRunsRateLimited = true;
+    const checkRes = await client.checkPr({ model: mTab1, trigger: 'action' });
+    assert.equal(checkRes.ok, true);
+    assert.equal(checkRes.rateLimited, true);
+    assert.equal(checkRes.verifiedAt, null);
+    assert.equal(checkRes.hasPartialRevocations, true);
+    assert.equal(checkRes.partialRevocations.issues.length, 1);
+
+    const outcome = reconcilePrivateCheckOutcome({
+      client,
+      syncBus: bus1,
+      model: mTab1,
+      review: t1.review,
+      result: checkRes,
+      nowMs: Date.parse(initialVerifiedAt) + 5_000,
+    });
+    assert.equal(outcome.status, 'expiring');
+    assert.equal(outcome.allowFullExport, false);
+    assert.deepEqual(outcome.partialApplied, ['issue_revoked']);
+    assert.equal(mTab1.metadata.github.privateBridge.verifiedAt, initialVerifiedAt);
+    assert.equal(t1.review.privateAuthState.status, 'expiring');
+    assert.equal(t1.review.confirm, false);
+
+    // BOTH tabs scrubbed Issue #88 & conflict notes while preserving PR diff & valid PR RAM note!
+    for (const [m, rev] of [[mTab1, t1.review], [mTab2, t2.review]]) {
+      const rows = checklist(m, m.metadata.task);
+      const v = assess(m, rows, rev, findings(m, { lang: 'en' }), { lang: 'en' });
+      assert.notEqual(v.status, 'ready');
+      const md = markdown(m, rows, { ...rev, shareNotes: true }, 'approve', '', findings(m, { lang: 'en' }), { lang: 'en' });
+      const js = JSON.stringify(portable(m, rev, v, true));
+      assert.equal(md.includes(FIXTURE_CANARIES.issue88), false);
+      assert.equal(js.includes(FIXTURE_CANARIES.issue88), false);
+      assert.equal(js.includes('MIXED_ISSUE_88_NOTE'), false);
+      assert.equal(m.files.length, 1);
+      assert.equal(rev.notes[0]?.text, 'RAM note on PR diff line');
+    }
+
+    bus1.close();
+    bus2.close();
+  } finally {
+    await close();
+  }
+});
+
+test('PR #45 review 3: 5xx on PR probe or secondary probes never revokes repo/account, never renews verifiedAt, blocks ready/export, and expires past lease TTL', async () => {
+  let nowMs = 2_000_000;
+  const fixtureState = createDefaultPrivateFixtureState();
+  const registry = createPrivateGitHubRegistry({
+    fixtureState,
+    authLeaseTtlMs: 5_000,
+    clock: () => nowMs,
+  });
+  const codeA = registry.pairCodesByProfile['acct-reviewer-a'];
+  const sA = registry.pair({ pairCode: codeA });
+  const loaded = await registry.loadPr({
+    pairCode: codeA,
+    bridgeSessionId: sA.bridgeSessionId,
+    expectedEpoch: sA.sessionEpoch,
+    profileId: 'acct-reviewer-a',
+    repo: 'acme/billing-private',
+    prNumber: 101,
+  });
+  const t0Verified = loaded.verifiedAt;
+  const m = structuredClone(loaded.model);
+  const { rows, review } = makeReview(m, { confirm: true });
+
+  // 1. PR probe 503 -> does NOT revoke repo/account, sets transientError & verifiedAt=null.
+  fixtureState.prStatusOverrides['acme/billing-private#101'] = 503;
+  const resPr503 = await registry.checkPr({
+    pairCode: codeA,
+    bridgeSessionId: sA.bridgeSessionId,
+    expectedEpoch: sA.sessionEpoch,
+    profileId: 'acct-reviewer-a',
+    repo: 'acme/billing-private',
+    prNumber: 101,
+    expectedHeadSha: m.metadata.headSha,
+    probedSources: m.metadata.github.privateBridge.probedSources,
+  });
+  assert.equal(resPr503.ok, true);
+  assert.equal(resPr503.transientError, true);
+  assert.deepEqual(resPr503.transientErrorSources, ['pr']);
+  assert.equal(resPr503.verifiedAt, null);
+  assert.equal(resPr503.leaseStatus, 'expiring');
+
+  const outPr503 = reconcilePrivateCheckOutcome({
+    model: m,
+    review,
+    result: resPr503,
+    nowMs: nowMs + 1_000,
+  });
+  assert.equal(outPr503.status, 'expiring');
+  assert.equal(outPr503.allowFullExport, false);
+  assert.equal(review.confirm, false);
+  assert.equal(m.files.length, 1);
+  assert.equal(review.notes.length, 1);
+  assert.notEqual(assess(m, rows, review, findings(m, { lang: 'en' }), { lang: 'en' }).status, 'ready');
+  delete fixtureState.prStatusOverrides['acme/billing-private#101'];
+
+  // 2. Secondary probes 502 (check-runs) & 503 (actions jobs) -> does NOT revoke sources, does NOT renew verifiedAt.
+  fixtureState.checkRunsStatusOverride = 502;
+  fixtureState.actionsJobsStatusOverride['9001'] = 503;
+  const resSec5xx = await registry.checkPr({
+    pairCode: codeA,
+    bridgeSessionId: sA.bridgeSessionId,
+    expectedEpoch: sA.sessionEpoch,
+    profileId: 'acct-reviewer-a',
+    repo: 'acme/billing-private',
+    prNumber: 101,
+    expectedHeadSha: m.metadata.headSha,
+    probedSources: m.metadata.github.privateBridge.probedSources,
+  });
+  assert.equal(resSec5xx.ok, true);
+  assert.equal(resSec5xx.transientError, true);
+  assert.deepEqual(resSec5xx.transientErrorSources, ['ci_checks', 'ci_actions']);
+  assert.equal(resSec5xx.hasPartialRevocations, false);
+  assert.equal(resSec5xx.verifiedAt, null);
+
+  const outSec5xx = reconcilePrivateCheckOutcome({
+    model: m,
+    review,
+    result: resSec5xx,
+    nowMs: nowMs + 2_000,
+  });
+  assert.equal(outSec5xx.status, 'expiring');
+  assert.equal(outSec5xx.allowFullExport, false);
+  assert.equal(m.metadata.github.privateBridge.verifiedAt, t0Verified);
+
+  // 3. Past lease TTL with 5xx still failing -> scrubs to lease_expired.
+  const outExpired = reconcilePrivateCheckOutcome({
+    model: m,
+    review,
+    result: resSec5xx,
+    nowMs: nowMs + 6_000,
+  });
+  assert.equal(outExpired.status, 'lease_expired');
+  assert.equal(outExpired.scrubbed, true);
+  assert.equal(m.files.length, 0);
+  assert.equal(review.notes.length, 0);
 });

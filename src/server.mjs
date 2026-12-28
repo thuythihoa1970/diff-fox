@@ -297,6 +297,13 @@ export function server({
             error: safeErrText(err.message, err.code, secrets),
             code: err.code,
           };
+          const inferredScope =
+            err.details?.scope ||
+            (err.code === 'repo_revoked' ? 'repo' : err.code === 'token_expired' ? 'account' : null);
+          if (inferredScope) payload.scope = inferredScope;
+          if (err.details?.accountHash) payload.accountHash = err.details.accountHash;
+          if (err.details?.repoHash) payload.repoHash = err.details.repoHash;
+          if (Number.isInteger(err.details?.sessionEpoch)) payload.sessionEpoch = err.details.sessionEpoch;
           if (err.details?.resetAt) payload.resetAt = err.details.resetAt;
           if (err.details?.oldHeadSha) payload.oldHeadSha = err.details.oldHeadSha;
           if (err.details?.newHeadSha) payload.newHeadSha = err.details.newHeadSha;

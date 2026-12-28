@@ -1510,15 +1510,35 @@ export function createPrivateGitHubRegistry(options = {}) {
         forceRevokeAccount(profile, 'token_expired');
         throw new PrivateGitHubError('token_expired', 'GitHub token expired or revoked.', {
           status: 401,
+          details: { scope: 'account', accountHash: profile.accountHash },
         });
       };
 
       // Probe 1: PR metadata / HEAD.
-      const prRes = await fetchJsonChecked(
-        transport.fetcher,
-        `${GITHUB_API_ORIGIN}/repos/${normRepo}/pulls/${prNum}`,
-        { signal: controller.signal },
-      );
+      let prRes;
+      try {
+        prRes = await fetchJsonChecked(
+          transport.fetcher,
+          `${GITHUB_API_ORIGIN}/repos/${normRepo}/pulls/${prNum}`,
+          { signal: controller.signal },
+        );
+      } catch (err) {
+        if (err instanceof PrivateGitHubError && ['token_expired', 'overprivileged_token', 'redirect_blocked', 'access_revoked', 'repo_revoked', 'aborted'].includes(err.code)) {
+          throw err;
+        }
+        if (controller.signal.aborted || isAbortLike(err)) throw err;
+        assertNotSuperseded(session, startEpoch, profile, repoLower);
+        return {
+          ok: true,
+          transientError: true,
+          transientErrorSources: ['pr'],
+          skippedReason: 'upstream_5xx',
+          leaseStatus: 'expiring',
+          verifiedAt: null,
+          rateLimit: { ...profile.rateLimit },
+          sessionEpoch: session.epoch,
+        };
+      }
       if (!prRes.ok) {
         if (prRes.status === 401) handle401();
         if (prRes.rateLimited) {
@@ -1534,16 +1554,31 @@ export function createPrivateGitHubRegistry(options = {}) {
             sessionEpoch: session.epoch,
           };
         }
-        profile.activeRepos.delete(repoLower);
-        profile.revokedRepos.add(repoLower);
-        session.epoch += 1;
+        if (prRes.status === 403 || prRes.status === 404) {
+          profile.activeRepos.delete(repoLower);
+          profile.revokedRepos.add(repoLower);
+          session.epoch += 1;
+          return {
+            ok: false,
+            code: 'access_revoked',
+            scope: 'repo',
+            repo: normRepo,
+            repoHash: computeRepoHash(normRepo),
+            accountHash: profile.accountHash,
+            sessionEpoch: session.epoch,
+          };
+        }
+        // Any other error (including 5xx): never revoke repo/account; block confirmation & keep lease ticking.
+        assertNotSuperseded(session, startEpoch, profile, repoLower);
         return {
-          ok: false,
-          code: 'access_revoked',
-          scope: 'repo',
-          repo: normRepo,
-          repoHash: computeRepoHash(normRepo),
-          accountHash: profile.accountHash,
+          ok: true,
+          transientError: true,
+          httpStatus: prRes.status,
+          transientErrorSources: ['pr'],
+          skippedReason: 'upstream_5xx',
+          leaseStatus: 'expiring',
+          verifiedAt: null,
+          rateLimit: { ...profile.rateLimit },
           sessionEpoch: session.epoch,
         };
       }
@@ -1563,25 +1598,46 @@ export function createPrivateGitHubRegistry(options = {}) {
         ciActionsRunIds: [],
       };
       let anyRateLimited = false;
+      let anyTransientError = false;
+      const transientErrorSources = [];
+
+      const runSecondaryProbe = async (sourceName, fn) => {
+        try {
+          await fn();
+        } catch (err) {
+          if (err instanceof PrivateGitHubError && ['token_expired', 'overprivileged_token', 'redirect_blocked', 'access_revoked', 'session_superseded', 'aborted'].includes(err.code)) {
+            throw err;
+          }
+          if (controller.signal.aborted || isAbortLike(err)) throw err;
+          anyTransientError = true;
+          transientErrorSources.push(sourceName);
+        }
+      };
 
       // Probe 2: Contents (1 representative file pinned at expectedHeadSha).
       if (probedSources?.sampleContentPath && isSafeRepoPath(probedSources.sampleContentPath)) {
         const refSha = expectedHeadSha || snap.headSha;
-        const cRes = await transport.fetcher(
-          `${GITHUB_API_ORIGIN}/repos/${normRepo}/contents/${encodeRepoPath(probedSources.sampleContentPath)}?ref=${encodeURIComponent(refSha)}`,
-          { method: 'GET', signal: controller.signal, headers: { Accept: 'application/vnd.github.raw+json' } },
-        );
-        if (cRes.status === 401) handle401();
-        if (!cRes.ok) {
-          let body = '';
-          try {
-            body = await cRes.clone().text();
-          } catch {
-            // Ignore clone errors.
+        await runSecondaryProbe('contents', async () => {
+          const cRes = await transport.fetcher(
+            `${GITHUB_API_ORIGIN}/repos/${normRepo}/contents/${encodeRepoPath(probedSources.sampleContentPath)}?ref=${encodeURIComponent(refSha)}`,
+            { method: 'GET', signal: controller.signal, headers: { Accept: 'application/vnd.github.raw+json' } },
+          );
+          if (cRes.status === 401) handle401();
+          if (!cRes.ok) {
+            let body = '';
+            try {
+              body = await cRes.clone().text();
+            } catch {
+              // Ignore clone errors.
+            }
+            if (isRateLimitResponse(cRes, body)) anyRateLimited = true;
+            else if (cRes.status === 403 || cRes.status === 404) partialRevocations.contents = true;
+            else {
+              anyTransientError = true;
+              transientErrorSources.push('contents');
+            }
           }
-          if (isRateLimitResponse(cRes, body)) anyRateLimited = true;
-          else if (cRes.status === 403 || cRes.status === 404) partialRevocations.contents = true;
-        }
+        });
       }
 
       // Probe 3: Linked Issues (<= 5 that were previously loaded with status === 'ok').
@@ -1598,52 +1654,69 @@ export function createPrivateGitHubRegistry(options = {}) {
           partialRevocations.issues.push({ key, hash: sha256Hex16(key), httpStatus: 403 });
           continue;
         }
-        const iRes = await fetchJsonChecked(
-          transport.fetcher,
-          `${GITHUB_API_ORIGIN}/repos/${issueRepo}/issues/${issueNum}`,
-          { signal: controller.signal },
-        );
-        if (!iRes.ok) {
-          if (iRes.status === 401) handle401();
-          if (iRes.rateLimited) anyRateLimited = true;
-          else if ([403, 404, 410].includes(iRes.status)) {
-            partialRevocations.issues.push({
-              key,
-              hash: sha256Hex16(key),
-              httpStatus: iRes.status,
-            });
+        await runSecondaryProbe('issue', async () => {
+          const iRes = await fetchJsonChecked(
+            transport.fetcher,
+            `${GITHUB_API_ORIGIN}/repos/${issueRepo}/issues/${issueNum}`,
+            { signal: controller.signal },
+          );
+          if (!iRes.ok) {
+            if (iRes.status === 401) handle401();
+            if (iRes.rateLimited) anyRateLimited = true;
+            else if ([403, 404, 410].includes(iRes.status)) {
+              partialRevocations.issues.push({
+                key,
+                hash: sha256Hex16(key),
+                httpStatus: iRes.status,
+              });
+            } else {
+              anyTransientError = true;
+              transientErrorSources.push('issue');
+            }
           }
-        }
+        });
       }
 
       const probeHeadSha = String(expectedHeadSha || snap.headSha).toLowerCase();
 
       // Probe 4a: CI check-runs?per_page=1 (only if loaded).
       if (probedSources?.loadedCheckRuns) {
-        const crRes = await fetchJsonChecked(
-          transport.fetcher,
-          `${GITHUB_API_ORIGIN}/repos/${normRepo}/commits/${probeHeadSha}/check-runs?per_page=1`,
-          { signal: controller.signal },
-        );
-        if (!crRes.ok) {
-          if (crRes.status === 401) handle401();
-          if (crRes.rateLimited) anyRateLimited = true;
-          else if (crRes.status === 403 || crRes.status === 404) partialRevocations.ciChecks = true;
-        }
+        await runSecondaryProbe('ci_checks', async () => {
+          const crRes = await fetchJsonChecked(
+            transport.fetcher,
+            `${GITHUB_API_ORIGIN}/repos/${normRepo}/commits/${probeHeadSha}/check-runs?per_page=1`,
+            { signal: controller.signal },
+          );
+          if (!crRes.ok) {
+            if (crRes.status === 401) handle401();
+            if (crRes.rateLimited) anyRateLimited = true;
+            else if (crRes.status === 403 || crRes.status === 404) partialRevocations.ciChecks = true;
+            else {
+              anyTransientError = true;
+              transientErrorSources.push('ci_checks');
+            }
+          }
+        });
       }
 
       // Probe 4b: CI commit status?per_page=1 (only if loaded).
       if (probedSources?.loadedStatuses) {
-        const stRes = await fetchJsonChecked(
-          transport.fetcher,
-          `${GITHUB_API_ORIGIN}/repos/${normRepo}/commits/${probeHeadSha}/status?per_page=1`,
-          { signal: controller.signal },
-        );
-        if (!stRes.ok) {
-          if (stRes.status === 401) handle401();
-          if (stRes.rateLimited) anyRateLimited = true;
-          else if (stRes.status === 403 || stRes.status === 404) partialRevocations.ciStatuses = true;
-        }
+        await runSecondaryProbe('ci_statuses', async () => {
+          const stRes = await fetchJsonChecked(
+            transport.fetcher,
+            `${GITHUB_API_ORIGIN}/repos/${normRepo}/commits/${probeHeadSha}/status?per_page=1`,
+            { signal: controller.signal },
+          );
+          if (!stRes.ok) {
+            if (stRes.status === 401) handle401();
+            if (stRes.rateLimited) anyRateLimited = true;
+            else if (stRes.status === 403 || stRes.status === 404) partialRevocations.ciStatuses = true;
+            else {
+              anyTransientError = true;
+              transientErrorSources.push('ci_statuses');
+            }
+          }
+        });
       }
 
       // Probe 5 (PLAN v4): CI Actions jobs?per_page=1 (only when fetchedRunIds present, <= 3 runs).
@@ -1654,19 +1727,24 @@ export function createPrivateGitHubRegistry(options = {}) {
           )
         : [];
       for (const runId of fetchedRunIds) {
-        const jRes = await fetchJsonChecked(
-          transport.fetcher,
-          `${GITHUB_API_ORIGIN}/repos/${normRepo}/actions/runs/${runId}/jobs?per_page=1`,
-          { signal: controller.signal },
-        );
-        if (!jRes.ok) {
-          if (jRes.status === 401) handle401();
-          if (jRes.rateLimited) anyRateLimited = true;
-          else if (jRes.status === 403 || jRes.status === 404) {
-            partialRevocations.ciActions = true;
-            partialRevocations.ciActionsRunIds.push(runId);
+        await runSecondaryProbe('ci_actions', async () => {
+          const jRes = await fetchJsonChecked(
+            transport.fetcher,
+            `${GITHUB_API_ORIGIN}/repos/${normRepo}/actions/runs/${runId}/jobs?per_page=1`,
+            { signal: controller.signal },
+          );
+          if (!jRes.ok) {
+            if (jRes.status === 401) handle401();
+            if (jRes.rateLimited) anyRateLimited = true;
+            else if (jRes.status === 403 || jRes.status === 404) {
+              partialRevocations.ciActions = true;
+              partialRevocations.ciActionsRunIds.push(runId);
+            } else {
+              anyTransientError = true;
+              transientErrorSources.push('ci_actions');
+            }
           }
-        }
+        });
       }
 
       // Server-side late-response guard right before sending JSON.
@@ -1679,7 +1757,14 @@ export function createPrivateGitHubRegistry(options = {}) {
           partialRevocations.ciStatuses ||
           partialRevocations.ciActions,
       );
-      const verifiedAt = anyRateLimited ? null : new Date(clock()).toISOString();
+      const uniqueTransientSources = [...new Set(transientErrorSources)];
+      const needsReverify = anyRateLimited || anyTransientError;
+      const verifiedAt = needsReverify ? null : new Date(clock()).toISOString();
+      const skippedReason = anyRateLimited
+        ? 'rate_limited'
+        : anyTransientError
+          ? 'upstream_5xx'
+          : null;
 
       return {
         ok: true,
@@ -1687,7 +1772,10 @@ export function createPrivateGitHubRegistry(options = {}) {
         newHeadSha: snap.headSha,
         newBaseSha: snap.baseSha,
         rateLimited: anyRateLimited,
-        leaseStatus: anyRateLimited ? 'expiring' : 'valid',
+        transientError: anyTransientError,
+        transientErrorSources: uniqueTransientSources,
+        skippedReason,
+        leaseStatus: needsReverify ? 'expiring' : 'valid',
         verifiedAt,
         hasPartialRevocations: hasPartial,
         partialRevocations,

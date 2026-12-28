@@ -4,8 +4,11 @@ import {
   AUTH_LEASE_TTL_MS,
   PRIVATE_SYNC_CHANNEL,
   PRIVATE_SYNC_SIGNAL_KEY,
+  applyPrivateFullScrub,
+  applyPrivatePartialRevocation,
   computeRepoHash,
   evaluatePrivateAuthLease,
+  purgePrivateStorage,
 } from '../src/github-private-state.mjs';
 
 export const PRIVATE_PAIR_COMMAND = 'npm start -- --github-fixture';
@@ -139,6 +142,7 @@ export async function requestPrivateGitHubApi(endpoint, payload = {}, opts = {})
     if (data?.repoHash) details.repoHash = data.repoHash;
     if (data?.accountHash) details.accountHash = data.accountHash;
     if (data?.scope) details.scope = data.scope;
+    if (Number.isInteger(data?.sessionEpoch)) details.sessionEpoch = data.sessionEpoch;
     throw new PrivateGitHubClientError(code, data?.error || code, {
       status: response.status,
       details: Object.keys(details).length ? details : null,
@@ -423,6 +427,48 @@ export function createPrivateGitHubClient({
       if (clientEpoch !== state.clientEpoch) {
         return { superseded: true };
       }
+      if (
+        (err?.code === 'access_revoked' && err?.details?.scope === 'repo') ||
+        err?.code === 'repo_revoked'
+      ) {
+        if (Number.isInteger(err?.details?.sessionEpoch)) {
+          state.sessionEpoch = err.details.sessionEpoch;
+        }
+        if (state.activeProfile) {
+          const targetLower = String(repo).toLowerCase();
+          state.activeProfile = {
+            ...state.activeProfile,
+            allowedRepos: (state.activeProfile.allowedRepos || []).filter(
+              (r) => String(r).toLowerCase() !== targetLower,
+            ),
+          };
+        }
+        return {
+          ok: false,
+          code: 'access_revoked',
+          scope: 'repo',
+          repoHash: err?.details?.repoHash || computeRepoHash(repo),
+          accountHash: err?.details?.accountHash || expectedAccountHash,
+          sessionEpoch: Number.isInteger(err?.details?.sessionEpoch)
+            ? err.details.sessionEpoch
+            : state.sessionEpoch,
+          superseded: false,
+        };
+      }
+      if (
+        err?.code === 'token_expired' ||
+        (err?.code === 'access_revoked' && err?.details?.scope !== 'repo') ||
+        err?.status === 401
+      ) {
+        clearSessionLocal();
+        return {
+          ok: false,
+          code: err?.code || 'token_expired',
+          scope: 'account',
+          accountHash: err?.details?.accountHash || expectedAccountHash,
+          superseded: false,
+        };
+      }
       if (err?.code === 'bridge_offline' || err?.code === 'network_error') {
         const lease = evaluatePrivateAuthLease(
           model,
@@ -508,5 +554,173 @@ export function createPrivateGitHubClient({
     revokeAccount,
     clearSessionLocal,
     shouldRunFocusCheck,
+  };
+}
+
+// Reconcile a /check outcome strictly preserving repo vs account scope and applying confirmed
+// partial revocations BEFORE handling rateLimit/transientError/lease expiry.
+export function reconcilePrivateCheckOutcome({
+  client = null,
+  syncBus = null,
+  store = null,
+  model,
+  review,
+  result = null,
+  err = null,
+  nowMs = Date.now(),
+} = {}) {
+  const priv = model?.metadata?.github?.privateBridge || {};
+  if (result?.superseded) {
+    return { allowFullExport: false, status: 'superseded', scrubbed: false, partialApplied: [], changed: false };
+  }
+
+  // 1. Full repo-scoped revocation (NEVER wipe other repos or clear account session).
+  const isRepoRevoked = Boolean(
+    (result?.ok === false && result?.scope === 'repo') ||
+      err?.code === 'repo_revoked' ||
+      (err?.code === 'access_revoked' && err?.details?.scope === 'repo'),
+  );
+  if (isRepoRevoked) {
+    const repoHash = result?.repoHash || err?.details?.repoHash || priv.repoHash;
+    const accountHash = result?.accountHash || err?.details?.accountHash || priv.accountHash;
+    if (store && accountHash && repoHash) {
+      purgePrivateStorage(store, { accountHash, repoHash });
+    }
+    syncBus?.broadcast({
+      type: 'revoke_repo',
+      accountHash,
+      repoHash,
+      epoch: result?.sessionEpoch || err?.details?.sessionEpoch || 0,
+    });
+    applyPrivateFullScrub(model, review, { kind: 'repo_revoked', reason: 'access_revoked' });
+    return { allowFullExport: false, status: 'repo_revoked', scrubbed: true, partialApplied: [], changed: true };
+  }
+
+  // 2. Full account-scoped revocation (token_expired / 401 / revoke-account).
+  const isAccountRevoked = Boolean(
+    (result?.ok === false && result?.scope === 'account') ||
+      err?.code === 'token_expired' ||
+      err?.status === 401 ||
+      (err?.code === 'access_revoked' && err?.details?.scope !== 'repo'),
+  );
+  if (isAccountRevoked) {
+    const accountHash = result?.accountHash || err?.details?.accountHash || priv.accountHash;
+    if (store && accountHash) {
+      purgePrivateStorage(store, { accountHash });
+    }
+    client?.clearSessionLocal();
+    syncBus?.broadcast({ type: 'revoke_account', accountHash });
+    applyPrivateFullScrub(model, review, {
+      kind: 'account_revoked',
+      reason: result?.code || err?.code || 'token_expired',
+    });
+    return { allowFullExport: false, status: 'account_revoked', scrubbed: true, partialApplied: [], changed: true };
+  }
+
+  if (err) {
+    if (review) review.confirm = false;
+    return { allowFullExport: false, status: 'error', scrubbed: false, partialApplied: [], changed: true };
+  }
+
+  // 3. FIRST apply every confirmed partial revocation (even when rateLimited or transientError is true).
+  let partialApplied = [];
+  if (result?.hasPartialRevocations && result?.partialRevocations) {
+    const pr = result.partialRevocations;
+    const appliedRes = applyPrivatePartialRevocation(model, review, pr);
+    partialApplied = appliedRes.applied || [];
+    if (pr.contents) {
+      syncBus?.broadcast({ type: 'partial_revoke', resource: 'contents', accountHash: priv.accountHash, repoHash: priv.repoHash });
+    }
+    if (Array.isArray(pr.issues) && pr.issues.length > 0) {
+      syncBus?.broadcast({
+        type: 'partial_revoke',
+        resource: 'issue',
+        issueHashes: pr.issues.map((i) => i.hash).filter(Boolean),
+        accountHash: priv.accountHash,
+        repoHash: priv.repoHash,
+      });
+    }
+    if (pr.ciChecks) {
+      syncBus?.broadcast({ type: 'partial_revoke', resource: 'ci_checks', accountHash: priv.accountHash, repoHash: priv.repoHash });
+    }
+    if (pr.ciStatuses) {
+      syncBus?.broadcast({ type: 'partial_revoke', resource: 'ci_statuses', accountHash: priv.accountHash, repoHash: priv.repoHash });
+    }
+    if (pr.ciActions) {
+      syncBus?.broadcast({ type: 'partial_revoke', resource: 'ci_actions', accountHash: priv.accountHash, repoHash: priv.repoHash });
+    }
+  }
+
+  // 4. SECOND apply HEAD drift.
+  if (result?.headChanged && review) {
+    review.privateHeadChanged = true;
+    review.confirm = false;
+  }
+
+  // 5. THIRD handle temporary unverified/rate-limited/5xx/offline without renewing verifiedAt.
+  if (result?.skippedReason || result?.rateLimited || result?.transientError || result?.offline) {
+    if (review) review.confirm = false;
+    const reason =
+      result.skippedReason ||
+      (result.offline ? 'bridge_offline' : result.transientError ? 'upstream_5xx' : 'rate_limited');
+    const lease = evaluatePrivateAuthLease(
+      model,
+      {
+        privateAuthState: {
+          status: 'expiring',
+          reason,
+          verifiedAt: priv.verifiedAt,
+          authLeaseTtlMs: priv.authLeaseTtlMs,
+        },
+      },
+      nowMs,
+    );
+    if (lease.expired || result.leaseStatus === 'expired') {
+      applyPrivateFullScrub(model, review, { kind: 'lease_expired', reason: 'auth_lease_expired' });
+      syncBus?.broadcast({ type: 'lease_expired', accountHash: priv.accountHash, repoHash: priv.repoHash });
+      return {
+        allowFullExport: false,
+        status: 'lease_expired',
+        scrubbed: true,
+        partialApplied,
+        changed: true,
+      };
+    }
+    if (review) {
+      review.privateAuthState = {
+        status: 'expiring',
+        reason,
+        verifiedAt: priv.verifiedAt,
+        authLeaseTtlMs: priv.authLeaseTtlMs,
+      };
+    }
+    return {
+      allowFullExport: false,
+      status: 'expiring',
+      scrubbed: false,
+      partialApplied,
+      changed: true,
+    };
+  }
+
+  // 6. All probes succeeded: renew verifiedAt.
+  if (result?.verifiedAt && model?.metadata?.github?.privateBridge) {
+    model.metadata.github.privateBridge.verifiedAt = result.verifiedAt;
+    if (review) {
+      review.privateAuthState = {
+        status: 'valid',
+        reason: 'ok',
+        verifiedAt: result.verifiedAt,
+        authLeaseTtlMs: priv.authLeaseTtlMs,
+      };
+    }
+  }
+
+  return {
+    allowFullExport: !review?.privateHeadChanged,
+    status: partialApplied.length ? 'partial_revoked' : review?.privateHeadChanged ? 'head_changed' : 'valid',
+    scrubbed: false,
+    partialApplied,
+    changed: true,
   };
 }
