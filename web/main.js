@@ -18,6 +18,8 @@ import { openAgentModal } from './agent.js';
 import { resolveCitationTarget } from './ai-state.js';
 import { replaceAI, importReview } from '../src/ai.mjs';
 import { banner, board } from './advice.js';
+import { buildBusinessSummary } from '../src/business-summary.mjs';
+import { renderBusinessSummary } from './business-summary.js';
 import { buildRiskOverview } from '../src/risk-overview.mjs';
 import { renderOldSnapshotBanner, renderRiskOverview } from './risk-overview.js';
 import { assess, findings, commentFor } from '../src/advice.mjs';
@@ -120,7 +122,11 @@ let noteDraft = null,
   lastDialog = -1,
   returnAnchor = null,
   overviewFilter = 'priority',
-  latestOverview = null;
+  latestOverview = null,
+  summaryTab = 'behavior',
+  summaryExpanded = false,
+  summaryCollapsed = false,
+  latestSummary = null;
 let activeFetchAbort = null;
 let ghProgress = null;
 let lastStageSize = '';
@@ -343,6 +349,10 @@ function load(input, fixture = input === initial && !!initial.metadata.demo, { t
   adviceFilter = 'all';
   overviewFilter = 'priority';
   latestOverview = null;
+  summaryTab = 'behavior';
+  summaryExpanded = false;
+  summaryCollapsed = false;
+  latestSummary = null;
   document.title = formatDocumentTitle('review', nextModel, nextReview.importMeta, currentLang);
   render();
   return true;
@@ -1559,6 +1569,7 @@ function render(opts = {}) {
       </div></div><div class="intro-actions"><div id="progress"></div>
       ${btn('export', h(L('review.exportSummary')), 'ClipboardCheck', 'primary')}</div></section>
     <div id="verdict" aria-live="polite"></div>
+    <section class="card" id="business-summary" aria-label="${h(L('bsum.aria'))}"></section>
     <section class="card" id="risk-overview" aria-label="${h(L('overview.aria'))}"></section>
     <section class="card" id="cases" aria-label="${h(L('ev.title'))}"></section>
     <div id="lg-scope-slot">${renderLocalGitScopeStrip(Boolean(opts.scopeOpen))}</div>
@@ -2809,6 +2820,16 @@ function refreshAdvice() {
   latestOverview = buildRiskOverview(model, rows, review, result, { lang: currentLang });
   const ovEl = $('#risk-overview');
   if (ovEl) ovEl.innerHTML = renderRiskOverview(latestOverview, { filter: overviewFilter, lang: currentLang });
+  latestSummary = buildBusinessSummary(model, rows, review, result, latestOverview, { lang: currentLang });
+  const bsEl = $('#business-summary');
+  if (bsEl) {
+    bsEl.innerHTML = renderBusinessSummary(latestSummary, latestOverview, {
+      tab: summaryTab,
+      expanded: summaryExpanded,
+      collapsed: summaryCollapsed,
+      lang: currentLang,
+    });
+  }
   if (!$('#export-advice')) {
     const prevOffset = $('#cases .ev-grid')?.scrollTop;
     $('#cases').innerHTML = dashboard(result, model, review, showAllCases, foldCases, currentLang);
@@ -3393,6 +3414,143 @@ document.addEventListener('click', async (e) => {
     case 'advice':
       showAdvice();
       break;
+    case 'bsum-tab': {
+      summaryTab = ['behavior', 'flows', 'questions'].includes(val) ? val : 'behavior';
+      summaryExpanded = false;
+      const bsEl = $('#business-summary');
+      if (bsEl && latestSummary) {
+        bsEl.innerHTML = renderBusinessSummary(latestSummary, latestOverview, {
+          tab: summaryTab,
+          expanded: summaryExpanded,
+          collapsed: summaryCollapsed,
+          lang: currentLang,
+        });
+      }
+      break;
+    }
+    case 'bsum-expand': {
+      summaryExpanded = !summaryExpanded;
+      const bsEl = $('#business-summary');
+      if (bsEl && latestSummary) {
+        bsEl.innerHTML = renderBusinessSummary(latestSummary, latestOverview, {
+          tab: summaryTab,
+          expanded: summaryExpanded,
+          collapsed: summaryCollapsed,
+          lang: currentLang,
+        });
+      }
+      break;
+    }
+    case 'bsum-collapse': {
+      summaryCollapsed = !summaryCollapsed;
+      const bsEl = $('#business-summary');
+      if (bsEl && latestSummary) {
+        bsEl.innerHTML = renderBusinessSummary(latestSummary, latestOverview, {
+          tab: summaryTab,
+          expanded: summaryExpanded,
+          collapsed: summaryCollapsed,
+          lang: currentLang,
+        });
+      }
+      break;
+    }
+    case 'bsum-jump-blockers': {
+      overviewFilter = 'blockers';
+      const ovEl = $('#risk-overview');
+      if (ovEl && latestOverview) {
+        ovEl.innerHTML = renderRiskOverview(latestOverview, { filter: overviewFilter, lang: currentLang });
+        ovEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      break;
+    }
+    case 'bsum-top-blocker': {
+      const ovId = b.dataset.id;
+      const item = latestOverview?.items?.find((it) => it.id === ovId) || latestOverview?.blockers?.[0];
+      const tg = item?.target;
+      if (!tg) break;
+      const oldMeta = tg.oldSnapshot
+        ? { oldSnapshot: true, oldHeadSha: tg.oldHeadSha || '', newHeadSha: tg.newHeadSha || '' }
+        : {};
+      const citeObj =
+        tg.line > 0
+          ? {
+              evidence: true,
+              title: item.title,
+              location: `${tg.path}:${tg.line}`,
+              quote: item.sourceLabel,
+              file: tg.path,
+              path: tg.path,
+              line: tg.line,
+              side: tg.side || 'current',
+              ...oldMeta,
+            }
+          : null;
+      if (tg.type === 'node' && nodes.has(tg.nodeId)) {
+        const inspectPayload = { node: tg.nodeId, citation: citeObj, view: 'diff', ...oldMeta };
+        if (Number.isSafeInteger(tg.rowIndex) && tg.rowIndex >= 0 && rows[tg.rowIndex]) {
+          inspectPayload.row = tg.rowIndex;
+        }
+        inspect(inspectPayload);
+      } else if (tg.type === 'file' && Number.isInteger(tg.fileIndex) && model.files[tg.fileIndex]) {
+        showFile(tg.fileIndex, citeObj || (tg.oldSnapshot ? oldMeta : null));
+      }
+      break;
+    }
+    case 'bsum-scope': {
+      const scopeBar = $('#gh-scope-bar') || $('#lg-scope-bar') || $('#ghpriv-scope-bar');
+      if (scopeBar) scopeBar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      break;
+    }
+    case 'bsum-reload': {
+      if (isPrivateGitHubModel(model)) {
+        await ensurePrivateGitHubFreshBeforeAction({ trigger: 'manual' });
+      } else if (model?.metadata?.localGit) {
+        await reloadActiveLocalGit(null);
+      } else if (meta?.github?.url) {
+        await runStartAnalysis('github_pr', b);
+      } else {
+        openSwitchSource();
+      }
+      break;
+    }
+    case 'bsum-go': {
+      const bsId = b.dataset.id;
+      const pool = [
+        ...(latestSummary?.behaviors || []),
+        ...(latestSummary?.flows || []),
+        ...(latestSummary?.questions || []),
+      ];
+      const item = pool.find((it) => it.id === bsId);
+      const tg = item?.target;
+      if (!tg) break;
+      const oldMeta = tg.oldSnapshot
+        ? { oldSnapshot: true, oldHeadSha: tg.oldHeadSha || '', newHeadSha: tg.newHeadSha || '' }
+        : {};
+      const citeObj =
+        tg.line > 0
+          ? {
+              evidence: true,
+              title: item.title,
+              location: `${tg.path}:${tg.line}`,
+              quote: item.sourceLabel,
+              file: tg.path,
+              path: tg.path,
+              line: tg.line,
+              side: tg.side || 'current',
+              ...oldMeta,
+            }
+          : null;
+      if (tg.type === 'node' && nodes.has(tg.nodeId)) {
+        const inspectPayload = { node: tg.nodeId, citation: citeObj, view: 'diff', ...oldMeta };
+        if (Number.isSafeInteger(tg.rowIndex) && tg.rowIndex >= 0 && rows[tg.rowIndex]) {
+          inspectPayload.row = tg.rowIndex;
+        }
+        inspect(inspectPayload);
+      } else if (tg.type === 'file' && Number.isInteger(tg.fileIndex) && model.files[tg.fileIndex]) {
+        showFile(tg.fileIndex, citeObj || (tg.oldSnapshot ? oldMeta : null));
+      }
+      break;
+    }
     case 'overview-filter': {
       overviewFilter = val || 'priority';
       const ovEl = $('#risk-overview');
