@@ -340,6 +340,20 @@ test('AC6 (real product data, no fixture strings): partial revoke dynamically re
       text: 'CANARY_UNLINKED_TITLE_911',
       ids: [],
     },
+    {
+      key: 'task:stale-only:CANARY_STALE_TITLE_920',
+      kind: 'task',
+      requirementId: 'REQ-STALE-ONLY',
+      text: 'CANARY_STALE_TITLE_920',
+      ids: ['src/canary-vault.ts::deletedVaultFn', 'stale-opaque-CANARY_STALE_NODE_921'],
+    },
+    {
+      key: 'task:stale-mixed:CANARY_STALE_MIXED_922',
+      kind: 'task',
+      requirementId: 'REQ-STALE-MIXED',
+      text: 'CANARY_STALE_MIXED_922',
+      ids: ['src/canary-vault.ts::deletedVaultFn', pricingNode.id],
+    },
   ];
   const review = {
     results: {
@@ -348,6 +362,14 @@ test('AC6 (real product data, no fixture strings): partial revoke dynamically re
       'task:unlinked:CANARY_UNLINKED_TITLE_911': {
         status: 'fail',
         note: 'CANARY_UNLINKED_NOTE_912',
+      },
+      'task:stale-only:CANARY_STALE_TITLE_920': {
+        status: 'fail',
+        note: 'CANARY_STALE_NOTE_923',
+      },
+      'task:stale-mixed:CANARY_STALE_MIXED_922': {
+        status: 'fail',
+        note: 'CANARY_STALE_MIXED_NOTE_924',
       },
     },
     findings: {},
@@ -377,24 +399,31 @@ test('AC6 (real product data, no fixture strings): partial revoke dynamically re
   assert.match(chkItem.title, /Check \(permitted source\)/);
   assert.ok(ov.blockers.some((x) => x.id === 'test:0'), 'Multi-source check blocker must be preserved');
 
-  // 3. Multi-source reviewer-failed row rebuilt strictly from permitted pricingNode
-  const rowMulti = ov.items.find((x) => x.id.startsWith('review-fail:') && x.target?.path === 'src/pricing.ts');
-  assert.ok(rowMulti, 'Multi-source failed row must remain via permitted pricingNode');
-  assert.equal(rowMulti.target?.path, 'src/pricing.ts');
-  assert.equal(rowMulti.sourceWasFiltered, true);
+  // 3. Multi-source reviewer-failed row & mixed stale+permitted row rebuilt strictly from permitted pricingNode
+  const pricingRowItems = ov.items.filter((x) => x.id.startsWith('review-fail:') && x.target?.path === 'src/pricing.ts');
+  assert.equal(pricingRowItems.length, 2, 'Expected multi-source + stale-mixed rows targeting src/pricing.ts');
+  for (const it of pricingRowItems) {
+    assert.equal(it.target?.nodeId, pricingNode.id);
+    assert.equal(it.priorityRank, 0);
+  }
 
-  // 4. Single-source reviewer-failed row dropped & counted neutrally
-  assert.equal(ov.items.filter((x) => x.id.startsWith('review-fail:')).length, 2, 'Expected multi-source + unlinked rows only');
+  // 4. Single-source reviewer-failed row dropped & counted neutrally; unlinked + stale-only kept neutrally
+  const reviewFailItems = ov.items.filter((x) => x.id.startsWith('review-fail:'));
+  assert.equal(reviewFailItems.length, 4, 'Expected multi-source, stale-mixed, unlinked, and stale-only rows');
   assert.ok(ov.neutralRevokedBlockers >= 1);
 
-  // 5. Unlinked reviewer-fail row stays P0 blocker with neutral text, manual review untouched
-  const unlinkedRow = ov.blockers.find((x) => x.id.startsWith('review-fail:') && !x.target);
-  assert.ok(unlinkedRow, 'Unlinked reviewer-fail blocker must remain in blockers');
-  assert.equal(unlinkedRow.epistemic, 'evidence');
-  assert.equal(unlinkedRow.priorityRank, 0);
-  assert.match(unlinkedRow.title, /unlinked item/i);
+  // 5. Unlinked + stale-only reviewer-fail rows stay P0 blockers with neutral text, manual review untouched
+  const neutralRows = ov.blockers.filter((x) => x.id.startsWith('review-fail:') && !x.target);
+  assert.equal(neutralRows.length, 2, 'Both unlinked and stale-only reviewer-fail blockers must stay neutral');
+  for (const nr of neutralRows) {
+    assert.equal(nr.epistemic, 'evidence');
+    assert.equal(nr.priorityRank, 0);
+    assert.match(nr.title, /unlinked item/i);
+  }
   assert.equal(review.results['task:unlinked:CANARY_UNLINKED_TITLE_911'].status, 'fail');
   assert.equal(review.results['task:unlinked:CANARY_UNLINKED_TITLE_911'].note, 'CANARY_UNLINKED_NOTE_912');
+  assert.equal(review.results['task:stale-only:CANARY_STALE_TITLE_920'].status, 'fail');
+  assert.equal(review.results['task:stale-only:CANARY_STALE_TITLE_920'].note, 'CANARY_STALE_NOTE_923');
 
   // 6. ZERO canary leakage anywhere in overview JSON or rendered HTML (EN & VI)
   const jsonEn = JSON.stringify(ov);
@@ -409,6 +438,12 @@ test('AC6 (real product data, no fixture strings): partial revoke dynamically re
     'CANARY_CHECK_NAME_913',
     'CANARY_UNLINKED_TITLE_911',
     'CANARY_UNLINKED_NOTE_912',
+    'CANARY_STALE_TITLE_920',
+    'CANARY_STALE_NODE_921',
+    'CANARY_STALE_MIXED_922',
+    'CANARY_STALE_NOTE_923',
+    'CANARY_STALE_MIXED_NOTE_924',
+    'deletedVaultFn',
     'src/canary-vault.ts',
     'calculateVaultFee',
     'Issue #410',

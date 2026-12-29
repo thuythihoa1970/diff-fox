@@ -1074,28 +1074,51 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
   for (const r of failedRows) {
     const rowIdx = safeRows.indexOf(r);
     const nodeIds = Array.isArray(r.ids) ? r.ids.filter(Boolean) : [];
-    const isUnlinked = nodeIds.length === 0;
-    const rowSources = !isUnlinked
-      ? nodeIds.map((nid) => {
-          const n = nodesById.get(nid);
-          return {
-            kind: 'review_node',
-            nodeId: nid,
-            path: normalizeRelativePath(n?.path || ''),
-            line: n?.current?.line || n?.old?.line || 0,
-            side: n?.current ? 'current' : 'old',
-            rowIndex: rowIdx,
-            rowKey: r.key,
-            displayRef: n?.name || nid,
-          };
-        })
-      : [
-          {
-            // No linked source to verify scope permissions: never expose free-text title, key, or note.
-            kind: 'review_unverified',
-            displayRef: t(lang, 'overview.source.reviewUnverified'),
-          },
-        ];
+    const resolvedNodes = nodeIds.map((nid) => nodesById.get(nid)).filter(Boolean);
+    const hasUnresolvedNode = resolvedNodes.length < nodeIds.length;
+    const neutralCandidate = {
+      id: `review-fail:${sha256Hex16(String(r.key || rowIdx))}`,
+      priorityRank: 0,
+      categoryRank: 2,
+      epistemic: 'evidence',
+      fromOldHead: true,
+      isHumanConfirmedBlocker: true,
+      sources: [
+        {
+          // Unlinked or unresolved node IDs cannot be verified against path revocations: never expose raw ID, title, key, or note.
+          kind: 'review_unverified',
+          displayRef: t(lang, 'overview.source.reviewUnverified'),
+        },
+      ],
+      buildView: () => ({
+        title: t(lang, 'overview.item.reviewerFailUnverifiedTitle'),
+        reason: t(lang, 'overview.item.reviewerFailUnverifiedReason'),
+      }),
+    };
+
+    if (resolvedNodes.length === 0) {
+      candidates.push(neutralCandidate);
+      continue;
+    }
+
+    const resolvedSources = resolvedNodes.map((n) => ({
+      kind: 'review_node',
+      nodeId: n.id,
+      path: normalizeRelativePath(n.path || ''),
+      line: n.current?.line || n.old?.line || 0,
+      side: n.current ? 'current' : 'old',
+      rowIndex: rowIdx,
+      rowKey: r.key,
+      displayRef: n.name || normalizeRelativePath(n.path || ''),
+    }));
+    const permittedResolved = filterPermittedSources(resolvedSources, scopeCtx);
+
+    if (permittedResolved.length === 0 && hasUnresolvedNode) {
+      // At least one unresolved node remains while resolved nodes were revoked: keep blocker neutrally, 0 leak.
+      candidates.push(neutralCandidate);
+      continue;
+    }
+
     candidates.push({
       id: `review-fail:${sha256Hex16(String(r.key || rowIdx))}`,
       priorityRank: 0,
@@ -1103,15 +1126,9 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
       epistemic: 'evidence',
       fromOldHead: true,
       isHumanConfirmedBlocker: true,
-      sources: rowSources,
+      sources: resolvedSources,
       buildView: (permitted, ctx) => {
-        if (isUnlinked) {
-          return {
-            title: t(lang, 'overview.item.reviewerFailUnverifiedTitle'),
-            reason: t(lang, 'overview.item.reviewerFailUnverifiedReason'),
-          };
-        }
-        if (ctx.sourceWasFiltered || activeRevocation) {
+        if (ctx.sourceWasFiltered || hasUnresolvedNode || activeRevocation) {
           const safeLabel = formatSourceShortRef(permitted[0], lang);
           return {
             title: t(lang, 'overview.item.reviewerFailFilteredTitle', { label: safeLabel }),
@@ -1153,6 +1170,10 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
     const metaRank = mapFindingRule(item);
     const locParts = parseLocationParts(item.location);
     const nodeObj = item.node ? nodesById.get(item.node) : null;
+    const unresolvedNodePath =
+      !nodeObj && typeof item.node === 'string' && item.node.includes('::')
+        ? normalizeRelativePath(item.node.split('::')[0])
+        : '';
     const itemSources = Array.isArray(item.sources) && item.sources.length
       ? item.sources.map((s) => ({
           kind: s.kind || (item.rule === 'ai' ? 'ai' : 'ast'),
@@ -1168,7 +1189,7 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
       : [
           {
             kind: item.rule === 'ai' ? 'ai' : 'ast',
-            path: normalizeRelativePath(item.file || nodeObj?.path || locParts.path || ''),
+            path: normalizeRelativePath(item.file || nodeObj?.path || unresolvedNodePath || locParts.path || ''),
             line:
               Number.isSafeInteger(item.line) && item.line > 0
                 ? item.line
