@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { assess, findings } from '../src/advice.mjs';
+import { proofKey, recordProof } from '../src/decisions.mjs';
 import { analyze } from '../src/analyze.mjs';
 import { buildBusinessSummary, evaluateImpactFlow, evaluateSideEvidence, getSummaryTabItems } from '../src/business-summary.mjs';
 import { createLocalRepoRegistry, inspectLocalRepo, loadLocalGitReview } from '../src/git-local.mjs';
@@ -271,6 +272,171 @@ test('AC1/AC6 (via assess()): mismatched evidence snapshot (repo/baseSha/headSha
   assert.equal(okBeh.after.epistemic, 'evidenced');
   assert.equal(okBeh.epistemic, 'evidenced');
   assert.ok(!okBs.questions.some((q) => q.id === 'q:evidence-scope-mismatch'));
+});
+
+test('AC6 (via assess()): matching-snapshot manual proofs under partial revocation neutralize unverified/revoked proofs (0 canary EN/VI) while preserving permitted control proof', () => {
+  const model = analyze(
+    new Map([
+      ['src/pricing.ts', 'export function calc(x: number) { return x; }\n'],
+      ['src/canary-vault.ts', 'export function vaultFee(x: number) { return x; }\n'],
+    ]),
+    new Map([
+      ['src/pricing.ts', 'export function calc(x: number) { return x * 0.9; }\n'],
+      ['src/canary-vault.ts', 'export function vaultFee(x: number) { return x * 0.5; }\n'],
+    ]),
+    {
+      repo: 'acme/manual-priv',
+      pr: '760',
+      base: 'main',
+      head: 'feat/manual-priv',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      title: 'Manual proof partial revocation',
+    },
+  );
+  const pricingNode = model.nodes.find((n) => n.path === 'src/pricing.ts');
+  const vaultNode = model.nodes.find((n) => n.path === 'src/canary-vault.ts');
+  assert.ok(pricingNode && vaultNode);
+
+  const rows = [
+    {
+      key: 'row-unlinked',
+      kind: 'task',
+      requirementId: 'REQ-UNLINKED',
+      text: 'CANARY_MAN_UNLINKED_ROW',
+      ids: [],
+    },
+    {
+      key: 'row-vault-only',
+      kind: 'task',
+      requirementId: 'REQ-VAULT',
+      text: 'CANARY_MAN_VAULT_ROW',
+      ids: [vaultNode.id],
+    },
+    {
+      key: 'row-mixed',
+      kind: 'task',
+      requirementId: 'REQ-MIXED',
+      text: 'CANARY_MAN_MIXED_ROW',
+      ids: [vaultNode.id, pricingNode.id],
+    },
+    {
+      key: 'row-permitted',
+      kind: 'task',
+      requirementId: 'REQ-OK',
+      text: 'Pricing discount preserved',
+      ids: [pricingNode.id],
+    },
+  ];
+
+  const proofs = {
+    [proofKey(rows[0], null)]: recordProof(model, rows[0], null, {
+      mode: 'change',
+      author: 'Reviewer',
+      reference: 'CANARY_MAN_UNLINKED_REF',
+      steps: 'run manual check',
+      before: 'CANARY_MAN_UNLINKED_BEFORE',
+      actual: 'CANARY_MAN_UNLINKED_AFTER',
+      expected: 'CANARY_MAN_UNLINKED_AFTER',
+    }),
+    [proofKey(rows[1], null)]: recordProof(model, rows[1], null, {
+      mode: 'change',
+      author: 'Reviewer',
+      reference: 'CANARY_MAN_VAULT_REF',
+      steps: 'run vault check',
+      before: 'CANARY_MAN_VAULT_BEFORE',
+      actual: 'CANARY_MAN_VAULT_AFTER',
+      expected: 'CANARY_MAN_VAULT_AFTER',
+    }),
+    [proofKey(rows[2], null)]: recordProof(model, rows[2], null, {
+      mode: 'change',
+      author: 'Reviewer',
+      reference: 'CANARY_MAN_MIXED_REF',
+      steps: 'run mixed check',
+      before: 'CANARY_MAN_MIXED_BEFORE',
+      actual: 'CANARY_MAN_MIXED_AFTER',
+      expected: 'CANARY_MAN_MIXED_AFTER',
+    }),
+    [proofKey(rows[3], null)]: recordProof(model, rows[3], null, {
+      mode: 'change',
+      author: 'Reviewer',
+      reference: 'QA-pricing-1',
+      steps: 'run pricing check',
+      before: '100',
+      actual: '90',
+      expected: '90',
+    }),
+  };
+
+  const review = {
+    results: {},
+    findings: {},
+    viewed: [],
+    confirm: false,
+    proofs,
+    revokedScope: { revokedPaths: ['src/canary-vault.ts'] },
+  };
+
+  const canaries = [
+    'CANARY_MAN_UNLINKED_ROW',
+    'CANARY_MAN_UNLINKED_REF',
+    'CANARY_MAN_UNLINKED_BEFORE',
+    'CANARY_MAN_UNLINKED_AFTER',
+    'CANARY_MAN_VAULT_ROW',
+    'CANARY_MAN_VAULT_REF',
+    'CANARY_MAN_VAULT_BEFORE',
+    'CANARY_MAN_VAULT_AFTER',
+    'CANARY_MAN_MIXED_ROW',
+    'CANARY_MAN_MIXED_REF',
+    'CANARY_MAN_MIXED_BEFORE',
+    'CANARY_MAN_MIXED_AFTER',
+    'src/canary-vault.ts',
+    'vaultFee',
+  ];
+
+  for (const lang of ['en', 'vi']) {
+    const adv = assess(model, rows, review, findings(model, { lang }), { lang });
+    // Manual review outcomes remain intact in assess().
+    assert.equal(adv.cases.length, 4);
+    assert.ok(adv.cases.every((c) => c.state === 'pass'));
+
+    const ov = buildRiskOverview(model, rows, review, adv, { lang });
+    const bs = buildBusinessSummary(model, rows, review, adv, ov, { lang });
+    const html = renderBusinessSummary(bs, ov, { tab: 'behavior', expanded: true, lang });
+    const json = JSON.stringify(bs);
+
+    for (const c of canaries) {
+      assert.ok(!json.includes(c), `[${lang}] Canary leaked in JSON: ${c}`);
+      assert.ok(!html.includes(c), `[${lang}] Canary leaked in HTML: ${c}`);
+    }
+
+    // Revoked-only row dropped fail-closed & counted neutrally.
+    assert.ok(bs.neutralHiddenCount >= 1, `[${lang}] Expected neutralHiddenCount >= 1`);
+
+    // Unlinked + mixed rows rendered neutrally with missing_data on both sides and no statedReq.
+    const neutralItems = bs.behaviors.filter((b) => b.id.startsWith('beh-case:') && b.statedReq === null);
+    assert.equal(neutralItems.length, 2, `[${lang}] Expected 2 neutralized manual proofs (unlinked + mixed)`);
+    for (const ni of neutralItems) {
+      assert.equal(ni.before.epistemic, 'missing_data');
+      assert.equal(ni.after.epistemic, 'missing_data');
+      assert.equal(ni.epistemic, 'missing_data');
+    }
+    assert.ok(
+      neutralItems.some((ni) => ni.target && ni.target.path === 'src/pricing.ts'),
+      `[${lang}] Mixed row should preserve safe surviving target src/pricing.ts`,
+    );
+
+    // Permitted control proof remains fully evidenced with exact observations & ref.
+    const okItem = bs.behaviors.find((b) => b.statedReq?.text === 'Pricing discount preserved');
+    assert.ok(okItem, `[${lang}] Permitted control proof must remain visible`);
+    assert.equal(okItem.before.epistemic, 'evidenced');
+    assert.equal(okItem.after.epistemic, 'evidenced');
+    assert.equal(okItem.epistemic, 'evidenced');
+    assert.match(okItem.before.text, /100/);
+    assert.match(okItem.after.text, /90/);
+    assert.match(okItem.sourceLabel, /QA-pricing-1/);
+    assert.equal(okItem.target.path, 'src/pricing.ts');
+  }
 });
 
 test('AC3/AC4: large PR with 7 blockers and all 3 summary groups keeps pinned blocker bar and Top 2 default + 1-click expand', () => {

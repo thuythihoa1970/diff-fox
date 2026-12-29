@@ -19,7 +19,7 @@ import {
   filterPermittedSources,
   isSourcePermitted,
 } from './risk-overview.mjs';
-import { isPathInRevokedScope } from './session.mjs';
+import { isLocationInRevokedScope, isPathInRevokedScope } from './session.mjs';
 import { ignored, normalizeRelativePath, sha256Hex16 } from './shared.mjs';
 
 const EPISTEMIC_RANK = Object.freeze({
@@ -134,6 +134,7 @@ function formatSourceShortRef(source, lang) {
     const loc = source.path ? ` · ${source.path}${source.line ? ':' + source.line : ''}` : '';
     return `${name}${sha}${loc}`;
   }
+  if (source.kind === 'review_node' && source.displayRef) return source.displayRef;
   if (source.path) {
     return `${source.path}${source.line ? ':' + source.line : ''}`;
   }
@@ -206,13 +207,24 @@ function makeTargetFromSource(source, fileIndexByPath, nodesById, { stale = fals
 // - If all sources on a side are revoked, return neutral text/sourceLabel + 'missing_data' (0 canary).
 // - If partially revoked, rebuild text strictly from remaining permitted sources (never reuse raw text).
 export function evaluateSideEvidence(side, expectedSnapshot, scopeCtx, lang = DEFAULT_LOCALE) {
+  const sideKey = expectedSnapshot === 'base' ? 'before' : 'after';
+  if (side?.neutralRevoked) {
+    return {
+      text: typeof side.text === 'string' && side.text ? side.text : t(lang, `bsum.revokedSide.${sideKey}`),
+      epistemic: 'missing_data',
+      sources: [],
+      sourceLabel: t(lang, 'bsum.revokedSide.source'),
+      wasRevoked: true,
+      fullyRevoked: true,
+      partiallyRevoked: false,
+    };
+  }
   const rawSources = Array.isArray(side?.sources) ? side.sources : [];
   const hadRawSources = rawSources.length > 0;
   const permitted = filterPermittedSources(rawSources, scopeCtx);
   const fullyRevoked = hadRawSources && permitted.length === 0;
   const partiallyRevoked = hadRawSources && permitted.length > 0 && permitted.length < rawSources.length;
   const wasRevoked = fullyRevoked || partiallyRevoked;
-  const sideKey = expectedSnapshot === 'base' ? 'before' : 'after';
 
   if (fullyRevoked) {
     return {
@@ -346,7 +358,12 @@ function materializeBehaviorItem(raw, scopeCtx, ctx) {
   }
 
   let target = null;
-  for (const s of [...after.sources, ...before.sources]) {
+  const targetCandidates = [
+    ...after.sources,
+    ...before.sources,
+    ...(Array.isArray(raw.neutralTargetSources) ? raw.neutralTargetSources : []),
+  ];
+  for (const s of targetCandidates) {
     const candidateTarget = makeTargetFromSource(s, fileIndexByPath, nodesById, {
       stale,
       oldHeadSha: oldSha,
@@ -359,9 +376,11 @@ function materializeBehaviorItem(raw, scopeCtx, ctx) {
   }
 
   const anySourceRevoked = before.wasRevoked || after.wasRevoked || reqWasFiltered;
-  const title = anySourceRevoked
-    ? buildRebuiltBehaviorTitle(allPermitted, target, lang)
-    : String(raw.title || '');
+  const title = raw.preserveNeutralTitle
+    ? String(raw.title || '')
+    : anySourceRevoked
+      ? buildRebuiltBehaviorTitle(allPermitted, target, lang)
+      : String(raw.title || '');
 
   const hasPermittedCiJob = allPermitted.some((s) => s.kind === 'ci_job_green');
   const ciJobNote =
@@ -586,12 +605,35 @@ export function isEvidenceScopeMismatch(model, review) {
   );
 }
 
-function buildCaseBehaviorRaw(c, rowIdx, model, review, ghCi, lang) {
+function buildCaseBehaviorRaw(c, rowIdx, model, review, ghCi, lang, { scopeCtx, activeRevocation, nodesById } = {}) {
   const sc = c.scenario;
   const reqId = c.row?.requirementId || 'REQ';
   const wrongScope = !c.demo && isEvidenceScopeMismatch(model, review);
   const scenarioScopeValid = Boolean(sc && !wrongScope);
   const manualProofValid = Boolean(!sc && !wrongScope && c.proof && c.state !== 'unknown');
+
+  // Resolve row node bindings for permission verification (fail-closed on revoked/unresolved nodes).
+  const rawNodeIds = Array.isArray(c.row?.ids) ? c.row.ids.filter(Boolean) : [];
+  const resolvedNodes = nodesById ? rawNodeIds.map((nid) => nodesById.get(nid)).filter(Boolean) : [];
+  const hasUnresolvedNode = nodesById ? resolvedNodes.length < rawNodeIds.length : false;
+  const nodeSources = resolvedNodes.map((n) => ({
+    kind: 'review_node',
+    nodeId: n.id,
+    path: normalizeRelativePath(n.path || ''),
+    line: n.current?.line || n.old?.line || 0,
+    side: n.current ? 'current' : 'old',
+    rowIndex: rowIdx,
+  }));
+  const permittedNodes = scopeCtx ? filterPermittedSources(nodeSources, scopeCtx) : nodeSources;
+  const anyLinkedNodeRevoked = resolvedNodes.length > 0 && permittedNodes.length < resolvedNodes.length;
+  const allLinkedNodesRevoked = resolvedNodes.length > 0 && permittedNodes.length === 0;
+  const proofRef = String(c.proof?.reference || '').trim();
+  const proofRefRevoked = Boolean(
+    proofRef &&
+      scopeCtx &&
+      (isLocationInRevokedScope(proofRef, scopeCtx.revokedScope) ||
+        isPathInRevokedScope(proofRef, scopeCtx.revokedScope)),
+  );
 
   const scPath = normalizeRelativePath(sc?.path || '');
   const scLine = Number.isSafeInteger(sc?.line) && sc.line > 0 ? sc.line : 0;
@@ -608,7 +650,14 @@ function buildCaseBehaviorRaw(c, rowIdx, model, review, ghCi, lang) {
   let afterSources = [];
   let beforeText = '';
   let afterText = '';
+  let beforeNeutralRevoked = false;
+  let afterNeutralRevoked = false;
   let hasGreenCiOnlyOnBefore = false;
+  let titleOverride = null;
+  let preserveNeutralTitle = false;
+  let suppressStatedReq = false;
+  let neutralTargetSources = [];
+  let priorityOverride = null;
 
   if (wrongScope) {
     // Fail-closed: observations from a mismatched snapshot must NEVER be credited as proof.
@@ -678,39 +727,83 @@ function buildCaseBehaviorRaw(c, rowIdx, model, review, ghCi, lang) {
         ? t(lang, 'bsum.side.observed', { value: c.actual })
         : t(lang, 'bsum.side.noHeadMeasurement');
   } else if (manualProofValid) {
-    if (c.proof.before) {
-      beforeSources = [
-        {
-          kind: 'test_case',
-          snapshot: 'base',
-          directBehaviorProof: true,
-          path: '',
-          line: 0,
-          displayRef: c.proof.reference || 'manual',
-        },
-      ];
-      beforeText = t(lang, 'bsum.side.observed', { value: String(c.proof.before) });
-    } else {
-      beforeText = t(lang, 'bsum.side.noBaseMeasurement');
+    // Case A: all linked nodes revoked (and no unresolved nodes) -> drop fail-closed, count neutrally.
+    if (allLinkedNodesRevoked && !hasUnresolvedNode) {
+      return { dropFailClosed: true, hiddenCountable: true };
     }
-    if (c.proof.actual) {
-      afterSources = [
-        {
-          kind: 'test_case',
-          snapshot: 'head',
-          directBehaviorProof: true,
-          path: '',
-          line: 0,
-          displayRef: c.proof.reference || 'manual',
-        },
-      ];
-      afterText = t(lang, 'bsum.side.observed', { value: String(c.proof.actual) });
+    const hasVerifiedPermittedSources =
+      rawNodeIds.length > 0 &&
+      !hasUnresolvedNode &&
+      !anyLinkedNodeRevoked &&
+      permittedNodes.length === resolvedNodes.length &&
+      !proofRefRevoked;
+    const allowUnlinkedNoRevocation = !activeRevocation && rawNodeIds.length === 0 && !proofRefRevoked;
+
+    if (hasVerifiedPermittedSources || allowUnlinkedNoRevocation) {
+      const makeManualSources = (snapshot) => {
+        if (hasVerifiedPermittedSources) {
+          return permittedNodes.map((ns) => ({
+            ...ns,
+            snapshot,
+            directBehaviorProof: true,
+            displayRef: proofRef ? `${ns.path}${ns.line ? ':' + ns.line : ''} · ${proofRef}` : `${ns.path}${ns.line ? ':' + ns.line : ''}`,
+          }));
+        }
+        return [
+          {
+            kind: 'review_manual',
+            snapshot,
+            directBehaviorProof: true,
+            path: '',
+            line: 0,
+            displayRef: proofRef || 'manual',
+          },
+        ];
+      };
+      if (c.proof.before) {
+        beforeSources = makeManualSources('base');
+        beforeText = t(lang, 'bsum.side.observed', { value: String(c.proof.before) });
+      } else {
+        beforeText = t(lang, 'bsum.side.noBaseMeasurement');
+      }
+      if (c.proof.actual) {
+        afterSources = makeManualSources('head');
+        afterText = t(lang, 'bsum.side.observed', { value: String(c.proof.actual) });
+      } else {
+        afterText = t(lang, 'bsum.side.noHeadMeasurement');
+      }
     } else {
-      afterText = t(lang, 'bsum.side.noHeadMeasurement');
+      // Fail-closed: active revocation without verifiable permitted source grounds for this manual proof.
+      // Never expose c.proof.before, c.proof.actual, c.proof.reference, c.row.text, or revoked node IDs.
+      titleOverride = t(lang, 'bsum.manual.unverifiedTitle');
+      preserveNeutralTitle = true;
+      suppressStatedReq = true;
+      beforeSources = [];
+      afterSources = [];
+      beforeText = t(lang, 'bsum.revokedSide.before');
+      afterText = t(lang, 'bsum.revokedSide.after');
+      beforeNeutralRevoked = true;
+      afterNeutralRevoked = true;
+      neutralTargetSources = permittedNodes;
+      priorityOverride = c.state === 'fail' ? 0 : 1;
     }
   } else {
-    beforeText = t(lang, 'bsum.side.noBaseMeasurement');
-    afterText = t(lang, 'bsum.side.noHeadMeasurement');
+    if (activeRevocation && allLinkedNodesRevoked && !hasUnresolvedNode) {
+      return { dropFailClosed: true, hiddenCountable: true };
+    }
+    if (activeRevocation && (rawNodeIds.length === 0 || hasUnresolvedNode || anyLinkedNodeRevoked)) {
+      titleOverride = t(lang, 'bsum.manual.unverifiedTitle');
+      preserveNeutralTitle = true;
+      suppressStatedReq = true;
+      beforeText = t(lang, 'bsum.revokedSide.before');
+      afterText = t(lang, 'bsum.revokedSide.after');
+      beforeNeutralRevoked = true;
+      afterNeutralRevoked = true;
+      neutralTargetSources = permittedNodes;
+    } else {
+      beforeText = t(lang, 'bsum.side.noBaseMeasurement');
+      afterText = t(lang, 'bsum.side.noHeadMeasurement');
+    }
   }
 
   const statedReqSources = Array.isArray(c.row?.sources)
@@ -726,25 +819,31 @@ function buildCaseBehaviorRaw(c, rowIdx, model, review, ghCi, lang) {
 
   return {
     id: `beh-case:${sha256Hex16(String(c.key || rowIdx))}`,
-    priorityRank: c.state === 'fail' ? 0 : c.state === 'unknown' ? 2 : 1,
+    priorityRank: priorityOverride != null ? priorityOverride : c.state === 'fail' ? 0 : c.state === 'unknown' ? 2 : 1,
     kindRank: 0,
     fromOldHead: true,
     scopeMismatch: wrongScope,
-    title: `${reqId} · ${c.row?.text || c.reason || reqId}`,
+    preserveNeutralTitle,
+    neutralTargetSources,
+    title: titleOverride != null ? titleOverride : `${reqId} · ${c.row?.text || c.reason || reqId}`,
     ciJobNote: hasGreenCiOnlyOnBefore
       ? t(lang, 'bsum.ciJobGreenNote', { sha: String(ghCi.headSha || '').slice(0, 8) })
       : '',
-    statedReq: {
-      text: c.row?.text || reqId,
-      sources: statedReqSources,
-    },
+    statedReq: suppressStatedReq
+      ? null
+      : {
+          text: c.row?.text || reqId,
+          sources: statedReqSources,
+        },
     before: {
       text: beforeText,
       sources: beforeSources,
+      neutralRevoked: beforeNeutralRevoked,
     },
     after: {
       text: afterText,
       sources: afterSources,
+      neutralRevoked: afterNeutralRevoked,
     },
   };
 }
@@ -854,7 +953,15 @@ export function buildBusinessSummary(model, rows = [], review = {}, advice = nul
     if (!c) continue;
     if (c.row?.requirementId) coveredReqIds.add(c.row.requirementId);
     const rowIdx = safeRows.indexOf(c.row);
-    const raw = buildCaseBehaviorRaw(c, rowIdx, model, safeReview, ghCi, lang);
+    const raw = buildCaseBehaviorRaw(c, rowIdx, model, safeReview, ghCi, lang, {
+      scopeCtx,
+      activeRevocation,
+      nodesById,
+    });
+    if (raw.dropFailClosed) {
+      if (raw.hiddenCountable) neutralHiddenCount += 1;
+      continue;
+    }
     const res = materializeBehaviorItem(raw, scopeCtx, matCtx);
     if (res.dropped) {
       if (res.hiddenCountable) neutralHiddenCount += 1;
