@@ -18,6 +18,8 @@ import { openAgentModal } from './agent.js';
 import { resolveCitationTarget } from './ai-state.js';
 import { replaceAI, importReview } from '../src/ai.mjs';
 import { banner, board } from './advice.js';
+import { buildRiskOverview } from '../src/risk-overview.mjs';
+import { renderOldSnapshotBanner, renderRiskOverview } from './risk-overview.js';
 import { assess, findings, commentFor } from '../src/advice.mjs';
 import { coverage } from '../src/coverage.mjs';
 import {
@@ -116,7 +118,9 @@ const startFlow = createStartFlowController({ initialModel: initial, smallReport
 let model, meta, nodes, review, rows, key, mode, tab, panel, worker, toastTimer, temporary, observer;
 let noteDraft = null,
   lastDialog = -1,
-  returnAnchor = null;
+  returnAnchor = null,
+  overviewFilter = 'priority',
+  latestOverview = null;
 let activeFetchAbort = null;
 let ghProgress = null;
 let lastStageSize = '';
@@ -337,6 +341,8 @@ function load(input, fixture = input === initial && !!initial.metadata.demo, { t
   lastDialog = -1;
   activeAdvice = [];
   adviceFilter = 'all';
+  overviewFilter = 'priority';
+  latestOverview = null;
   document.title = formatDocumentTitle('review', nextModel, nextReview.importMeta, currentLang);
   render();
   return true;
@@ -1553,6 +1559,7 @@ function render(opts = {}) {
       </div></div><div class="intro-actions"><div id="progress"></div>
       ${btn('export', h(L('review.exportSummary')), 'ClipboardCheck', 'primary')}</div></section>
     <div id="verdict" aria-live="polite"></div>
+    <section class="card" id="risk-overview" aria-label="${h(L('overview.aria'))}"></section>
     <section class="card" id="cases" aria-label="${h(L('ev.title'))}"></section>
     <div id="lg-scope-slot">${renderLocalGitScopeStrip(Boolean(opts.scopeOpen))}</div>
     <div id="ghpriv-scope-slot">${renderPrivateGitHubScopeStrip()}</div>
@@ -2083,7 +2090,7 @@ function inspector() {
   const noteState = r ? formatRowNoteState(r, result.note, idx) : null;
   return `<div class="ins-title">${ico(r ? (r.impact ? 'Network' : 'Target') : 'SquareFunction', 18)}
     <b>${h(L(r ? (r.impact ? 'ins.impactTitle' : 'ins.reqTitle') : 'ins.codeTitle'))}</b><div class="grow"></div>${ib('close-ins', L('ins.closeTitle'), 'X')}</div>
-    <div class="scroll detail">${citationHeader(panel.citation)}
+    <div class="scroll detail">${panel?.oldSnapshot ? renderOldSnapshotBanner(panel.oldHeadSha, panel.newHeadSha, currentLang) : ''}${citationHeader(panel.citation)}
     ${renderFlowStatusHtml(flowStatus, h)}
     ${
       r
@@ -2755,7 +2762,7 @@ function showFile(i, citation) {
     h(excluded ? L('common.maskedPath') : f.path),
     excluded
       ? redactedBox()
-      : `<div class="row">${colorCount(f)}<small>${h(L('modal.clickLineToNote'))}</small></div>
+      : `${citation?.oldSnapshot ? renderOldSnapshotBanner(citation.oldHeadSha, citation.newHeadSha, currentLang) : ''}<div class="row">${colorCount(f)}<small>${h(L('modal.clickLineToNote'))}</small></div>
     ${citationHeader(citation)}<div class="codebox full">${code}</div>`,
     (i > 0 ? btn('file', h(L('modal.prevFile')), '', 'outline', at(i - 1)) : '') +
       (i < model.files.length - 1 ? btn('file', h(L('modal.nextFile')), '', 'outline', at(i + 1)) : '') +
@@ -2799,6 +2806,9 @@ function recommendation() {
 function refreshAdvice() {
   const result = recommendation();
   $('#verdict').innerHTML = banner(result, false, currentLang);
+  latestOverview = buildRiskOverview(model, rows, review, result, { lang: currentLang });
+  const ovEl = $('#risk-overview');
+  if (ovEl) ovEl.innerHTML = renderRiskOverview(latestOverview, { filter: overviewFilter, lang: currentLang });
   if (!$('#export-advice')) {
     const prevOffset = $('#cases .ev-grid')?.scrollTop;
     $('#cases').innerHTML = dashboard(result, model, review, showAllCases, foldCases, currentLang);
@@ -3383,6 +3393,82 @@ document.addEventListener('click', async (e) => {
     case 'advice':
       showAdvice();
       break;
+    case 'overview-filter': {
+      overviewFilter = val || 'priority';
+      const ovEl = $('#risk-overview');
+      if (ovEl && latestOverview) {
+        ovEl.innerHTML = renderRiskOverview(latestOverview, { filter: overviewFilter, lang: currentLang });
+      }
+      break;
+    }
+    case 'overview-all-blockers': {
+      overviewFilter = 'blockers';
+      const ovEl = $('#risk-overview');
+      if (ovEl && latestOverview) {
+        ovEl.innerHTML = renderRiskOverview(latestOverview, { filter: overviewFilter, lang: currentLang });
+      }
+      break;
+    }
+    case 'overview-scope': {
+      overviewFilter = 'missing';
+      const ovEl = $('#risk-overview');
+      if (ovEl && latestOverview) {
+        ovEl.innerHTML = renderRiskOverview(latestOverview, { filter: overviewFilter, lang: currentLang });
+      }
+      const scopeBar = $('#gh-scope-bar') || $('#lg-scope-bar') || $('#ghpriv-scope-bar');
+      if (scopeBar) scopeBar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      break;
+    }
+    case 'overview-reload': {
+      if (isPrivateGitHubModel(model)) {
+        await ensurePrivateGitHubFreshBeforeAction({ trigger: 'manual' });
+      } else if (model?.metadata?.localGit) {
+        await reloadActiveLocalGit(null);
+      } else if (meta?.github?.url) {
+        await runStartAnalysis('github_pr', b);
+      } else {
+        openSwitchSource();
+      }
+      break;
+    }
+    case 'overview-go': {
+      const ovId = b.dataset.id;
+      const item = latestOverview?.items?.find((it) => it.id === ovId);
+      const tg = item?.target;
+      if (!tg) break;
+      const oldMeta = tg.oldSnapshot
+        ? { oldSnapshot: true, oldHeadSha: tg.oldHeadSha || '', newHeadSha: tg.newHeadSha || '' }
+        : {};
+      const citeObj =
+        tg.line > 0
+          ? {
+              evidence: true,
+              title: item.title,
+              location: `${tg.path}:${tg.line}`,
+              quote: item.sourceLabel,
+              file: tg.path,
+              path: tg.path,
+              line: tg.line,
+              side: tg.side || 'current',
+              ...oldMeta,
+            }
+          : null;
+      if (tg.type === 'node' && nodes.has(tg.nodeId)) {
+        const inspectPayload = {
+          node: tg.nodeId,
+          citation: citeObj,
+          view: 'diff',
+          ...oldMeta,
+        };
+        if (Number.isSafeInteger(tg.rowIndex) && tg.rowIndex >= 0 && rows[tg.rowIndex]) {
+          inspectPayload.row = tg.rowIndex;
+        }
+        inspect(inspectPayload);
+      } else if (tg.type === 'file' && Number.isInteger(tg.fileIndex) && model.files[tg.fileIndex]) {
+        showFile(tg.fileIndex, citeObj || (tg.oldSnapshot ? oldMeta : null));
+      }
+      break;
+    }
     case 'page-advice':
       showAdvice(adviceFilter, i);
       break;
