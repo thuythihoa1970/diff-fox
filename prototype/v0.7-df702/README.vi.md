@@ -23,6 +23,7 @@ Mở trực tiếp tệp `prototype/v0.7-df702/index.html` bằng trình duyệt
 3. **Lỗi, `HEAD` đổi & thu hồi quyền:**
    - `PR #730` (`edge-head-changed`): `[STALE · OLD HEAD]`, tách sang `Stale: N`, `View old snapshot`, `Reload latest`, toggle `revokeOldPath`.
    - `PR #740` (`edge-partial-revoke`):
+     - Thu hồi riêng **vế Trước** hoặc **vế Sau** của mục hành vi (`src/canary-vault.ts`): dựng lại tiêu đề hoàn toàn từ nguồn còn quyền, thay vế mất quyền bằng thông điệp trung lập `▲ [MISSING DATA]` (`Restricted scope`), giữ nguyên `■ [EVIDENCED CHANGE]` và đích mã đúng snapshot (`src/pricing.ts:18` / `:12`), 0 rò canary ở EN/VI.
      - Thu hồi `Issue #410` → mâu thuẫn 2 nguồn bị hạ cấp `◆ [INFERENCE]`, dựng lại nhãn/nguồn, 0 rò canary.
      - Thu hồi Node `B` (`src/canary-vault.ts`) trong chuỗi `A → B → C` → **không tạo cạnh `A → C`**, báo `[interrupted · restricted scope]`, 0 rò canary.
      - Bật toggle đối chứng **`Control: add permitted direct edge (A → C)`** → chỉ khi có cạnh trực tiếp còn quyền trong `model.edges` mới giữ `A → C`.

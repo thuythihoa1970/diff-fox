@@ -97,11 +97,16 @@ Mô phỏng `PR #712` (42 tệp đổi) với **cả 3 nhóm tóm tắt đều c
 
 ![HEAD đổi — nhãn [STALE · OLD HEAD], View old snapshot và lọc đường dẫn bản cũ](screenshots-df702/09-edge-head-changed-stale.png)
 
-### 4b. Thu hồi một phần đa nguồn & chuỗi `A → B → C` mất `B` (`PR #740`)
+### 4b. Thu hồi một phần đa nguồn, chuỗi `A → B → C` mất `B` & thu hồi riêng một vế Trước/Sau (`PR #740`)
 - Khi bật **`Revoke Issue #410`** và **`Revoke Node B (src/canary-vault.ts)`** (tắt đối chứng `directEdgeAC`):
+  - **Hành vi bị thu hồi riêng một vế (`evaluateSideEpistemic` + `buildRebuiltBehaviorTitle`):**
+    - **`prv-beh-revoke-before-keep-after` (mất vế Trước, còn vế Sau):** Dựng lại tiêu đề thành *`Tier discount behavior (HEAD evidence · src/pricing.ts:18)`*; vế Trước dùng thông điệp trung lập `▲ [MISSING DATA]` (`Restricted scope`), vế Sau giữ `■ [EVIDENCED CHANGE]` và đích `src/pricing.ts:18`; nhãn tổng thể `▲ [MISSING DATA]`; **`0` rò** `CANARY_BEFORE_TITLE_611`, `CANARY_BEFORE_BODY_612`, `calculateVaultFee`, `src/canary-vault.ts` ở EN/VI.
+    - **`prv-beh-keep-before-revoke-after` (còn vế Trước, mất vế Sau):** Dựng lại tiêu đề thành *`Total price floor behavior (base evidence · src/pricing.ts:12)`*; vế Trước giữ `■ [EVIDENCED CHANGE]` và đích `src/pricing.ts:12`, vế Sau dùng thông điệp trung lập `▲ [MISSING DATA]` (`Restricted scope`); nhãn tổng thể `▲ [MISSING DATA]`; **`0` rò** `CANARY_AFTER_TITLE_613`, `CANARY_AFTER_BODY_614`, `vaultTaxAdapter`, `src/canary-vault.ts` ở EN/VI.
   - **Chuỗi `A → B → C`:** Node `B` (`vaultTaxAdapter`, `CANARY_FLOW_NODE_B_554`, `src/canary-vault.ts`) bị loại hoàn toàn; **không tạo cạnh giả `A → C`** (`edgesOut = []`); gắn cờ `chainInterrupted: true` và nhãn trung lập **`[interrupted · restricted scope]`**; hạ mức sang **`▲ [MISSING DATA]`**.
   - **Mâu thuẫn 2 nguồn mất `Issue #410`:** dựng lại text/nguồn, **hạ cấp xuống `◆ [INFERENCE]`**, 0 rò `CANARY_ISSUE_SECRET_991` hay `Issue #410`.
   - **Ca đối chứng (`directEdgeAC = true`):** kiểm thử tự động xác nhận chỉ khi tồn tại cạnh trực tiếp `(A, C)` còn quyền trong `model.edges` mới giữ `A → C` (`chainInterrupted = false`), vẫn 0 rò Node `B`.
+
+![Thu hồi một phần — thu hồi riêng vế Trước hoặc vế Sau, dựng lại tiêu đề/nội dung, 0 rò canary](screenshots-df702/14-edge-partial-revoke-one-side-behavior.png)
 
 ![Thu hồi một phần — chuỗi A→B→C mất B báo gián đoạn, không tạo cạnh giả A→C](screenshots-df702/10-edge-partial-revoke-flow-interrupted.png)
 
@@ -132,6 +137,7 @@ Mô phỏng `PR #712` (42 tệp đổi) với **cả 3 nhóm tóm tắt đều c
 | Bằng chứng riêng từng vế Trước/Sau; CI xanh không tự nâng khống | `evaluateSideEpistemic()` tách `before`/`after`, giữ riêng `● [STATED REQ]`, ca `PR #724` (ảnh `06`) | Đạt |
 | Luồng `A → B → C` mất `B` không nối tắt `A → C` thiếu bằng chứng | `evaluateFlowChain()` chỉ duyệt cạnh thực còn quyền, báo `[interrupted · restricted scope]` (ảnh `10`) + đối chứng `directEdgeAC` | Đạt |
 | Giữ blocker thấy ngay trên `375×812` khi cả 3 nhóm có dữ liệu | `#bsum-blocker-bar` + 3 tab gọn; CDP `bottom: 416 <= 812` (ảnh `13`) | Đạt |
+| AC6 — Thu hồi riêng 1 vế Trước/Sau khi vế kia còn quyền (review Chặng A) | `evaluateSideEpistemic()` + `buildRebuiltBehaviorTitle()` trung lập hóa vế mất quyền, dựng lại tiêu đề từ nguồn còn quyền, giữ nhãn/đích hợp lệ (`src/pricing.ts:18` & `:12`), test EN/VI 0 rò canary (ảnh `14`) | Đạt |
 | Cổng UX trước khi sửa mã sản phẩm (AC8) | Chưa chạm `src/`, `web/`, `bin/`, `dist/` | Đạt |
 
 **Số đo prototype (Chrome CDP, `file://`, tách bạch khỏi reviewer thật):**
@@ -156,5 +162,5 @@ Anh Tuấn vui lòng xác nhận để chuyển sang **Chặng B (triển khai m
 - [ ] Vị trí `#business-summary` (dưới `#verdict`, trên `#risk-overview`), bố cục 3 tab gọn & dải ghim `#bsum-blocker-bar` (ảnh `01`, `02`, `03`, `13`).
 - [ ] 4 lớp grayscale-safe (`●`, `■`, `◆`, `▲`), quy tắc chứng minh từng vế Trước/Sau và ca CI xanh thiếu Trước (ảnh `06`, `12`).
 - [ ] Xử lý `0` tín hiệu thiếu dữ liệu, `[STALE · OLD HEAD]` và `View old snapshot` (ảnh `08`, `09`).
-- [ ] Thu hồi một phần (hạ mâu thuẫn 2 nguồn, `A → B → C` mất `B` không tạo cạnh `A → C`) và thu hồi toàn phần (ảnh `10`, `11`).
+- [ ] Thu hồi một phần (hạ mâu thuẫn 2 nguồn, thu hồi riêng vế Trước/Sau 0 rò canary, `A → B → C` mất `B` không tạo cạnh `A → C`) và thu hồi toàn phần (ảnh `10`, `11`, `14`).
 - [ ] `EN` mặc định, chuyển `VI` giữ nguyên thứ tự mục và không tràn ngang trên `375×812` (ảnh `05`, `13`).

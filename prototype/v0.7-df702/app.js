@@ -244,18 +244,44 @@
     return null;
   }
 
-  // Per-side epistemic rule (PLAN v2 Review Point 1):
+  // Per-side epistemic rule (PLAN v2 Review Point 1 & AC6 fail-closed revocation):
   // - Only directBehaviorProof === true on the exact matching snapshot earns 'evidenced'.
   // - A green CI job ('ci_job_green') confirms job status ONLY and NEVER promotes a side to 'evidenced'.
-  function evaluateSideEpistemic(side, expectedSnapshot, revokedSet, lang) {
-    var permitted = filterPermittedSources(side && side.sources, revokedSet);
+  // - If all sources on a side are revoked, neutralize text/sourceLabel (0 canary leakage) and downgrade to 'missing_data'.
+  // - If a side is partially revoked, rebuild text strictly from remaining permitted sources (never reuse raw side.text).
+  function evaluateSideEpistemic(side, expectedSnapshot, revokedSet, lang, tr) {
+    var rawSources = (side && side.sources) || [];
+    var hadRawSources = rawSources.length > 0;
+    var permitted = filterPermittedSources(rawSources, revokedSet);
+    var fullyRevoked = hadRawSources && permitted.length === 0;
+    var partiallyRevoked = hadRawSources && permitted.length > 0 && permitted.length < rawSources.length;
+    var wasRevoked = fullyRevoked || partiallyRevoked;
+    var sideKey = expectedSnapshot === 'base' ? 'before' : 'after';
+
+    if (fullyRevoked) {
+      return {
+        text: tr && tr.revokedSideText ? tr.revokedSideText[sideKey] : '',
+        epistemic: 'missing_data',
+        sources: [],
+        sourceLabel: tr && tr.revokedSideSourceLabel ? tr.revokedSideSourceLabel : '',
+        wasRevoked: true,
+        fullyRevoked: true,
+        partiallyRevoked: false,
+      };
+    }
+
     var hasDirectProof = false;
     var hasStaticDiff = false;
     var labels = [];
+    var rebuiltParts = [];
 
     for (var i = 0; i < permitted.length; i++) {
       var s = permitted[i];
       labels.push(localeText(s.label, lang));
+      if (s.summaryText) {
+        var st = localeText(s.summaryText, lang);
+        if (st && rebuiltParts.indexOf(st) < 0) rebuiltParts.push(st);
+      }
       if (s.directBehaviorProof === true && s.snapshot === expectedSnapshot) {
         hasDirectProof = true;
       } else if (s.kind === 'ast_diff') {
@@ -271,28 +297,73 @@
       epistemic = 'inference';
     }
 
+    var text = localeText(side && side.text, lang);
+    if (partiallyRevoked) {
+      text =
+        rebuiltParts.length > 0
+          ? rebuiltParts.join(' · ')
+          : tr && tr.rebuiltSideFromSources
+            ? fmt(tr.rebuiltSideFromSources, { sources: labels.join(', ') })
+            : labels.join(' · ');
+    }
+
     return {
-      text: localeText(side && side.text, lang),
+      text: text,
       epistemic: epistemic,
       sources: permitted,
       sourceLabel: labels.join(' · '),
+      wasRevoked: wasRevoked,
+      fullyRevoked: false,
+      partiallyRevoked: partiallyRevoked,
     };
   }
 
+  function buildRebuiltBehaviorTitle(allPermitted, target, tr, lang) {
+    var segments = [];
+    for (var i = 0; i < allPermitted.length; i++) {
+      var s = allPermitted[i];
+      if (s && s.titleSegment) {
+        var seg = localeText(s.titleSegment, lang);
+        if (seg && segments.indexOf(seg) < 0) segments.push(seg);
+      }
+    }
+    if (segments.length > 0) return segments.join(' · ');
+    if (target && target.path) {
+      return fmt(tr.rebuiltBehaviorTitle, { ref: target.path + ':' + target.line });
+    }
+    return tr.rebuiltBehaviorTitleGeneric;
+  }
+
   function computeBehaviorItem(raw, ctx) {
+    var tr = ctx.data.i18n[ctx.lang];
     var stale = Boolean(ctx.scenario.headChanged && raw.fromOldHead);
-    var before = evaluateSideEpistemic(raw.before, 'base', ctx.revokedSet, ctx.lang);
-    var after = evaluateSideEpistemic(raw.after, 'head', ctx.revokedSet, ctx.lang);
+    var before = evaluateSideEpistemic(raw.before, 'base', ctx.revokedSet, ctx.lang, tr);
+    var after = evaluateSideEpistemic(raw.after, 'head', ctx.revokedSet, ctx.lang, tr);
 
     var statedReq = null;
+    var reqWasFiltered = false;
     if (raw.statedReq) {
-      var reqPermitted = filterPermittedSources(raw.statedReq.sources, ctx.revokedSet);
+      var rawReqSources = raw.statedReq.sources || [];
+      var reqPermitted = filterPermittedSources(rawReqSources, ctx.revokedSet);
+      reqWasFiltered = rawReqSources.length > 0 && reqPermitted.length < rawReqSources.length;
       if (reqPermitted.length > 0) {
         var reqLabels = [];
-        for (var r = 0; r < reqPermitted.length; r++) reqLabels.push(localeText(reqPermitted[r].label, ctx.lang));
+        var reqParts = [];
+        for (var r = 0; r < reqPermitted.length; r++) {
+          reqLabels.push(localeText(reqPermitted[r].label, ctx.lang));
+          if (reqPermitted[r].summaryText) {
+            var rt = localeText(reqPermitted[r].summaryText, ctx.lang);
+            if (rt && reqParts.indexOf(rt) < 0) reqParts.push(rt);
+          }
+        }
+        var reqText = reqWasFiltered
+          ? reqParts.length > 0
+            ? reqParts.join(' · ')
+            : fmt(tr.rebuiltSideFromSources, { sources: reqLabels.join(', ') })
+          : localeText(raw.statedReq.text, ctx.lang);
         statedReq = {
           epistemic: 'stated_req',
-          text: localeText(raw.statedReq.text, ctx.lang),
+          text: reqText,
           sources: reqPermitted,
           sourceLabel: reqLabels.join(' · '),
         };
@@ -325,6 +396,20 @@
     }
 
     var target = findFirstTarget(after.sources.concat(before.sources), stale, ctx.data, raw.oldHeadSha, raw.newHeadSha);
+    var anySourceRevoked = before.wasRevoked || after.wasRevoked || reqWasFiltered;
+    var title = anySourceRevoked
+      ? buildRebuiltBehaviorTitle(allPermitted, target, tr, ctx.lang)
+      : localeText(raw.title, ctx.lang);
+
+    var hasPermittedCiJob = false;
+    for (var ci = 0; ci < allPermitted.length; ci++) {
+      if (allPermitted[ci].kind === 'ci_job_green') {
+        hasPermittedCiJob = true;
+        break;
+      }
+    }
+    var ciJobNote = raw.ciJobNote && (!anySourceRevoked || hasPermittedCiJob) ? localeText(raw.ciJobNote, ctx.lang) : '';
+
     var canonicalKey = (target && target.path ? target.path : '') + '\u0000' + String(target && target.line ? target.line : 0) + '\u0000' + raw.id;
 
     return {
@@ -332,8 +417,8 @@
       item: {
         id: raw.id,
         kind: 'behavior',
-        title: localeText(raw.title, ctx.lang),
-        ciJobNote: raw.ciJobNote ? localeText(raw.ciJobNote, ctx.lang) : '',
+        title: title,
+        ciJobNote: ciJobNote,
         statedReq: statedReq,
         before: before,
         after: after,
@@ -346,6 +431,11 @@
         oldHeadSha: raw.oldHeadSha || '',
         newHeadSha: raw.newHeadSha || '',
         sourcesCount: allPermitted.length,
+        sourceWasFiltered: anySourceRevoked,
+        sideRevoked: {
+          before: before.fullyRevoked,
+          after: after.fullyRevoked,
+        },
         sourceLabel: allPermitted
           .map(function (s) {
             return localeText(s.label, ctx.lang);

@@ -435,6 +435,10 @@
       'CANARY_VAULT_TOKEN_772',
       'CANARY_FLOW_NODE_B_554',
       'CANARY_OLD_SNAP_883',
+      'CANARY_BEFORE_TITLE_611',
+      'CANARY_BEFORE_BODY_612',
+      'CANARY_AFTER_TITLE_613',
+      'CANARY_AFTER_BODY_614',
       'src/canary-vault.ts',
       'vaultTaxAdapter',
       'calculateVaultFee',
@@ -551,6 +555,14 @@
         neutralRevokedTitle: '▲ [MISSING DATA] Access revoked or lease expired',
         neutralRevokedSub: 'Protected PR content has been hidden.',
         neutralRevokedCount: '{n} item(s)/blocker(s) hidden due to restricted scope.',
+        revokedSideText: {
+          before: 'Evidence for Before (base snapshot) is unavailable due to restricted scope.',
+          after: 'Evidence for After (HEAD snapshot) is unavailable due to restricted scope.',
+        },
+        revokedSideSourceLabel: 'Restricted scope',
+        rebuiltSideFromSources: 'Verified from remaining permitted source(s): {sources}.',
+        rebuiltBehaviorTitle: 'Partial behavior evidence · {ref} (other side restricted)',
+        rebuiltBehaviorTitleGeneric: 'Partial behavior evidence (restricted scope)',
         oldSnapshotBanner: 'OLD SNAPSHOT · Evidence belongs to previous HEAD ({oldSha}), current HEAD is {newSha}.',
         inspectorFooter: 'Esc closes inspector and restores previous tab & scroll position.',
         manualStripLabel: 'Unchanged manual review tabs:',
@@ -662,6 +674,14 @@
         neutralRevokedTitle: '▲ [DỮ LIỆU THIẾU] Quyền bị thu hồi hoặc lease hết hạn',
         neutralRevokedSub: 'Nội dung PR được bảo vệ đã được ẩn.',
         neutralRevokedCount: 'Đã ẩn {n} mục/blocker do phạm vi bị hạn chế.',
+        revokedSideText: {
+          before: 'Bằng chứng vế Trước (snapshot base) không khả dụng do phạm vi bị hạn chế.',
+          after: 'Bằng chứng vế Sau (snapshot HEAD) không khả dụng do phạm vi bị hạn chế.',
+        },
+        revokedSideSourceLabel: 'Phạm vi hạn chế',
+        rebuiltSideFromSources: 'Xác minh từ nguồn còn quyền: {sources}.',
+        rebuiltBehaviorTitle: 'Bằng chứng hành vi một vế · {ref} (vế còn lại bị hạn chế)',
+        rebuiltBehaviorTitleGeneric: 'Bằng chứng hành vi một vế (phạm vi hạn chế)',
         oldSnapshotBanner: 'BẢN CHỤP CŨ · Bằng chứng thuộc HEAD cũ ({oldSha}), HEAD hiện tại là {newSha}.',
         inspectorFooter: 'Nhấn Esc để đóng khung mã và khôi phục đúng tab cùng vị trí cuộn.',
         manualStripLabel: 'Các tab review thủ công giữ nguyên:',
@@ -1508,9 +1528,111 @@
         headChanged: false,
         behaviors: [
           {
-            id: 'prv-beh-vault-only',
+            id: 'prv-beh-revoke-before-keep-after',
             priorityRank: 0,
             kindRank: 0,
+            title: {
+              en: 'Vault-to-tier discount · CANARY_BEFORE_TITLE_611 (src/canary-vault.ts)',
+              vi: 'Giảm giá vault sang bậc · CANARY_BEFORE_TITLE_611 (src/canary-vault.ts)',
+            },
+            before: {
+              text: {
+                en: 'Legacy vault fee before change · CANARY_BEFORE_BODY_612 calculateVaultFee',
+                vi: 'Phí vault cũ trước thay đổi · CANARY_BEFORE_BODY_612 calculateVaultFee',
+              },
+              sources: [
+                {
+                  scopeKey: 'path:src/canary-vault.ts',
+                  kind: 'test_case',
+                  snapshot: 'base',
+                  directBehaviorProof: true,
+                  path: 'src/canary-vault.ts',
+                  line: 80,
+                  snippetKey: 'src/canary-vault.ts:80',
+                  actionKind: 'code',
+                  label: { en: 'base test · src/canary-vault.ts:80', vi: 'test base · src/canary-vault.ts:80' },
+                },
+              ],
+            },
+            after: {
+              text: {
+                en: 'Standard tier discount returns 5% off on HEAD snapshot.',
+                vi: 'Gói chuẩn giảm 5% trên snapshot HEAD.',
+              },
+              sources: [
+                {
+                  scopeKey: 'path:src/pricing.ts',
+                  kind: 'test_case',
+                  snapshot: 'head',
+                  directBehaviorProof: true,
+                  path: 'src/pricing.ts',
+                  line: 18,
+                  snippetKey: 'src/pricing.ts:18',
+                  actionKind: 'code',
+                  label: { en: 'HEAD test · src/pricing.ts:18', vi: 'test HEAD · src/pricing.ts:18' },
+                  titleSegment: {
+                    en: 'Tier discount behavior (HEAD evidence · src/pricing.ts:18)',
+                    vi: 'Hành vi giảm giá theo bậc (bằng chứng HEAD · src/pricing.ts:18)',
+                  },
+                },
+              ],
+            },
+          },
+          {
+            id: 'prv-beh-keep-before-revoke-after',
+            priorityRank: 0,
+            kindRank: 1,
+            title: {
+              en: 'Price floor & vault tax · CANARY_AFTER_TITLE_613 (src/canary-vault.ts)',
+              vi: 'Sàn giá & thuế vault · CANARY_AFTER_TITLE_613 (src/canary-vault.ts)',
+            },
+            before: {
+              text: {
+                en: 'Net total floored at 0 cents on base snapshot.',
+                vi: 'Tổng ròng chặn đáy ở 0 cent trên snapshot base.',
+              },
+              sources: [
+                {
+                  scopeKey: 'path:src/pricing.ts',
+                  kind: 'test_case',
+                  snapshot: 'base',
+                  directBehaviorProof: true,
+                  path: 'src/pricing.ts',
+                  line: 12,
+                  snippetKey: 'src/pricing.ts:12',
+                  actionKind: 'code',
+                  label: { en: 'base test · src/pricing.ts:12', vi: 'test base · src/pricing.ts:12' },
+                  titleSegment: {
+                    en: 'Total price floor behavior (base evidence · src/pricing.ts:12)',
+                    vi: 'Hành vi sàn tổng giá (bằng chứng base · src/pricing.ts:12)',
+                  },
+                },
+              ],
+            },
+            after: {
+              text: {
+                en: 'Vault tax adapter changed on HEAD · CANARY_AFTER_BODY_614 vaultTaxAdapter',
+                vi: 'Adapter thuế vault đổi trên HEAD · CANARY_AFTER_BODY_614 vaultTaxAdapter',
+              },
+              sources: [
+                {
+                  scopeKey: 'path:src/canary-vault.ts',
+                  kind: 'test_case',
+                  snapshot: 'head',
+                  directBehaviorProof: true,
+                  path: 'src/canary-vault.ts',
+                  line: 44,
+                  snippetKey: 'src/canary-vault.ts:44',
+                  actionKind: 'code',
+                  label: { en: 'HEAD test · src/canary-vault.ts:44', vi: 'test HEAD · src/canary-vault.ts:44' },
+                },
+              ],
+            },
+          },
+          {
+            id: 'prv-beh-vault-only',
+            priorityRank: 0,
+            kindRank: 2,
             isHiddenCountable: true,
             title: {
               en: 'Vault fee updated · CANARY_VAULT_TOKEN_772 calculateVaultFee',
@@ -1552,7 +1674,7 @@
           {
             id: 'prv-beh-pricing',
             priorityRank: 1,
-            kindRank: 1,
+            kindRank: 3,
             title: {
               en: 'Tier discount calculation adjusted in pricing module',
               vi: 'Điều chỉnh tính giảm giá theo bậc tại module pricing',

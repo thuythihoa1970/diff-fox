@@ -23,6 +23,7 @@ const EXPECTED_SHOTS = [
   '11-edge-full-revoke-neutral.png',
   '12-grayscale-en.png',
   '13-mobile-375x812-blocker-above-fold.png',
+  '14-edge-partial-revoke-one-side-behavior.png',
 ];
 
 function loadPrototypeRuntime() {
@@ -37,7 +38,7 @@ function loadPrototypeRuntime() {
   return { data: sandbox.DIFFFOX_V07_DF702_DATA, app: sandbox.DIFFFOX_V07_DF702_APP };
 }
 
-test('deliverables exist: prototype, UX scenarios doc, README, and all 13 screenshots', () => {
+test('deliverables exist: prototype, UX scenarios doc, README, and all 14 screenshots', () => {
   for (const rel of [
     path.join(PROTO_DIR, 'index.html'),
     path.join(PROTO_DIR, 'styles.css'),
@@ -297,6 +298,10 @@ test('State 3b (edge-partial-revoke): multi-source conflict downgrade, A->B->C l
     'CANARY_ISSUE_SECRET_991',
     'CANARY_VAULT_TOKEN_772',
     'CANARY_FLOW_NODE_B_554',
+    'CANARY_BEFORE_TITLE_611',
+    'CANARY_BEFORE_BODY_612',
+    'CANARY_AFTER_TITLE_613',
+    'CANARY_AFTER_BODY_614',
     'src/canary-vault.ts',
     'vaultTaxAdapter',
     'calculateVaultFee',
@@ -323,6 +328,104 @@ test('State 3b (edge-partial-revoke): multi-source conflict downgrade, A->B->C l
   );
   assert.ok(!JSON.stringify(flowCtrl).includes('CANARY_FLOW_NODE_B_554'));
   assert.ok(!JSON.stringify(flowCtrl).includes('src/canary-vault.ts'));
+});
+
+test('AC6 one-sided behavior revocation (Before revoked / After kept & After revoked / Before kept): rebuilds title/body fail-closed, preserves surviving snapshot proof & target, 0 canary in EN and VI', () => {
+  const { data, app } = loadPrototypeRuntime();
+  const canaries = [
+    'CANARY_BEFORE_TITLE_611',
+    'CANARY_BEFORE_BODY_612',
+    'CANARY_AFTER_TITLE_613',
+    'CANARY_AFTER_BODY_614',
+    'CANARY_VAULT_TOKEN_772',
+    'CANARY_ISSUE_SECRET_991',
+    'src/canary-vault.ts',
+    'vaultTaxAdapter',
+    'calculateVaultFee',
+    'Issue #410',
+  ];
+
+  // Unrevoked baseline: both sides directly proven on matching snapshot -> overall 'evidenced'
+  const sUnrev = app.applyQueryParams(
+    app.createInitialState(),
+    '?scenario=edge-partial-revoke&lang=en&revokeIssue=0&revokeVault=0&sumTab=behavior',
+    data,
+  );
+  const sumUnrev = app.computeSummary(sUnrev, data);
+  for (const id of ['prv-beh-revoke-before-keep-after', 'prv-beh-keep-before-revoke-after']) {
+    const it = sumUnrev.behaviors.find((x) => x.id === id);
+    assert.ok(it, `Missing unrevoked item ${id}`);
+    assert.equal(it.before.epistemic, 'evidenced');
+    assert.equal(it.after.epistemic, 'evidenced');
+    assert.equal(it.epistemic, 'evidenced');
+    assert.equal(it.sourceWasFiltered, false);
+  }
+
+  // Revoked in BOTH EN and VI locales
+  for (const lang of ['en', 'vi']) {
+    const sRev = app.applyQueryParams(
+      app.createInitialState(),
+      `?scenario=edge-partial-revoke&lang=${lang}&revokeIssue=1&revokeVault=1&directEdgeAC=0&sumTab=behavior`,
+      data,
+    );
+    const sumRev = app.computeSummary(sRev, data);
+    const ovRev = app.computeOverview(sRev, data);
+    const behBeforeRev = sumRev.behaviors.find((x) => x.id === 'prv-beh-revoke-before-keep-after');
+    const behAfterRev = sumRev.behaviors.find((x) => x.id === 'prv-beh-keep-before-revoke-after');
+
+    assert.ok(behBeforeRev && behAfterRev);
+
+    // Before revoked, After kept
+    assert.equal(behBeforeRev.sourceWasFiltered, true);
+    assert.equal(behBeforeRev.sideRevoked.before, true);
+    assert.equal(behBeforeRev.sideRevoked.after, false);
+    assert.equal(behBeforeRev.before.epistemic, 'missing_data');
+    assert.equal(behBeforeRev.before.sources.length, 0);
+    assert.equal(behBeforeRev.after.epistemic, 'evidenced');
+    assert.equal(behBeforeRev.epistemic, 'missing_data');
+    assert.equal(behBeforeRev.target.path, 'src/pricing.ts');
+    assert.equal(behBeforeRev.target.line, 18);
+
+    // After revoked, Before kept
+    assert.equal(behAfterRev.sourceWasFiltered, true);
+    assert.equal(behAfterRev.sideRevoked.before, false);
+    assert.equal(behAfterRev.sideRevoked.after, true);
+    assert.equal(behAfterRev.before.epistemic, 'evidenced');
+    assert.equal(behAfterRev.after.epistemic, 'missing_data');
+    assert.equal(behAfterRev.after.sources.length, 0);
+    assert.equal(behAfterRev.epistemic, 'missing_data');
+    assert.equal(behAfterRev.target.path, 'src/pricing.ts');
+    assert.equal(behAfterRev.target.line, 12);
+
+    const fieldsToCheck = [
+      behBeforeRev.title,
+      behBeforeRev.before.text,
+      behBeforeRev.after.text,
+      behAfterRev.title,
+      behAfterRev.before.text,
+      behAfterRev.after.text,
+    ].join('\n');
+    const jsonBlob = JSON.stringify({ sumRev, ovRev });
+    const html = app.renderApp(sRev, data);
+    const contentFromSummary = html.slice(html.indexOf('id="business-summary"'));
+
+    for (const canary of canaries) {
+      assert.ok(!fieldsToCheck.includes(canary), `[${lang}] Canary leaked in rebuilt item fields: ${canary}`);
+      assert.ok(!jsonBlob.includes(canary), `[${lang}] Canary leaked in JSON: ${canary}`);
+      assert.ok(!contentFromSummary.includes(canary), `[${lang}] Canary leaked in HTML: ${canary}`);
+    }
+
+    // Surviving code targets open .code-line.cited for exact permitted line
+    const sOpenAfter = app.reduce(sRev, { type: 'OPEN_CODE', itemId: 'prv-beh-revoke-before-keep-after' }, data);
+    const htmlOpenAfter = app.renderApp(sOpenAfter, data);
+    assert.match(htmlOpenAfter, /src\/pricing\.ts:18/);
+    assert.match(htmlOpenAfter, /code-line cited line/);
+
+    const sOpenBefore = app.reduce(sRev, { type: 'OPEN_CODE', itemId: 'prv-beh-keep-before-revoke-after' }, data);
+    const htmlOpenBefore = app.renderApp(sOpenBefore, data);
+    assert.match(htmlOpenBefore, /src\/pricing\.ts:12/);
+    assert.match(htmlOpenBefore, /code-line cited line/);
+  }
 });
 
 test('State 3c (edge-full-revoke): single neutral card, 0 items/flows/questions/links, 0 canary anywhere', () => {
