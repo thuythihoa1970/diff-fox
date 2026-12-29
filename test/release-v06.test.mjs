@@ -325,29 +325,49 @@ test('AC3 · primary flows (CLI, JSON import, public PR, local Git read-only, pr
     assert.equal(pubSelf.valid, false);
     assert.equal(pubSelf.errorCode, 'gitfile_unsupported');
   } else {
-    const selfEntry = selfReg.get(selfReg.listPublic()[0].repoId);
+    const pubSelf = selfReg.listPublic()[0];
+    assert.equal(pubSelf.valid, true, pubSelf.error || pubSelf.errorCode);
+    const selfEntry = selfReg.get(pubSelf.repoId);
     const inspected = await inspectLocalRepo(selfEntry, { dir: 'web' });
-    assert.ok(inspected.branches.length >= 1);
-    let hasFullPair = false;
+    assert.equal(inspected.valid, true);
+    assert.equal(inspected.unbornHead, false);
+    assert.match(inspected.headSha, /^[0-9a-f]{40,}$/i);
+    assert.ok(Array.isArray(inspected.refs));
+    let realBaseSha = '';
+    let realHeadSha = '';
     try {
-      execFileSync('git', ['rev-parse', '--verify', '--quiet', '78ee9b8~1'], { cwd: ROOT, stdio: 'ignore' });
-      hasFullPair = true;
+      realBaseSha = execFileSync('git', ['rev-parse', '--verify', '--quiet', '78ee9b8~1^{commit}'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      realHeadSha = execFileSync('git', ['rev-parse', '--verify', '--quiet', '78ee9b8^{commit}'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
     } catch {
-      hasFullPair = false;
+      realBaseSha = '';
+      realHeadSha = '';
     }
-    if (hasFullPair) {
+    if (realBaseSha && realHeadSha) {
       const realLg = await loadLocalGitReview(selfEntry, {
         scopeMode: 'commits',
-        baseRef: '78ee9b8~1',
-        headRef: '78ee9b8',
+        baseRef: realBaseSha,
+        headRef: realHeadSha,
         dir: 'web',
       });
       assert.ok(realLg.files.length >= 1);
     }
   }
-  // Always verify read-only loadLocalGitReview on a standalone local repo.
+  // Always verify read-only inspectLocalRepo and loadLocalGitReview on a standalone local repo.
   const lgStandaloneReg = createLocalRepoRegistry([tmpRepo.dir]);
   const lgStandaloneEntry = lgStandaloneReg.get(lgStandaloneReg.listPublic()[0].repoId);
+  const lgStandaloneInspected = await inspectLocalRepo(lgStandaloneEntry);
+  assert.equal(lgStandaloneInspected.valid, true);
+  assert.equal(lgStandaloneInspected.unbornHead, false);
+  assert.match(lgStandaloneInspected.headSha, /^[0-9a-f]{40,}$/i);
+  assert.ok(lgStandaloneInspected.refs.length >= 2);
   const lgStandaloneModel = await loadLocalGitReview(lgStandaloneEntry, {
     scopeMode: 'commits',
     baseRef: 'main',

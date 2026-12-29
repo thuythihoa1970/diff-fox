@@ -230,21 +230,36 @@ async function main() {
     assert.equal(pubSelf.errorCode, 'gitfile_unsupported');
     realRepoSummary = 'linked worktree rejected safely (gitfile_unsupported)';
   } else {
-    const selfEntry = selfReg.get(selfReg.listPublic()[0].repoId);
+    const pubSelf = selfReg.listPublic()[0];
+    assert.equal(pubSelf.valid, true, pubSelf.error || pubSelf.errorCode);
+    const selfEntry = selfReg.get(pubSelf.repoId);
     const inspected = await inspectLocalRepo(selfEntry, { dir: 'web' });
-    assert.ok(inspected.branches.length >= 1);
-    let hasFullPair = false;
+    assert.equal(inspected.valid, true);
+    assert.equal(inspected.unbornHead, false);
+    assert.match(inspected.headSha, /^[0-9a-f]{40,}$/i);
+    assert.ok(Array.isArray(inspected.refs));
+    let realBaseSha = '';
+    let realHeadSha = '';
     try {
-      execFileSync('git', ['rev-parse', '--verify', '--quiet', '78ee9b8~1'], { cwd: ROOT, stdio: 'ignore' });
-      hasFullPair = true;
+      realBaseSha = execFileSync('git', ['rev-parse', '--verify', '--quiet', '78ee9b8~1^{commit}'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      realHeadSha = execFileSync('git', ['rev-parse', '--verify', '--quiet', '78ee9b8^{commit}'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
     } catch {
-      hasFullPair = false;
+      realBaseSha = '';
+      realHeadSha = '';
     }
-    if (hasFullPair) {
+    if (realBaseSha && realHeadSha) {
       const realLocal = await loadLocalGitReview(selfEntry, {
         scopeMode: 'commits',
-        baseRef: '78ee9b8~1',
-        headRef: '78ee9b8',
+        baseRef: realBaseSha,
+        headRef: realHeadSha,
         dir: 'web',
       });
       assert.ok(realLocal.files.length >= 1);
@@ -264,6 +279,11 @@ async function main() {
   try {
     const tmpReg = createLocalRepoRegistry([tmpRepo.dir]);
     const tmpEntry = tmpReg.get(tmpReg.listPublic()[0].repoId);
+    const tmpInspected = await inspectLocalRepo(tmpEntry);
+    assert.equal(tmpInspected.valid, true);
+    assert.equal(tmpInspected.unbornHead, false);
+    assert.match(tmpInspected.headSha, /^[0-9a-f]{40,}$/i);
+    assert.ok(tmpInspected.refs.length >= 2);
     const loadedTmp = await loadLocalGitReview(tmpEntry, {
       scopeMode: 'commits',
       baseRef: 'main',
