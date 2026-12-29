@@ -13,6 +13,8 @@ import { dashboard, showEvidence, evidenceCode } from './evidence.js';
 import { changeTask } from '../src/decisions.mjs';
 import { validateEvidence, requirements, attachEvidence } from '../src/evidence.mjs';
 import { configureAI, cancelAI, setAiLocked } from './ai.js';
+import { createAgentUiController } from './agent-client.js';
+import { openAgentModal } from './agent.js';
 import { resolveCitationTarget } from './ai-state.js';
 import { replaceAI, importReview } from '../src/ai.mjs';
 import { banner, board } from './advice.js';
@@ -134,6 +136,12 @@ const ghPrivSyncBus = createPrivateSyncBus({
   storage: safeGetStorage(),
   onSignal: (sig) => handlePrivateCrossTabSignal(sig),
 });
+// RAM-only DF-607 coding agent controller (never stored in review, localStorage, or portable exports).
+const agentController = createAgentUiController({
+  sameOrigin: location.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(location.hostname),
+  initialLocale: currentLang,
+  initialSource: 'fixture',
+});
 
 const L = (k, params) => t(currentLang, k, params);
 const stateText = (s) => getStates(currentLang)[s] || s;
@@ -235,6 +243,7 @@ function newReview() {
 }
 function updateTask(text) {
   if (review.task === text) return;
+  agentController?.onContextChanged({});
   const blocked = recommendation()
     .items.filter((f) => f.tier === 'block' && f.row && f.row.startsWith('task:'))
     .map((f) => f.title);
@@ -293,6 +302,19 @@ function load(input, fixture = input === initial && !!initial.metadata.demo, { t
   terminateWorker();
   cancelAI();
   setAiLocked(isPriv);
+  agentController?.onContextChanged({
+    sourceKind: isPriv
+      ? 'github_private'
+      : nextModel.metadata?.demo
+        ? 'fixture'
+        : nextModel.metadata?.localGit
+          ? 'local_git'
+          : nextModel.metadata?.github
+            ? 'github_public'
+            : 'other',
+    headRef: nextModel.metadata?.headSha || nextModel.metadata?.head || '',
+    privateTainted: isPriv,
+  });
   if (dialog.open) {
     dialog.onclick = null;
     dialog.close();
@@ -1280,6 +1302,7 @@ function switchLanguage(nextLang) {
   currentLang = normalized;
   document.documentElement.lang = currentLang;
   startFlow.setLocale(currentLang);
+  agentController?.onContextChanged({ locale: currentLang });
 
   // Zero network calls, zero PR reloads, zero Worker termination.
   if (startFlow.getState().view === 'start' || !model) {
@@ -1517,6 +1540,7 @@ function render(opts = {}) {
     ${meta.demo ? `<span class="demo">${ico('FlaskConical', 15)} ${h(L('sourceTag.sample'))}</span>` : ''}
     ${renderLangSwitch()}
     ${ib('help', L('start.helpTitle'), 'CircleHelp')}
+    ${isPrivateGitHubModel(model) ? '' : btn('agent-open', `<span>${h(L('agent.btn'))}</span>`, 'Terminal', 'outline', `aria-label="${h(L('agent.btn'))}" title="${h(L('agent.btn'))}"`)}
     ${isPrivateGitHubModel(model) ? '' : btn('ai-review', `<span>${h(L('review.aiReview'))}</span>`, 'Sparkles', 'ai-launch', `aria-label="${h(L('review.aiReview'))}" title="${h(L('review.aiReview'))}"`)}
     ${btn('switch-source', h(L('review.switchSource')), 'FolderOpen', 'outline openbtn')}</div>
     ${renderIdentityStrip(model, review?.importMeta)}</header>
@@ -2742,10 +2766,10 @@ function showFile(i, citation) {
   );
   if (!excluded && citation) document.querySelector('#dialog .line.cited')?.scrollIntoView({ block: 'nearest' });
 }
-function note(location = L('modal.generalNote'), i = -1) {
+function note(location = L('modal.generalNote'), i = -1, prefillText = '') {
   const idx = flowIndex();
   const excluded = idx.isLocationExcluded(location);
-  const existing = typeof review.notes[i]?.text === 'string' ? review.notes[i].text : '';
+  const existing = typeof review.notes[i]?.text === 'string' ? review.notes[i].text : prefillText;
   noteDraft = { location, i };
   modal(
     h(L('modal.noteTitle')),
@@ -3298,6 +3322,36 @@ document.addEventListener('click', async (e) => {
       if (ref) showFile(ref.file, ref.tag);
       break;
     }
+    case 'agent-open':
+      if (isPrivateGitHubModel(model)) break;
+      openAgentModal({
+        controller: agentController,
+        lang: currentLang,
+        modal,
+        onJumpToCode: ({ path, side, line, quote }) => {
+          const idx = model.files.findIndex((f) => f.path === path);
+          if (idx >= 0) {
+            const loc = `${path}:${line}${side === 'old' ? ' (trước PR)' : ''}`;
+            showFile(idx, {
+              file: path,
+              path,
+              side,
+              line,
+              location: loc,
+              quote: quote || '',
+              title: L('agent.badge.verified'),
+              evidence: true,
+            });
+          } else {
+            close();
+          }
+        },
+        onUseDraftNote: (draft) => {
+          lastDialog = -1;
+          note(L('modal.generalNote'), -1, draft);
+        },
+      });
+      break;
     case 'ai-review':
       if (isPrivateGitHubModel(model)) break;
       configureAI({
@@ -3308,6 +3362,7 @@ document.addEventListener('click', async (e) => {
         modal,
         onRevoke: (scope) => {
           mergeRevokedScope(review, scope);
+          agentController?.onContextChanged({ excludedPaths: scope?.excludedPaths || [] });
           save();
           refresh();
         },
