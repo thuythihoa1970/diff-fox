@@ -19,6 +19,7 @@ const { values } = parseArgs({
     'github-grant-profiles': { type: 'string', multiple: true },
     'github-fixture': { type: 'boolean' },
     'github-live-confirm': { type: 'boolean' },
+    'agent-fake': { type: 'boolean' },
   },
 });
 
@@ -74,13 +75,16 @@ if (process.env.DIFFFOX_GITHUB_TOKEN && !liveConfirm) {
   );
 }
 
+const agentConfig = values['agent-fake'] ? { mode: 'fake' } : { mode: 'live_locked' };
+
 const repos = values.repo || [];
-const srv = server({ allowedOrigin, pair, repos, githubPrivate });
+const srv = server({ allowedOrigin, pair, repos, githubPrivate, agent: agentConfig });
 srv.listen(port, '127.0.0.1', () => {
   const reg = srv.githubPrivateRegistry;
   console.log('DiffFox · http://127.0.0.1:' + port);
   console.log('Local Git allowlist: ' + repos.length + ' repo(s) (read-only)');
   console.log('Private GitHub bridge mode: ' + reg.mode + ' (' + reg.tokenScopeBanner + ')');
+  console.log('Coding agent trial mode: ' + srv.agentController.getMode());
   console.log('Private GitHub pair code(s) (this session only, do not share):');
   for (const [profileId, code] of Object.entries(reg.pairCodesByProfile)) {
     console.log('  [' + profileId + '] ' + code);

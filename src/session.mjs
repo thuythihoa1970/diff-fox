@@ -51,6 +51,10 @@ export const FORBIDDEN_AI_EXPORT_KEYS = Object.freeze([
   'privateGrant',
   'privatePairCode',
   'bridgeSessionId',
+  'agentSessionId',
+  'confirmToken',
+  'agentResult',
+  'agentState',
 ]);
 
 export const FORBIDDEN_SESSION_KEYS = Object.freeze([
@@ -74,6 +78,10 @@ export const FORBIDDEN_SESSION_KEYS = Object.freeze([
   'privateGrant',
   'privatePairCode',
   'bridgeSessionId',
+  'agentSessionId',
+  'confirmToken',
+  'agentResult',
+  'agentState',
 ]);
 
 const UNTRUSTED_RULES_SOURCES = new Set(['head', 'pr-head', 'pr_head', 'pr/head', 'untrusted']);

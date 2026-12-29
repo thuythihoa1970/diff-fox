@@ -16,6 +16,10 @@ import {
   PrivateGitHubError,
   createPrivateGitHubRegistry,
 } from './github-private.mjs';
+import {
+  AgentError,
+  createAgentController,
+} from './agent.mjs';
 import { sanitizeReportForOutput } from './session.mjs';
 import { redactSecrets } from './shared.mjs';
 
@@ -34,6 +38,15 @@ const PRIVATE_GITHUB_ENDPOINTS = new Set([
   '/api/github-private/switch-account',
   '/api/github-private/revoke-repo',
   '/api/github-private/revoke-account',
+]);
+
+const AGENT_ENDPOINTS = new Set([
+  '/api/agent/session',
+  '/api/agent/status',
+  '/api/agent/context',
+  '/api/agent/preview',
+  '/api/agent/run',
+  '/api/agent/cancel',
 ]);
 
 function safeErrText(msg, fallback = 'Yêu cầu không hợp lệ.', extraSecrets = []) {
@@ -56,11 +69,16 @@ export function server({
   repos = [],
   localGitTestHooks = null,
   githubPrivate = null,
+  agent = null,
 } = {}) {
   const localRepoRegistry = createLocalRepoRegistry(repos);
   const privateGitHubRegistry = createPrivateGitHubRegistry({
     env,
     ...(githubPrivate && typeof githubPrivate === 'object' ? githubPrivate : {}),
+  });
+  const agentController = createAgentController({
+    env,
+    ...(agent && typeof agent === 'object' ? agent : {}),
   });
   const srv = createServer(async (req, res) => {
     const path = req.url;
@@ -271,6 +289,7 @@ export function server({
             prNumber: input?.prNumber,
             signal: controller.signal,
           });
+          agentController.recordPrivatePayload(result);
           return json(result);
         }
         if (path === '/api/github-private/check') {
@@ -313,6 +332,59 @@ export function server({
           {
             error: safeErrText(err?.message, 'Private GitHub bridge error.', secrets),
             code: 'github_private_error',
+          },
+          500,
+        );
+      }
+      return;
+    }
+
+    if (AGENT_ENDPOINTS.has(path)) {
+      const guarded = await guardLoopbackPost();
+      if (!guarded) return;
+      const { input } = guarded;
+      try {
+        if (path === '/api/agent/session') {
+          return json(agentController.createSession());
+        }
+        if (path === '/api/agent/status') {
+          const result = await agentController.status({
+            agentSessionId: input?.agentSessionId || null,
+            checkBinary: Boolean(input?.checkBinary),
+          });
+          return json(result);
+        }
+        if (path === '/api/agent/context') {
+          return json(agentController.updateContext(input));
+        }
+        if (path === '/api/agent/preview') {
+          return json(agentController.preview(input));
+        }
+        if (path === '/api/agent/run') {
+          const result = await agentController.run(input);
+          return json(result, result.ok ? 200 : result.cancelled ? 409 : 400);
+        }
+        if (path === '/api/agent/cancel') {
+          return json(agentController.cancel(input));
+        }
+      } catch (err) {
+        if (res.destroyed || res.writableEnded) return;
+        if (err instanceof AgentError) {
+          return json(
+            {
+              ok: false,
+              error: safeErrText(err.message, err.code),
+              code: err.code,
+              ...(err.details ? { details: err.details } : {}),
+            },
+            err.status || 400,
+          );
+        }
+        return json(
+          {
+            ok: false,
+            error: safeErrText(err?.message, 'Agent bridge error.'),
+            code: 'agent_runtime_error',
           },
           500,
         );
@@ -572,5 +644,6 @@ export function server({
     }
   });
   srv.githubPrivateRegistry = privateGitHubRegistry;
+  srv.agentController = agentController;
   return srv;
 }
