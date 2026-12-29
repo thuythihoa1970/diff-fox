@@ -183,6 +183,96 @@ test('Review Point 1 (AC1/AC7): green HEAD CI job never promotes unmeasured Befo
   assert.match(beh.ciJobNote, /confirms job status only/);
 });
 
+test('AC1/AC6 (via assess()): mismatched evidence snapshot (repo/baseSha/headSha/dir) never marks Before/After as evidenced, while exact matching SHA does', () => {
+  const makeBaseModel = () => {
+    const model = analyze(
+      new Map([['src/pricing.ts', 'export function calc(x: number) { return x; }\n']]),
+      new Map([['src/pricing.ts', 'export function calc(x: number) { return x * 0.9; }\n']]),
+      {
+        repo: 'acme/scope-check',
+        pr: '750',
+        base: 'main',
+        head: 'feat/scope',
+        baseSha: MERGE_BASE_SHA,
+        headSha: HEAD_SHA,
+        dir: 'packages/app',
+        title: 'Scope mismatch check',
+        task: '- Apply 10% discount [calc]',
+      },
+    );
+    return model;
+  };
+  const makeScenario = () => [
+    {
+      id: 'sc-both-sides',
+      requirementId: 'REQ-01',
+      testId: 'calc-test',
+      input: { x: 100 },
+      testRevision: 'rev-1',
+      environment: 'Node',
+      base: { runId: 'run-base', observed: '100', status: 'passed' },
+      head: { runId: 'run-head', observed: '90', status: 'passed' },
+      mode: 'change',
+      expected: '90',
+      path: 'src/pricing.ts',
+      line: 1,
+    },
+  ];
+  const validEvidence = {
+    repository: 'acme/scope-check',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+    dir: 'packages/app',
+    scenarios: makeScenario(),
+  };
+
+  // 4 mismatch mutations through real assess() -> buildBusinessSummary() -> renderBusinessSummary()
+  const mutations = [
+    ['wrong_repository', { ...validEvidence, repository: 'acme/other-repo' }],
+    ['wrong_baseSha', { ...validEvidence, baseSha: '9'.repeat(40) }],
+    ['wrong_headSha', { ...validEvidence, headSha: '8'.repeat(40) }],
+    ['wrong_dir', { ...validEvidence, dir: 'packages/other' }],
+  ];
+
+  for (const [label, badEv] of mutations) {
+    const model = makeBaseModel();
+    model.evidence = badEv;
+    const rows = checklist(model, model.metadata.task);
+    const review = { results: {}, findings: {}, viewed: [], confirm: false, proofs: {} };
+    const adv = assess(model, rows, review, findings(model, { lang: 'en' }), { lang: 'en' });
+    assert.equal(adv.cases[0].state, 'unknown', `[${label}] assess() must return unknown on mismatch`);
+
+    const ov = buildRiskOverview(model, rows, review, adv, { lang: 'en' });
+    const bs = buildBusinessSummary(model, rows, review, adv, ov, { lang: 'en' });
+    const beh = bs.behaviors.find((b) => b.id.startsWith('beh-case:'));
+    assert.ok(beh, `[${label}] missing case behavior`);
+    assert.equal(beh.scopeMismatch, true, `[${label}] scopeMismatch must be true`);
+    assert.equal(beh.before.epistemic, 'missing_data', `[${label}] Before must NOT be evidenced`);
+    assert.equal(beh.after.epistemic, 'missing_data', `[${label}] After must NOT be evidenced`);
+    assert.equal(beh.epistemic, 'missing_data', `[${label}] Overall must NOT be evidenced`);
+    assert.equal(bs.counts.evidenced, 0, `[${label}] valid evidenced count must be 0`);
+    assert.ok(bs.questions.some((q) => q.id === 'q:evidence-scope-mismatch'), `[${label}] must surface mismatch question`);
+    const html = renderBusinessSummary(bs, ov, { tab: 'behavior', expanded: true, lang: 'en' });
+    assert.doesNotMatch(html, /■ \[EVIDENCED CHANGE\]/, `[${label}] HTML must NOT render EVIDENCED CHANGE`);
+  }
+
+  // Side-by-side exact matching snapshot control through real assess()
+  const okModel = makeBaseModel();
+  okModel.evidence = validEvidence;
+  const okRows = checklist(okModel, okModel.metadata.task);
+  const okReview = { results: {}, findings: {}, viewed: [], confirm: false, proofs: {} };
+  const okAdv = assess(okModel, okRows, okReview, findings(okModel, { lang: 'en' }), { lang: 'en' });
+  const okOv = buildRiskOverview(okModel, okRows, okReview, okAdv, { lang: 'en' });
+  const okBs = buildBusinessSummary(okModel, okRows, okReview, okAdv, okOv, { lang: 'en' });
+  const okBeh = okBs.behaviors.find((b) => b.id.startsWith('beh-case:'));
+  assert.ok(okBeh);
+  assert.equal(okBeh.scopeMismatch, false);
+  assert.equal(okBeh.before.epistemic, 'evidenced');
+  assert.equal(okBeh.after.epistemic, 'evidenced');
+  assert.equal(okBeh.epistemic, 'evidenced');
+  assert.ok(!okBs.questions.some((q) => q.id === 'q:evidence-scope-mismatch'));
+});
+
 test('AC3/AC4: large PR with 7 blockers and all 3 summary groups keeps pinned blocker bar and Top 2 default + 1-click expand', () => {
   const before = new Map();
   const after = new Map();

@@ -390,6 +390,7 @@ function materializeBehaviorItem(raw, scopeCtx, ctx) {
       newHeadSha: stale ? newSha : '',
       sourcesCount: allPermitted.length,
       sourceWasFiltered: anySourceRevoked,
+      scopeMismatch: Boolean(raw.scopeMismatch),
       sideRevoked: {
         before: before.fullyRevoked,
         after: after.fullyRevoked,
@@ -571,9 +572,27 @@ function formatObservedValue(obs) {
   return '';
 }
 
-function buildCaseBehaviorRaw(c, rowIdx, model, ghCi, lang) {
+// Matches src/decisions.mjs scope/version verification so observations from a different
+// repo, baseSha, headSha, or dir snapshot are NEVER marked as evidenced on this PR.
+export function isEvidenceScopeMismatch(model, review) {
+  const evidence = review?.evidence === undefined ? model?.evidence : review?.evidence;
+  if (!evidence) return false;
+  const m = model?.metadata || {};
+  return Boolean(
+    evidence.repository !== m.repo ||
+      evidence.baseSha !== m.baseSha ||
+      evidence.headSha !== m.headSha ||
+      (evidence.dir || '') !== (m.dir || ''),
+  );
+}
+
+function buildCaseBehaviorRaw(c, rowIdx, model, review, ghCi, lang) {
   const sc = c.scenario;
   const reqId = c.row?.requirementId || 'REQ';
+  const wrongScope = !c.demo && isEvidenceScopeMismatch(model, review);
+  const scenarioScopeValid = Boolean(sc && !wrongScope);
+  const manualProofValid = Boolean(!sc && !wrongScope && c.proof && c.state !== 'unknown');
+
   const scPath = normalizeRelativePath(sc?.path || '');
   const scLine = Number.isSafeInteger(sc?.line) && sc.line > 0 ? sc.line : 0;
 
@@ -582,54 +601,117 @@ function buildCaseBehaviorRaw(c, rowIdx, model, ghCi, lang) {
   const baseLine = Number.isSafeInteger(sc?.baseLine) && sc.baseLine > 0 ? sc.baseLine : scLine;
   const headLine = Number.isSafeInteger(sc?.headLine) && sc.headLine > 0 ? sc.headLine : scLine;
 
-  const baseObsText = formatObservedValue(sc?.base) || c.before || '';
-  const headObsText = formatObservedValue(sc?.head) || c.actual || '';
+  const baseObsText = scenarioScopeValid ? formatObservedValue(sc?.base) || c.before || '' : '';
+  const headObsText = scenarioScopeValid ? formatObservedValue(sc?.head) || c.actual || '' : '';
 
-  const beforeSources = Array.isArray(sc?.baseSources)
-    ? sc.baseSources
-    : sc?.base
-      ? [
-          {
-            kind: 'test_case',
-            snapshot: 'base',
-            directBehaviorProof: true,
-            path: basePath,
-            line: baseLine,
-            side: 'old',
-            rowIndex: rowIdx,
-            displayRef: sc.base.runId || (basePath ? `${basePath}${baseLine ? ':' + baseLine : ''}` : 'base'),
-            titleSegment: basePath ? t(lang, 'bsum.behavior.fromBase', { req: reqId, ref: `${basePath}${baseLine ? ':' + baseLine : ''}` }) : '',
-          },
-        ]
-      : ghCi && ghCi.rollup === 'passed'
+  let beforeSources = [];
+  let afterSources = [];
+  let beforeText = '';
+  let afterText = '';
+  let hasGreenCiOnlyOnBefore = false;
+
+  if (wrongScope) {
+    // Fail-closed: observations from a mismatched snapshot must NEVER be credited as proof.
+    beforeSources = [];
+    afterSources = [];
+    beforeText = t(lang, 'bsum.side.wrongScope');
+    afterText = t(lang, 'bsum.side.wrongScope');
+  } else if (scenarioScopeValid) {
+    beforeSources = Array.isArray(sc?.baseSources)
+      ? sc.baseSources
+      : sc?.base
         ? [
             {
-              kind: 'ci_job_green',
+              kind: 'test_case',
+              snapshot: 'base',
+              directBehaviorProof: true,
+              path: basePath,
+              line: baseLine,
+              side: 'old',
+              rowIndex: rowIdx,
+              displayRef: sc.base.runId || (basePath ? `${basePath}${baseLine ? ':' + baseLine : ''}` : 'base'),
+              titleSegment: basePath ? t(lang, 'bsum.behavior.fromBase', { req: reqId, ref: `${basePath}${baseLine ? ':' + baseLine : ''}` }) : '',
+            },
+          ]
+        : ghCi && ghCi.rollup === 'passed'
+          ? [
+              {
+                kind: 'ci_job_green',
+                snapshot: 'head',
+                directBehaviorProof: false,
+                checkName: 'HEAD CI',
+                sha: String(ghCi.headSha || '').slice(0, 8),
+              },
+            ]
+          : [];
+
+    afterSources = Array.isArray(sc?.headSources)
+      ? sc.headSources
+      : sc?.head
+        ? [
+            {
+              kind: 'test_case',
               snapshot: 'head',
-              directBehaviorProof: false,
-              checkName: 'HEAD CI',
-              sha: String(ghCi.headSha || '').slice(0, 8),
+              directBehaviorProof: true,
+              path: headPath,
+              line: headLine,
+              side: 'current',
+              rowIndex: rowIdx,
+              displayRef: sc.head.runId || (headPath ? `${headPath}${headLine ? ':' + headLine : ''}` : 'head'),
+              titleSegment: headPath ? t(lang, 'bsum.behavior.fromHead', { req: reqId, ref: `${headPath}${headLine ? ':' + headLine : ''}` }) : '',
             },
           ]
         : [];
 
-  const afterSources = Array.isArray(sc?.headSources)
-    ? sc.headSources
-    : sc?.head
-      ? [
-          {
-            kind: 'test_case',
-            snapshot: 'head',
-            directBehaviorProof: true,
-            path: headPath,
-            line: headLine,
-            side: 'current',
-            rowIndex: rowIdx,
-            displayRef: sc.head.runId || (headPath ? `${headPath}${headLine ? ':' + headLine : ''}` : 'head'),
-            titleSegment: headPath ? t(lang, 'bsum.behavior.fromHead', { req: reqId, ref: `${headPath}${headLine ? ':' + headLine : ''}` }) : '',
-          },
-        ]
-      : [];
+    hasGreenCiOnlyOnBefore =
+      !sc?.base && !Array.isArray(sc?.baseSources) && Boolean(ghCi && ghCi.rollup === 'passed');
+
+    beforeText = sc?.base
+      ? t(lang, 'bsum.side.observed', { value: baseObsText })
+      : hasGreenCiOnlyOnBefore
+        ? t(lang, 'bsum.side.noBaseDespiteCi')
+        : t(lang, 'bsum.side.noBaseMeasurement');
+
+    afterText = sc?.head
+      ? t(lang, 'bsum.side.observed', { value: headObsText })
+      : c.actual
+        ? t(lang, 'bsum.side.observed', { value: c.actual })
+        : t(lang, 'bsum.side.noHeadMeasurement');
+  } else if (manualProofValid) {
+    if (c.proof.before) {
+      beforeSources = [
+        {
+          kind: 'test_case',
+          snapshot: 'base',
+          directBehaviorProof: true,
+          path: '',
+          line: 0,
+          displayRef: c.proof.reference || 'manual',
+        },
+      ];
+      beforeText = t(lang, 'bsum.side.observed', { value: String(c.proof.before) });
+    } else {
+      beforeText = t(lang, 'bsum.side.noBaseMeasurement');
+    }
+    if (c.proof.actual) {
+      afterSources = [
+        {
+          kind: 'test_case',
+          snapshot: 'head',
+          directBehaviorProof: true,
+          path: '',
+          line: 0,
+          displayRef: c.proof.reference || 'manual',
+        },
+      ];
+      afterText = t(lang, 'bsum.side.observed', { value: String(c.proof.actual) });
+    } else {
+      afterText = t(lang, 'bsum.side.noHeadMeasurement');
+    }
+  } else {
+    beforeText = t(lang, 'bsum.side.noBaseMeasurement');
+    afterText = t(lang, 'bsum.side.noHeadMeasurement');
+  }
 
   const statedReqSources = Array.isArray(c.row?.sources)
     ? c.row.sources
@@ -642,14 +724,12 @@ function buildCaseBehaviorRaw(c, rowIdx, model, ghCi, lang) {
         },
       ];
 
-  const hasGreenCiOnlyOnBefore =
-    !sc?.base && !Array.isArray(sc?.baseSources) && Boolean(ghCi && ghCi.rollup === 'passed');
-
   return {
     id: `beh-case:${sha256Hex16(String(c.key || rowIdx))}`,
     priorityRank: c.state === 'fail' ? 0 : c.state === 'unknown' ? 2 : 1,
     kindRank: 0,
     fromOldHead: true,
+    scopeMismatch: wrongScope,
     title: `${reqId} · ${c.row?.text || c.reason || reqId}`,
     ciJobNote: hasGreenCiOnlyOnBefore
       ? t(lang, 'bsum.ciJobGreenNote', { sha: String(ghCi.headSha || '').slice(0, 8) })
@@ -659,19 +739,11 @@ function buildCaseBehaviorRaw(c, rowIdx, model, ghCi, lang) {
       sources: statedReqSources,
     },
     before: {
-      text: sc?.base
-        ? t(lang, 'bsum.side.observed', { value: baseObsText })
-        : hasGreenCiOnlyOnBefore
-          ? t(lang, 'bsum.side.noBaseDespiteCi')
-          : t(lang, 'bsum.side.noBaseMeasurement'),
+      text: beforeText,
       sources: beforeSources,
     },
     after: {
-      text: sc?.head
-        ? t(lang, 'bsum.side.observed', { value: headObsText })
-        : c.actual
-          ? t(lang, 'bsum.side.observed', { value: c.actual })
-          : t(lang, 'bsum.side.noHeadMeasurement'),
+      text: afterText,
       sources: afterSources,
     },
   };
@@ -782,7 +854,7 @@ export function buildBusinessSummary(model, rows = [], review = {}, advice = nul
     if (!c) continue;
     if (c.row?.requirementId) coveredReqIds.add(c.row.requirementId);
     const rowIdx = safeRows.indexOf(c.row);
-    const raw = buildCaseBehaviorRaw(c, rowIdx, model, ghCi, lang);
+    const raw = buildCaseBehaviorRaw(c, rowIdx, model, safeReview, ghCi, lang);
     const res = materializeBehaviorItem(raw, scopeCtx, matCtx);
     if (res.dropped) {
       if (res.hiddenCountable) neutralHiddenCount += 1;
@@ -890,6 +962,25 @@ export function buildBusinessSummary(model, rows = [], review = {}, advice = nul
   });
 
   // --- 3. Questions & Conflicts ---
+  if (isEvidenceScopeMismatch(model, safeReview)) {
+    questions.push({
+      id: 'q:evidence-scope-mismatch',
+      kind: 'question',
+      title: t(lang, 'bsum.q.evidenceWrongScopeTitle'),
+      verifyText: t(lang, 'bsum.q.evidenceWrongScopeVerify'),
+      isConflict: false,
+      epistemic: 'missing_data',
+      priorityRank: 0,
+      epistemicRank: EPISTEMIC_RANK.missing_data,
+      kindRank: 0,
+      canonicalKey: '\u00000\u0000q:evidence-scope-mismatch',
+      stale: false,
+      sourcesCount: 1,
+      sourceLabel: 'evidence',
+      target: { type: 'scope' },
+    });
+  }
+
   if (headInfo.changed) {
     questions.push({
       id: 'q:head-changed',
