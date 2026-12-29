@@ -739,7 +739,36 @@ function buildCaseBehaviorRaw(c, rowIdx, model, review, ghCi, lang, { scopeCtx, 
       !proofRefRevoked;
     const allowUnlinkedNoRevocation = !activeRevocation && rawNodeIds.length === 0 && !proofRefRevoked;
 
-    if (hasVerifiedPermittedSources || allowUnlinkedNoRevocation) {
+    if (hasVerifiedPermittedSources && activeRevocation) {
+      // Under active revocation, unprovenanced free-text fields (row.text, proof.reference,
+      // proof.before, proof.actual) could carry text copied from another revoked source even
+      // when all linked nodes are permitted and reference looks neutral. Redact free text while
+      // preserving evidenced status, manual review outcome, and verified permitted node targets.
+      const primaryPermittedRef = `${permittedNodes[0].path}${permittedNodes[0].line ? ':' + permittedNodes[0].line : ''}`;
+      const makeSafePermittedSources = (snapshot) =>
+        permittedNodes.map((ns) => ({
+          ...ns,
+          snapshot,
+          directBehaviorProof: true,
+          displayRef: `${ns.path}${ns.line ? ':' + ns.line : ''}`,
+        }));
+      titleOverride = t(lang, 'bsum.manual.verifiedNeutralTitle', { ref: primaryPermittedRef });
+      preserveNeutralTitle = true;
+      suppressStatedReq = true;
+      neutralTargetSources = permittedNodes;
+      if (c.proof.before) {
+        beforeSources = makeSafePermittedSources('base');
+        beforeText = t(lang, 'bsum.manual.verifiedNeutralBefore');
+      } else {
+        beforeText = t(lang, 'bsum.side.noBaseMeasurement');
+      }
+      if (c.proof.actual) {
+        afterSources = makeSafePermittedSources('head');
+        afterText = t(lang, 'bsum.manual.verifiedNeutralAfter');
+      } else {
+        afterText = t(lang, 'bsum.side.noHeadMeasurement');
+      }
+    } else if (hasVerifiedPermittedSources || allowUnlinkedNoRevocation) {
       const makeManualSources = (snapshot) => {
         if (hasVerifiedPermittedSources) {
           return permittedNodes.map((ns) => ({

@@ -274,7 +274,7 @@ test('AC1/AC6 (via assess()): mismatched evidence snapshot (repo/baseSha/headSha
   assert.ok(!okBs.questions.some((q) => q.id === 'q:evidence-scope-mismatch'));
 });
 
-test('AC6 (via assess()): matching-snapshot manual proofs under partial revocation neutralize unverified/revoked proofs (0 canary EN/VI) while preserving permitted control proof', () => {
+test('AC6 (via assess()): matching-snapshot manual proofs under partial revocation redact unprovenanced free text (0 canary EN/VI) while preserving evidenced status and targets', () => {
   const model = analyze(
     new Map([
       ['src/pricing.ts', 'export function calc(x: number) { return x; }\n'],
@@ -324,7 +324,7 @@ test('AC6 (via assess()): matching-snapshot manual proofs under partial revocati
       key: 'row-permitted',
       kind: 'task',
       requirementId: 'REQ-OK',
-      text: 'Pricing discount preserved',
+      text: 'CANARY_PERM_ROW_TEXT',
       ids: [pricingNode.id],
     },
   ];
@@ -362,9 +362,9 @@ test('AC6 (via assess()): matching-snapshot manual proofs under partial revocati
       author: 'Reviewer',
       reference: 'QA-pricing-1',
       steps: 'run pricing check',
-      before: '100',
-      actual: '90',
-      expected: '90',
+      before: 'CANARY_PERM_BEFORE_OBS',
+      actual: 'CANARY_PERM_AFTER_OBS',
+      expected: 'CANARY_PERM_AFTER_OBS',
     }),
   };
 
@@ -390,6 +390,10 @@ test('AC6 (via assess()): matching-snapshot manual proofs under partial revocati
     'CANARY_MAN_MIXED_REF',
     'CANARY_MAN_MIXED_BEFORE',
     'CANARY_MAN_MIXED_AFTER',
+    'CANARY_PERM_ROW_TEXT',
+    'CANARY_PERM_BEFORE_OBS',
+    'CANARY_PERM_AFTER_OBS',
+    'QA-pricing-1',
     'src/canary-vault.ts',
     'vaultFee',
   ];
@@ -414,29 +418,66 @@ test('AC6 (via assess()): matching-snapshot manual proofs under partial revocati
     assert.ok(bs.neutralHiddenCount >= 1, `[${lang}] Expected neutralHiddenCount >= 1`);
 
     // Unlinked + mixed rows rendered neutrally with missing_data on both sides and no statedReq.
-    const neutralItems = bs.behaviors.filter((b) => b.id.startsWith('beh-case:') && b.statedReq === null);
-    assert.equal(neutralItems.length, 2, `[${lang}] Expected 2 neutralized manual proofs (unlinked + mixed)`);
-    for (const ni of neutralItems) {
+    const caseItems = bs.behaviors.filter((b) => b.id.startsWith('beh-case:'));
+    assert.equal(caseItems.length, 3, `[${lang}] Expected 3 surviving manual proof rows (unlinked, mixed, permitted)`);
+    assert.ok(caseItems.every((b) => b.statedReq === null), `[${lang}] All manual proof rows under active revocation must omit unprovenanced statedReq`);
+
+    const missingItems = caseItems.filter((b) => b.epistemic === 'missing_data');
+    assert.equal(missingItems.length, 2, `[${lang}] Expected 2 neutralized manual proofs (unlinked + mixed)`);
+    for (const ni of missingItems) {
       assert.equal(ni.before.epistemic, 'missing_data');
       assert.equal(ni.after.epistemic, 'missing_data');
-      assert.equal(ni.epistemic, 'missing_data');
     }
     assert.ok(
-      neutralItems.some((ni) => ni.target && ni.target.path === 'src/pricing.ts'),
+      missingItems.some((ni) => ni.target && ni.target.path === 'src/pricing.ts'),
       `[${lang}] Mixed row should preserve safe surviving target src/pricing.ts`,
     );
 
-    // Permitted control proof remains fully evidenced with exact observations & ref.
-    const okItem = bs.behaviors.find((b) => b.statedReq?.text === 'Pricing discount preserved');
-    assert.ok(okItem, `[${lang}] Permitted control proof must remain visible`);
+    // Permitted-node proof under active revocation keeps evidenced status and safe target, with free text redacted.
+    const okItem = caseItems.find((b) => b.epistemic === 'evidenced');
+    assert.ok(okItem, `[${lang}] Permitted-node proof must retain evidenced status under partial revocation`);
     assert.equal(okItem.before.epistemic, 'evidenced');
     assert.equal(okItem.after.epistemic, 'evidenced');
-    assert.equal(okItem.epistemic, 'evidenced');
-    assert.match(okItem.before.text, /100/);
-    assert.match(okItem.after.text, /90/);
-    assert.match(okItem.sourceLabel, /QA-pricing-1/);
     assert.equal(okItem.target.path, 'src/pricing.ts');
+    assert.equal(okItem.target.line, 1);
+    assert.match(okItem.sourceLabel, /src\/pricing\.ts:1/);
+    assert.ok(!okItem.title.includes('CANARY_PERM_ROW_TEXT'));
+    assert.ok(!okItem.sourceLabel.includes('QA-pricing-1'));
   }
+
+  // Non-revoked control: full verbatim manual proof rendering remains intact when no revocation is active.
+  const controlRow = {
+    key: 'row-permitted',
+    kind: 'task',
+    requirementId: 'REQ-OK',
+    text: 'Pricing discount preserved',
+    ids: [pricingNode.id],
+  };
+  const controlProofs = {
+    [proofKey(controlRow, null)]: recordProof(model, controlRow, null, {
+      mode: 'change',
+      author: 'Reviewer',
+      reference: 'QA-pricing-1',
+      steps: 'run pricing check',
+      before: '100',
+      actual: '90',
+      expected: '90',
+    }),
+  };
+  const controlReview = { results: {}, findings: {}, viewed: [], confirm: false, proofs: controlProofs };
+  const controlAdv = assess(model, [controlRow], controlReview, findings(model, { lang: 'en' }), { lang: 'en' });
+  const controlOv = buildRiskOverview(model, [controlRow], controlReview, controlAdv, { lang: 'en' });
+  const controlBs = buildBusinessSummary(model, [controlRow], controlReview, controlAdv, controlOv, { lang: 'en' });
+  const controlItem = controlBs.behaviors.find((b) => b.statedReq?.text === 'Pricing discount preserved');
+  assert.ok(controlItem, 'Non-revoked control proof must preserve statedReq verbatim');
+  assert.equal(controlItem.before.epistemic, 'evidenced');
+  assert.equal(controlItem.after.epistemic, 'evidenced');
+  assert.equal(controlItem.epistemic, 'evidenced');
+  assert.match(controlItem.before.text, /100/);
+  assert.match(controlItem.after.text, /90/);
+  assert.match(controlItem.sourceLabel, /QA-pricing-1/);
+  assert.equal(controlItem.target.path, 'src/pricing.ts');
+  assert.equal(controlItem.target.line, 1);
 });
 
 test('AC3/AC4: large PR with 7 blockers and all 3 summary groups keeps pinned blocker bar and Top 2 default + 1-click expand', () => {
