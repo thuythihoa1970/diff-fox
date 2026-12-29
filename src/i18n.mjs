@@ -1211,6 +1211,9 @@ const EN = Object.freeze({
   'overview.item.reviewerFailTitle': 'Reviewer marked FAIL · {label}',
   'overview.item.reviewerFailFilteredTitle': 'Reviewer marked FAIL on permitted source · {label}',
   'overview.item.reviewerFailFilteredReason': 'Recomputed strictly from remaining permitted source(s); revoked sources removed.',
+  'overview.item.reviewerFailUnverifiedTitle': 'Reviewer marked FAIL · unlinked item (unverified scope)',
+  'overview.item.reviewerFailUnverifiedReason': 'Free-text title and note are withheld because no source link exists to verify scope permissions; blocker signal preserved.',
+  'overview.item.unnamedCheck': 'Check (permitted source)',
   'overview.item.reviewerTestsTitle': 'Reviewer reported failing tests',
   'overview.item.reviewerTestsReason': 'Manual review recorded a failing test run.',
   'overview.item.syntaxTitle': 'New syntax error · {target}',
@@ -1230,6 +1233,7 @@ const EN = Object.freeze({
   'overview.source.context': 'Requirements context',
   'overview.source.diff': 'AST / Diff',
   'overview.source.review': 'Reviewer finding',
+  'overview.source.reviewUnverified': 'Reviewer finding (unverified scope)',
   'overview.source.ai': 'AI suggestion (unverified)',
 });
 
@@ -2353,6 +2357,9 @@ const VI = Object.freeze({
   'overview.item.reviewerFailTitle': 'Reviewer đánh FAIL · {label}',
   'overview.item.reviewerFailFilteredTitle': 'Reviewer đánh FAIL trên nguồn còn quyền · {label}',
   'overview.item.reviewerFailFilteredReason': 'Đã tính lại hoàn toàn từ nguồn còn quyền; nguồn bị thu hồi đã được loại bỏ.',
+  'overview.item.reviewerFailUnverifiedTitle': 'Reviewer đánh FAIL · mục chưa gắn mã nguồn (chưa xác minh phạm vi)',
+  'overview.item.reviewerFailUnverifiedReason': 'Tiêu đề và ghi chú tự do được ẩn vì không có liên kết nguồn để xác minh quyền phạm vi; tín hiệu blocker vẫn được giữ.',
+  'overview.item.unnamedCheck': 'Kiểm thử (nguồn còn quyền)',
   'overview.item.reviewerTestsTitle': 'Reviewer ghi nhận kiểm thử thất bại',
   'overview.item.reviewerTestsReason': 'Kết quả review thủ công đánh dấu lượt test thất bại.',
   'overview.item.syntaxTitle': 'Lỗi cú pháp mới · {target}',
@@ -2372,6 +2379,7 @@ const VI = Object.freeze({
   'overview.source.context': 'Ngữ cảnh yêu cầu',
   'overview.source.diff': 'AST / Diff',
   'overview.source.review': 'Phát hiện reviewer',
+  'overview.source.reviewUnverified': 'Phát hiện reviewer (phạm vi chưa xác minh)',
   'overview.source.ai': 'Gợi ý AI (chưa kiểm chứng)',
 });
 

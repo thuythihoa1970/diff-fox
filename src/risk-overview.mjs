@@ -21,7 +21,7 @@ import {
   isPathInRevokedScope,
   isSpanInRevokedScope,
 } from './session.mjs';
-import { ignored, normalizeRelativePath } from './shared.mjs';
+import { ignored, normalizeRelativePath, sha256Hex16 } from './shared.mjs';
 
 const EPISTEMIC_RANK = Object.freeze({
   evidence: 0,
@@ -132,6 +132,33 @@ export function createRevocationContext(model, review = {}, extraRevokedScope = 
     ciStatusesRevoked: perms.statuses === 'revoked' || partials.has('ci_statuses_revoked'),
     ciActionsRevoked: perms.actions === 'revoked' || partials.has('ci_actions_revoked'),
   };
+}
+
+function hasActiveRevocation(scopeCtx, model) {
+  const rs = scopeCtx?.revokedScope || {};
+  if (
+    (Array.isArray(rs.excludedPaths) && rs.excludedPaths.length > 0) ||
+    (Array.isArray(rs.revokedPaths) && rs.revokedPaths.length > 0) ||
+    (Array.isArray(rs.revokedSnippetIds) && rs.revokedSnippetIds.length > 0) ||
+    (Array.isArray(rs.revokedSpans) && rs.revokedSpans.length > 0)
+  ) {
+    return true;
+  }
+  if (scopeCtx?.revokedIssueKeys && scopeCtx.revokedIssueKeys.size > 0) return true;
+  if (
+    scopeCtx?.contentsRevoked ||
+    scopeCtx?.issuesRevoked ||
+    scopeCtx?.ciChecksRevoked ||
+    scopeCtx?.ciStatusesRevoked ||
+    scopeCtx?.ciActionsRevoked
+  ) {
+    return true;
+  }
+  const partials = model?.metadata?.github?.privateBridge?.partialRevocations;
+  if (Array.isArray(partials) && partials.length > 0) return true;
+  const incomplete = model?.metadata?.github?.incompleteReasons;
+  if (Array.isArray(incomplete) && incomplete.some((r) => String(r).endsWith('_revoked'))) return true;
+  return false;
 }
 
 export function isSourcePermitted(source, scopeCtx) {
@@ -575,6 +602,7 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
   }
 
   const scopeCtx = createRevocationContext(model, safeReview, opts.revokedScope);
+  const activeRevocation = hasActiveRevocation(scopeCtx, model);
   const { changed: headChanged, oldSha, newSha, lgFresh } = detectHeadChange(model, safeReview);
 
   const files = Array.isArray(model?.files) ? model.files : [];
@@ -748,7 +776,8 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
           side: s.side || 'current',
           nodeId: s.nodeId || '',
           symbol: s.symbol || '',
-          checkName: s.checkName || c.name,
+          // Do not copy parent check name onto individual sources; prevents leaking revoked source names.
+          checkName: typeof s.checkName === 'string' ? s.checkName : '',
           sha: s.sha || String(model?.metadata?.headSha || '').slice(0, 8),
           detail: s.detail || '',
           displayRef: s.displayRef || '',
@@ -765,7 +794,8 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
           },
         ];
     candidates.push({
-      id: `test:${i}:${c.name}`,
+      // Opaque index-based ID so original check names never leak into id or canonicalKey.
+      id: `test:${i}`,
       priorityRank: failed ? 0 : 2,
       categoryRank: 1,
       epistemic: failed ? 'evidence' : 'missing_data',
@@ -773,7 +803,9 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
       sources: checkSources,
       buildView: (permitted, ctx) => {
         const primary = permitted[0];
-        const safeName = primary.checkName || c.name;
+        const safeName = ctx.sourceWasFiltered
+          ? primary.checkName || t(lang, 'overview.item.unnamedCheck')
+          : primary.checkName || c.name || t(lang, 'overview.item.unnamedCheck');
         const safeTitle = t(lang, failed ? 'overview.item.testFailedTitle' : 'overview.item.testPendingTitle', {
           name: safeName,
         });
@@ -792,7 +824,7 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
       if (cr?.state !== 'failed') continue;
       const name = cr.checkSuiteId ? `${cr.name} (suite #${cr.checkSuiteId})` : cr.name;
       candidates.push({
-        id: `gh-ci-cr:${cr.id ?? i}`,
+        id: `gh-ci-cr:${Number.isSafeInteger(cr.id) ? cr.id : sha256Hex16(String(cr.id ?? i))}`,
         priorityRank: 0,
         categoryRank: 1,
         epistemic: 'evidence',
@@ -819,7 +851,7 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
     for (const [i, st] of (ghCi.statuses || []).entries()) {
       if (st?.state !== 'failed') continue;
       candidates.push({
-        id: `gh-ci-st:${st.context || i}`,
+        id: `gh-ci-st:${sha256Hex16(String(st.context || i))}`,
         priorityRank: 0,
         categoryRank: 1,
         epistemic: 'evidence',
@@ -960,7 +992,7 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
       };
     };
     candidates.push({
-      id: `conflict:${entry.key}`,
+      id: `conflict:${sha256Hex16(String(entry.key || entry.id || ''))}`,
       priorityRank: 1,
       categoryRank: 2,
       epistemic: 'evidence',
@@ -1004,7 +1036,7 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
     const rowIdx = safeRows.indexOf(c.row);
     const reqId = c.row?.requirementId || 'REQ';
     candidates.push({
-      id: `case:${c.key}`,
+      id: `case:${sha256Hex16(String(c.key || ''))}`,
       priorityRank: isFail ? 0 : 2,
       categoryRank: isFail ? 2 : 5,
       epistemic: isFail ? 'evidence' : 'missing_data',
@@ -1042,7 +1074,8 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
   for (const r of failedRows) {
     const rowIdx = safeRows.indexOf(r);
     const nodeIds = Array.isArray(r.ids) ? r.ids.filter(Boolean) : [];
-    const rowSources = nodeIds.length > 0
+    const isUnlinked = nodeIds.length === 0;
+    const rowSources = !isUnlinked
       ? nodeIds.map((nid) => {
           const n = nodesById.get(nid);
           return {
@@ -1058,14 +1091,13 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
         })
       : [
           {
-            kind: 'review',
-            rowIndex: rowIdx,
-            rowKey: r.key,
-            displayRef: r.requirementId || r.text || r.key,
+            // No linked source to verify scope permissions: never expose free-text title, key, or note.
+            kind: 'review_unverified',
+            displayRef: t(lang, 'overview.source.reviewUnverified'),
           },
         ];
     candidates.push({
-      id: `review-fail:${r.key}`,
+      id: `review-fail:${sha256Hex16(String(r.key || rowIdx))}`,
       priorityRank: 0,
       categoryRank: 2,
       epistemic: 'evidence',
@@ -1073,7 +1105,13 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
       isHumanConfirmedBlocker: true,
       sources: rowSources,
       buildView: (permitted, ctx) => {
-        if (ctx.sourceWasFiltered) {
+        if (isUnlinked) {
+          return {
+            title: t(lang, 'overview.item.reviewerFailUnverifiedTitle'),
+            reason: t(lang, 'overview.item.reviewerFailUnverifiedReason'),
+          };
+        }
+        if (ctx.sourceWasFiltered || activeRevocation) {
           const safeLabel = formatSourceShortRef(permitted[0], lang);
           return {
             title: t(lang, 'overview.item.reviewerFailFilteredTitle', { label: safeLabel }),
@@ -1145,7 +1183,7 @@ export function buildRiskOverview(model, rows = [], review = {}, advice = null, 
         ];
 
     candidates.push({
-      id: `finding:${item.id}`,
+      id: `finding:${sha256Hex16(String(item.id || ''))}`,
       priorityRank: metaRank.priorityRank,
       categoryRank: metaRank.categoryRank,
       epistemic: metaRank.epistemic,

@@ -256,7 +256,7 @@ test('AC6 (real product data, no fixture strings): partial revoke dynamically re
     title: 'Real product partial revoke test',
     checks: [
       {
-        name: 'billing-unit',
+        name: 'suite-CANARY_CHECK_NAME_913',
         status: 'failed',
         detail: 'Check failed involving CANARY_FILE_PROD_802 in src/canary-vault.ts and src/pricing.ts',
         sources: [
@@ -272,7 +272,6 @@ test('AC6 (real product data, no fixture strings): partial revoke dynamically re
             path: 'src/pricing.ts',
             line: 1,
             symbol: 'calcPrice',
-            checkName: 'billing-unit',
           },
         ],
       },
@@ -334,11 +333,22 @@ test('AC6 (real product data, no fixture strings): partial revoke dynamically re
       text: 'Check calculateVaultFee CANARY_FILE_PROD_802',
       ids: [vaultNode.id],
     },
+    {
+      key: 'task:unlinked:CANARY_UNLINKED_TITLE_911',
+      kind: 'task',
+      requirementId: 'REQ-UNLINKED',
+      text: 'CANARY_UNLINKED_TITLE_911',
+      ids: [],
+    },
   ];
   const review = {
     results: {
       'row-multi': { status: 'fail', note: 'Mentions CANARY_FILE_PROD_802 in src/canary-vault.ts' },
       'row-vault-only': { status: 'fail', note: 'Only vault CANARY_FILE_PROD_802' },
+      'task:unlinked:CANARY_UNLINKED_TITLE_911': {
+        status: 'fail',
+        note: 'CANARY_UNLINKED_NOTE_912',
+      },
     },
     findings: {},
     viewed: [],
@@ -348,43 +358,65 @@ test('AC6 (real product data, no fixture strings): partial revoke dynamically re
 
   const adv = assess(model, rows, review, findings(model, { lang: 'en' }), { lang: 'en' });
   const ov = buildRiskOverview(model, rows, review, adv, { lang: 'en' });
+  const ovVi = buildRiskOverview(model, rows, review, adv, { lang: 'vi' });
 
   // 1. 2-source conflict downgraded from evidence P1 -> inference P2, rebuilt from PR #604 / src/pricing.ts only
-  const cfItem = ov.items.find((x) => x.id === 'conflict:cf-410-pr');
+  const cfItem = ov.items.find((x) => x.id.startsWith('conflict:'));
   assert.ok(cfItem, 'Conflict downgraded item must remain using permitted PR side');
   assert.equal(cfItem.epistemic, 'inference');
   assert.equal(cfItem.priorityRank, 2);
   assert.equal(cfItem.downgraded, true);
   assert.equal(cfItem.target?.path, 'src/pricing.ts');
 
-  // 2. Multi-source check rebuilt strictly from src/pricing.ts
-  const chkItem = ov.items.find((x) => x.id.startsWith('test:0:'));
+  // 2. Multi-source check rebuilt strictly from src/pricing.ts with neutral title (no original c.name leak)
+  const chkItem = ov.items.find((x) => x.id === 'test:0');
   assert.ok(chkItem, 'Multi-source check must remain via permitted src/pricing.ts');
   assert.equal(chkItem.target?.path, 'src/pricing.ts');
+  assert.equal(chkItem.target?.line, 1);
   assert.equal(chkItem.sourceWasFiltered, true);
+  assert.match(chkItem.title, /Check \(permitted source\)/);
+  assert.ok(ov.blockers.some((x) => x.id === 'test:0'), 'Multi-source check blocker must be preserved');
 
   // 3. Multi-source reviewer-failed row rebuilt strictly from permitted pricingNode
-  const rowMulti = ov.items.find((x) => x.id === 'review-fail:row-multi');
+  const rowMulti = ov.items.find((x) => x.id.startsWith('review-fail:') && x.target?.path === 'src/pricing.ts');
   assert.ok(rowMulti, 'Multi-source failed row must remain via permitted pricingNode');
   assert.equal(rowMulti.target?.path, 'src/pricing.ts');
   assert.equal(rowMulti.sourceWasFiltered, true);
 
   // 4. Single-source reviewer-failed row dropped & counted neutrally
-  assert.ok(!ov.items.some((x) => x.id === 'review-fail:row-vault-only'));
+  assert.equal(ov.items.filter((x) => x.id.startsWith('review-fail:')).length, 2, 'Expected multi-source + unlinked rows only');
   assert.ok(ov.neutralRevokedBlockers >= 1);
 
-  // 5. ZERO canary leakage anywhere in overview JSON or rendered HTML
-  const json = JSON.stringify(ov);
-  const html = renderRiskOverview(ov, { filter: 'all', lang: 'en' });
+  // 5. Unlinked reviewer-fail row stays P0 blocker with neutral text, manual review untouched
+  const unlinkedRow = ov.blockers.find((x) => x.id.startsWith('review-fail:') && !x.target);
+  assert.ok(unlinkedRow, 'Unlinked reviewer-fail blocker must remain in blockers');
+  assert.equal(unlinkedRow.epistemic, 'evidence');
+  assert.equal(unlinkedRow.priorityRank, 0);
+  assert.match(unlinkedRow.title, /unlinked item/i);
+  assert.equal(review.results['task:unlinked:CANARY_UNLINKED_TITLE_911'].status, 'fail');
+  assert.equal(review.results['task:unlinked:CANARY_UNLINKED_TITLE_911'].note, 'CANARY_UNLINKED_NOTE_912');
+
+  // 6. ZERO canary leakage anywhere in overview JSON or rendered HTML (EN & VI)
+  const jsonEn = JSON.stringify(ov);
+  const htmlEn = renderRiskOverview(ov, { filter: 'all', lang: 'en' });
+  const jsonVi = JSON.stringify(ovVi);
+  const htmlVi = renderRiskOverview(ovVi, { filter: 'all', lang: 'vi' });
+  const chkVi = ovVi.items.find((x) => x.id === 'test:0');
+  assert.match(chkVi.title, /Kiểm thử \(nguồn còn quyền\)/);
   for (const canary of [
     'CANARY_ISSUE_PROD_901',
     'CANARY_FILE_PROD_802',
+    'CANARY_CHECK_NAME_913',
+    'CANARY_UNLINKED_TITLE_911',
+    'CANARY_UNLINKED_NOTE_912',
     'src/canary-vault.ts',
     'calculateVaultFee',
     'Issue #410',
   ]) {
-    assert.ok(!json.includes(canary), `Canary leaked in overview JSON: ${canary}`);
-    assert.ok(!html.includes(canary), `Canary leaked in overview HTML: ${canary}`);
+    assert.ok(!jsonEn.includes(canary), `Canary leaked in EN overview JSON: ${canary}`);
+    assert.ok(!htmlEn.includes(canary), `Canary leaked in EN overview HTML: ${canary}`);
+    assert.ok(!jsonVi.includes(canary), `Canary leaked in VI overview JSON: ${canary}`);
+    assert.ok(!htmlVi.includes(canary), `Canary leaked in VI overview HTML: ${canary}`);
   }
 });
 
@@ -510,6 +542,9 @@ test('AC7: regression across Public PR (mock), Local Git (standalone temp repo),
   });
   assert.equal(ovPartial.fullRevoked, false);
   assert.ok(ovPartial.items.some((x) => x.id === 'access:private-permissions'));
+  assert.ok(ovPartial.blockers.some((x) => x.id.startsWith('review-fail:')), 'Unlinked blocker must stay recorded after partial revoke');
+  assert.ok(!JSON.stringify(ovPartial).includes('CANARY_PRIV_NOTE_503'), 'Unlinked note canary must not leak in partial revoke JSON');
+  assert.ok(!renderRiskOverview(ovPartial, { filter: 'all', lang: 'en' }).includes('CANARY_PRIV_NOTE_503'), 'Unlinked note canary must not leak in partial revoke HTML');
 
   applyPrivateFullScrub(privModel, privReview, { kind: 'lease_expired', reason: 'auth_lease_expired' });
   const ovFull = buildRiskOverview(privModel, [{ key: 'r-1', kind: 'task', requirementId: 'REQ-1', text: 'x', ids: [] }], privReview, null, {

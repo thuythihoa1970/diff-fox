@@ -153,6 +153,7 @@ const privReview = {
 };
 applyPrivatePartialRevocation(privModel, privReview, { issueKeys: ['88'], ciChecks: true });
 const ovPrivPartial = buildRiskOverview(privModel, [{ key: 'r-1', kind: 'task', requirementId: 'R1', text: 'x', ids: [] }], privReview, null, { lang: 'en' });
+assert.ok(!JSON.stringify(ovPrivPartial).includes('CANARY_NOTE'));
 applyPrivateFullScrub(privModel, privReview, { kind: 'lease_expired', reason: 'auth_lease_expired' });
 const ovPrivFull = buildRiskOverview(privModel, [{ key: 'r-1', kind: 'task', requirementId: 'R1', text: 'x', ids: [] }], privReview, null, { lang: 'en' });
 const fullHtml = renderRiskOverview(ovPrivFull, { filter: 'all', lang: 'en' });
