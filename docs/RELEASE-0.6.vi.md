@@ -93,29 +93,50 @@
 ## 5. Đo thao tác UI vs `v0.5.0` (`7432aead`) & Thời gian (AC7–AC8)
 
 ### 5.1. Quy ước đếm thao tác
-- **Tách riêng bước thiết lập (ngoài app)** như `npm ci`, `npm run build`, dán mã ghép nối 1 lần khỏi **thao tác trong app sau khi kết nối**.
-- Mỗi lần bấm nút/hàng/liên kết điều hướng tính `1` thao tác.
+- **`1` thao tác** = `1` lần click nút/tab/hàng/liên kết điều hướng, `1` lần chọn tệp (`file input`), hoặc `1` lần nhập/chọn trường dữ liệu bắt buộc.
+- **Tách riêng bước thiết lập & kết nối 1 lần/phiên** (`npm ci`, khởi chạy server, bấm `lg-connect` hoặc dán mã ghép nối `ghpriv-pair`) khỏi **thao tác trong app sau khi kết nối**.
+- **Cùng đầu vào, cùng mốc đầu/cuối cho cả `v0.5.0` (`7432aead`) và `v0.6` (`a684969f`):** cả hai phiên bản đều chạy bằng `node bin/serve.mjs` trên `127.0.0.1` và đo trực tiếp bằng **Google Chrome headless CDP** (không dùng số tham chiếu từ tài liệu đặc tả). Các luồng chỉ có ở `v0.6` được tách riêng ở **Bảng 5.2b** (không so sánh 1-1 với `v0.5.0`).
 
-### 5.2. Kết quả đo trực tiếp bằng Google Chrome headless CDP (AC7)
+### 5.2a. Đối chiếu các luồng chung `v0.5.0` (`7432aead`) vs `v0.6` (`a684969f`) — đo CDP cùng đầu vào
 
-| Kịch bản | Mục tiêu | `v0.5.0` (`7432aead`, tham chiếu `docs/v0.6/ux-spec.vi.md`) | `v0.6` (`a684969f`, đo CDP thật) | Đích kiểm chứng |
+| Kịch bản (cùng đầu vào & mốc đầu/cuối) | Mục tiêu | `v0.5.0` (`7432aead`, đo CDP) | `v0.6` (`a684969f`, đo CDP) | Ghi chú so sánh |
 | --- | --- | --- | --- | --- |
-| Start → Mở bản mẫu vào review | `≤ 3` thao tác | Mở *Mở PR* → dán/chọn thư mục/nạp JSON → phân tích (≥3–4) | **`1` thao tác** (`[data-action="start-sample"]`) | `127.0.0.1` & `release/DiffFox.html` |
-| Cảnh báo verdict → dòng code tô sáng | `≤ 2` thao tác | *Xem đề xuất* → *Xem mã* (`2`) | **`2` thao tác** | `127.0.0.1` & `release/DiffFox.html` |
-| Hàng luồng tác động → mã nguồn | `≤ 2` thao tác | `1` thao tác | **`1` thao tác** | `127.0.0.1` & `release/DiffFox.html` |
-| Trích dẫn coding agent → `.line.cited` | `≤ 2` thao tác | Chưa có | **`1` thao tác** | `127.0.0.1` (`--agent-fake`) |
-| Local Git UI sau kết nối (repo standalone) | `≤ 3` thao tác | Chưa có bridge UI | Đã tải thành công (`lgReady: true, lgLoaded: true`) | `127.0.0.1` |
-| Private GitHub fixture pair → PR #101 | `≤ 3` thao tác | Chưa có bridge UI | Đã tải thành công (`privPaired: true, privLoaded: true`) | `127.0.0.1` |
-| Bố cục Desktop / Mobile / Grayscale | Không vỡ ngang | `1348/1348`, `375/375`, đọc rõ | **`1366/1366`, `375/375`, `grayscaleOk: true`** | `127.0.0.1` & `release/DiffFox.html` |
-| Yêu cầu mạng ngoài & lỗi runtime JS | `0` / `0` | `0` / `0` | **`externalRequestsCount: 0`, `pageErrors: []`** | `127.0.0.1` & `release/DiffFox.html` |
+| Tải trang → mở bản mẫu `web/sample.json` vào review | `≤ 3` thao tác | **`0`** *(mở thẳng màn review)* | **`1`** (`[data-action="start-sample"]`) | Khác thiết kế có chủ đích: v0.6 thêm màn Start DF-602 để chọn nguồn trước |
+| Tải trang → nạp JSON `portable()` của `web/sample.json` | `≤ 3` thao tác | **`4`** (*Mở PR* → tab `JSON` → chọn tệp → *Mở báo cáo*) | **`3`** (tab `JSON` → chọn tệp → *Mở báo cáo*) | **Giảm 1 thao tác**, đạt `≤ 3` |
+| Tải trang → dán mã `before`/`after` (1 đoạn TS giống nhau) | Tham chiếu | **`4`** (*Mở PR* mặc định tab dán → điền `before` → điền `after` → *Phân tích*) | **`4`** (tab `Paste` → điền `before` → điền `after` → *Analyze*) | Tương đương *(2 lần nhập mã bắt buộc)* |
+| Cảnh báo verdict → dòng mã trong inspector (`web/sample.json`) | `≤ 2` thao tác | **`2`** (`advice` → `inspect-advice`) | **`2`** (`advice` → `inspect-advice`) | Đạt `≤ 2` *(mục đầu tiên mở diff dòng `#side .line`; chưa tô `.line.cited` riêng ở mục đầu)* |
+| Hàng luồng tác động → mã nguồn inspector (`web/sample.json`) | `≤ 2` thao tác | **`1`** (`row`) | **`1`** (`row`) | Đạt `≤ 2` |
 
-*(Ghi chú kỹ thuật CDP: lượt chạy đầu dùng `document.dispatchEvent(Escape)` gây `TypeError: e.target.closest is not a function` tại `web/main.js:3843` do `e.target` là `document` thay vì phần tử DOM; khi dispatch chuẩn như trình duyệt trên `document.activeElement || document.body`, `pageErrors` là `[]`. Đề xuất nhỏ không chặn: thêm optional chaining `e.target?.closest?.(...)` ở lần bảo trì sau.)*
+### 5.2b. Các luồng mới chỉ có ở `v0.6` (`a684969f`) — không so sánh 1-1 với `v0.5.0`
+
+| Luồng mới (đo CDP trên `127.0.0.1`) | Mục tiêu | Bước kết nối / ghép mã (tách riêng) | Thao tác thực tế sau kết nối | Trạng thái |
+| --- | --- | --- | --- | --- |
+| Local Git (`DF-605`, repo standalone) | `≤ 3` thao tác | `1` click `lg-connect` | **`1` thao tác** (`start-analyze` với nhánh/scope mặc định; `2` nếu tính cả `lg-connect`; `+1` nếu đổi nhánh/scope) | **Đạt `≤ 3`** |
+| GitHub Private fixture (`DF-606`, PR `#101`) | `≤ 3` thao tác | `3` thao tác 1 lần/phiên (tab `github_private` + nhập pair code + `ghpriv-pair`) | **`2` thao tác** (nhập `101` + bấm *Load private PR*; **`3`** nếu chọn repo khác trong `3` repo của profile) | **Đạt `≤ 3`** |
+| Public GitHub PR (`DF-603`, chỉ đếm thao tác UI) | `≤ 3` thao tác | Không cần ghép mã | **`3` thao tác UI** (tab `github_pr` + dán URL + nút tải bật sẵn; fetch live bị chặn `ENOTFOUND` trong sandbox) | **Đạt về UI** *(chưa fetch mạng thật)* |
+| Coding Agent (`DF-607`, `--agent-fake`): trích dẫn → `.line.cited` | `≤ 2` thao tác | Mở modal → `agent-check` → preview → xác nhận → chạy | **`1` thao tác** (`[data-agent-jump]` → `.line.cited` đã tô sáng) | **Đạt `≤ 2`** |
+| Bố cục Desktop / Mobile / Grayscale & Mạng | Không vỡ ngang, `0` lỗi | — | **`1366/1366`**, **`375/375`**, `externalRequestsCount: 0`, `pageErrors: []` *(lần đo DF-608 trước cũng xác nhận `grayscaleOk: true`)* | **Đạt** |
+
+*(Ghi chú kỹ thuật CDP: lượt chạy đầu trước đó dùng `document.dispatchEvent(Escape)` gây `TypeError: e.target.closest is not a function` tại `web/main.js:3843` do `e.target` là `document` thay vì phần tử DOM; khi dispatch chuẩn như trình duyệt trên `document.activeElement || document.body`, `pageErrors` là `[]`. Đề xuất nhỏ không chặn: thêm optional chaining `e.target?.closest?.(...)` ở lần bảo trì sau.)*
 
 ### 5.3. Số đo thời gian & Trung thực dữ liệu (AC8)
 
-| Chỉ số | Mục tiêu | Kết quả đo / Trạng thái | Giới hạn & Ghi chú trung thực |
+Đo trên bản giải nén sạch `a684969f` (macOS arm64, Node `v22.9.0`, npm cache có sẵn — offline):
+
+| Bước thiết lập (cached offline) | Thời gian đo thực tế | Ghi chú |
+| --- | --- | --- |
+| `npm ci --offline --ignore-scripts --no-audit --no-fund` | **`0.777s`** (`777ms`) | Từ cây nguồn sạch chưa có `node_modules` |
+| `npm run sample` | **`0.858s`** (`858ms`) | Sinh `web/sample.json` |
+| `npm run build` | **`1.031s`** (`1031ms`) | Sinh `dist/*` & `THIRD_PARTY_NOTICES.txt` |
+| Khởi chạy `node bin/serve.mjs --agent-fake` → HTTP `200 OK` | **`0.372s`** (`372ms`) | Sẵn sàng phục vụ tại `127.0.0.1` |
+| Khởi chạy Chrome headless + mở màn Start (`start-sample` hiện rõ) | **`0.716s`** (`716ms`) | Nếu tab trình duyệt đã mở sẵn (*warm tab*): **`0.047s`** (`47ms`) |
+| Bấm `start-sample` → render đủ màn review (`advice` + `svg`) | **`0.051s`** (`51ms`) | Vào luồng review đầy đủ |
+| **Tổng thiết lập cached (gồm mở trình duyệt mới)** | **`3.805s`** (`3805ms`) | **Đạt `< 5 phút`** *(tab đã mở sẵn: **`3.135s`** / `3135ms`)* |
+
+| Chỉ số AC8 | Mục tiêu | Kết quả đo / Trạng thái | Giới hạn & Ghi chú trung thực |
 | --- | --- | --- | --- |
-| **Thiết lập cục bộ (offline cached)** | `< 5 phút` | **`~2.86 giây`** (`npm ci --offline --ignore-scripts`: `0.768s` + `npm run sample`: `0.969s` + `npm run build`: `1.118s`) | Chỉ đo với npm cache có sẵn trong sandbox macOS arm64. **Chưa đo** cài mới cold network trên máy reviewer sạch. |
+| **Thiết lập cục bộ (offline cached, đến khi mở được bản thử)** | `< 5 phút` | **`3.805s`** (cold browser) / **`3.135s`** (warm tab) | Chỉ đo với npm cache có sẵn trên macOS arm64. |
+| **Thiết lập cục bộ (cold network, máy sạch không npm cache)** | `< 5 phút` | **CHƯA ĐO** | Sandbox không có mạng ngoài; chưa đo tải package mới từ registry. |
 | **Hiểu tổng quan PR** | `1–3 phút` | **CHƯA ĐO (`n = 0`)** | Chưa có phiên thử nghiệm trên người dùng thật với đồng hồ. |
 | **Giảm thời gian mà không tăng bỏ sót lỗi nghiêm trọng** | `50–70%` | **CHƯA ĐO (`n = 0`)** | Không ngoại suy từ fixture hoặc bộ đếm thao tác tự động. |
 
@@ -142,7 +163,8 @@
 - `node scripts/demo-v06-e2e.mjs`: **Đạt** (5 chặng E2E liên thông DF-601–607, `crossPrivateBlock: hashes=4, blocked=private_content_blocked, spawns=0`).
 - `test/release-v06.test.mjs`: **6/6 đạt** (AC1–AC6) trên cả linked worktree, bản clone độc lập đầy đủ (kiểm tra thật `4ca8bffd..78ee9b87`, `1 file(s), 0 writes`), và bản clone độc lập shallow detached-HEAD (`shallow checkout inspected read-only (0 writes)`).
 - **Sửa lỗi CI run [`52453240168`](https://github.com/thuythihoa1970/diff-fox/actions/runs/52453240168) (trên `ef8f6f04`):** `inspectLocalRepo()` trả trường `refs` (không phải `branches`) và `validateRefName()` không nhận cú pháp `~` (`78ee9b8~1`). Đã sửa trong `test/release-v06.test.mjs` và `scripts/demo-v06-e2e.mjs` để kiểm tra `valid`, `unbornHead`, `headSha`, `Array.isArray(inspected.refs)` (và `refs.length >= 2` trên repo tạm), đồng thời giải mã `78ee9b8~1^{commit}` và `78ee9b8^{commit}` thành SHA đầy đủ trước khi gọi `loadLocalGitReview()`.
-- **Toàn bộ `npm test` (25 suite, Node `v22.9.0` macOS ngoài sandbox cho loopback `127.0.0.1`):** **`256/256` đạt (`0` lỗi, `0` skipped, `268.3s`)** — gồm 250 test nền sẵn có + 6 test mới `test/release-v06.test.mjs`. *(CI Node 20/22/24 trên Ubuntu cho HEAD mới của Draft PR #49 được gắn link trong mô tả PR.)*
+- **Toàn bộ `npm test` (25 suite, Node `v22.9.0` macOS ngoài sandbox cho loopback `127.0.0.1`):** **`256/256` đạt (`0` lỗi, `0` skipped, `268.3s`)** — gồm 250 test nền sẵn có + 6 test mới `test/release-v06.test.mjs`. *(CI Node 20/22/24 trên Ubuntu đã xanh tại [`52476575945`](https://github.com/thuythihoa1970/diff-fox/actions/runs/52476575945) cho `00fb6b33`; lượt CI mới nhất cho HEAD cập nhật AC7/AC8 được gắn link trong mô tả Draft PR #49.)*
+- **Cập nhật bằng chứng AC7/AC8 theo review `00fb6b33`:** đã đo lại bằng Chrome headless CDP cho các luồng chung `v0.5.0` (`7432aead`) vs `v0.6` (`a684969f`) cùng đầu vào/mốc đầu-cuối, bổ sung số thao tác sau kết nối cho Local Git (`1`, `2` nếu tính cả `lg-connect`), Private GitHub fixture (`2`, `3` nếu đổi repo) và thời gian thiết lập cached đầy đủ từ `npm ci` đến khi mở được bản thử (`3.805s` cold browser / `3.135s` warm tab). Cold network vẫn **chưa đo**; `n = 0` giữ nguyên **chưa đo**.
 - *(Ghi chú sandbox: khi chạy 24 suite nền bên trong sandbox chặn loopback `127.0.0.1`, đạt 231/250 và cả 19 ca lỗi đều do `EPERM`/`bridge_offline`/`network_error` tới `127.0.0.1`.)*
 
 ---
