@@ -1,7 +1,9 @@
-// Loopback isolation harness for DF-607 (AC31).
+// Standalone loopback isolation harness for DF-607 (AC31).
+// Kept completely separate from production src/agent.mjs real-send locking.
 // Uses a disposable HOME containing canary hook, MCP, CLAUDE.md, and settings.json,
 // a loopback recording HTTP server (fake key only), and a deny-all CONNECT proxy.
 // Verifies conditions (a)-(e) plus check/preview = 0 connections.
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import {
   chmodSync,
@@ -13,10 +15,19 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createAgentController, resolveClaudeBinary } from '../src/agent.mjs';
-import { AGENT_FIXTURE_ID, computeContextFingerprint } from '../src/agent-core.mjs';
+import {
+  buildAgentEnv,
+  buildClaudeArgv,
+  createAgentController,
+  resolveClaudeBinary,
+} from '../src/agent.mjs';
+import {
+  AGENT_FIXTURE_ID,
+  AGENT_SYSTEM_PROMPT,
+  computeContextFingerprint,
+} from '../src/agent-core.mjs';
 
 const SCRIPT_DIR = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -86,6 +97,60 @@ function listFilesRecursive(dir) {
   return results;
 }
 
+function runDirectClaudeLoopback({ executable, argv, env, stdinPayload, timeoutMs = 15_000 }) {
+  const tempDir = mkdtempSync(join(tmpdir(), 'difffox-harness-cwd-'));
+  return new Promise((resolveRun) => {
+    let settled = false;
+    let timedOut = false;
+    let child;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {}
+      resolveRun(res);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child?.kill('SIGTERM');
+      } catch {}
+      setTimeout(() => {
+        try {
+          child?.kill('SIGKILL');
+        } catch {}
+      }, 500).unref?.();
+    }, timeoutMs);
+    timer.unref?.();
+
+    try {
+      child = spawn(executable, argv, {
+        cwd: tempDir,
+        env,
+        shell: false,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      finish({ ok: false, errorCode: err?.code || 'spawn_error' });
+      return;
+    }
+    child.stdout?.on('data', () => {});
+    child.stderr?.on('data', () => {});
+    child.once('error', (err) => finish({ ok: false, errorCode: err?.code || 'spawn_error' }));
+    child.once('close', (code) => {
+      if (timedOut) finish({ ok: false, errorCode: 'agent_timeout' });
+      else if (code !== 0) finish({ ok: false, errorCode: 'agent_exit_error' });
+      else finish({ ok: true, errorCode: null });
+    });
+    try {
+      child.stdin?.write(stdinPayload, 'utf8');
+      child.stdin?.end();
+    } catch {}
+  });
+}
+
 export async function runLoopbackIsolationHarness({ mode = 'fake', claudeBinaryPath = null } = {}) {
   const disposableHome = mkdtempSync(join(tmpdir(), 'difffox-harness-home-'));
   const claudeDir = join(disposableHome, '.claude');
@@ -104,7 +169,10 @@ export async function runLoopbackIsolationHarness({ mode = 'fake', claudeBinaryP
   chmodSync(hookScript, 0o755);
 
   const mcpScript = join(mcpDir, 'canary-mcp.mjs');
-  writeFileSync(mcpScript, `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(mcpCanaryFile)}, 'ran');\n`);
+  writeFileSync(
+    mcpScript,
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(mcpCanaryFile)}, 'ran');\n`,
+  );
 
   writeFileSync(join(claudeDir, 'CLAUDE.md'), claudeMdCanary + '\n');
   writeFileSync(
@@ -144,6 +212,7 @@ export async function runLoopbackIsolationHarness({ mode = 'fake', claudeBinaryP
       liveHomeDir: disposableHome,
       timeoutMs: 10_000,
       killGraceMs: 500,
+      binaryResolver: resolvedClaude ? () => resolvedClaude : undefined,
       extraEnvForHarness: {
         HTTP_PROXY: denyProxy.url,
         HTTPS_PROXY: denyProxy.url,
@@ -170,57 +239,80 @@ export async function runLoopbackIsolationHarness({ mode = 'fake', claudeBinaryP
     const previewSpawns = previewRes.spawnStats.runSpawns;
 
     // Step 2: run against loopback recorder with fake key only (0 external network).
-    const runController = createAgentController({
-      mode: mode === 'fake' ? 'fake' : 'live_demo_once',
-      liveDemoOnce: mode === 'claude',
-      fakeAgentScenario: 'loopback_probe',
-      liveHomeDir: disposableHome,
-      allowedLiveHosts: ['127.0.0.1'],
-      timeoutMs: 15_000,
-      killGraceMs: 500,
-      binaryResolver: resolvedClaude ? () => resolvedClaude : undefined,
-      extraEnvForHarness: {
-        ANTHROPIC_BASE_URL: recorder.url,
-        ANTHROPIC_API_KEY: 'sk-ant-fake-loopback-harness-key-0000',
-        NO_PROXY: '127.0.0.1,localhost',
-        no_proxy: '127.0.0.1,localhost',
-      },
-    });
-    const runSession = runController.createSession();
-    const runPreview = runController.preview({
-      agentSessionId: runSession.agentSessionId,
-      sourceRef: { kind: 'fixture', fixtureId: AGENT_FIXTURE_ID },
-      selectedPaths: ['pricing.ts', 'coupon.ts'],
-      excludedPaths: [],
-      approvedContextIds: [],
-      presetQuestionId: 'q-rounding-regression',
-      locale: 'en',
-      agentId: 'claude',
-    });
-    const expectedFp = computeContextFingerprint({
-      sourceKind: 'fixture',
-      fixtureId: AGENT_FIXTURE_ID,
-      headRef: 'feat/checkout-coupon',
-      selectedPaths: ['pricing.ts', 'coupon.ts'],
-      excludedPaths: [],
-      approvedContextIds: [],
-      presetQuestionId: 'q-rounding-regression',
-      locale: 'en',
-      agentId: 'claude',
-    });
-
-    let runOutcome = null;
+    let runOk = false;
     let runErrorCode = null;
-    try {
-      runOutcome = await runController.run({
-        agentSessionId: runSession.agentSessionId,
-        confirmToken: runPreview.confirmToken,
-        runId: 'harness-run-1',
-        expectedContextFingerprint: expectedFp,
-        expectedContextEpoch: runPreview.contextEpoch,
+    if (mode === 'fake') {
+      const runController = createAgentController({
+        mode: 'fake',
+        fakeAgentScenario: 'loopback_probe',
+        liveHomeDir: disposableHome,
+        timeoutMs: 15_000,
+        killGraceMs: 500,
+        extraEnvForHarness: {
+          ANTHROPIC_BASE_URL: recorder.url,
+          ANTHROPIC_API_KEY: 'sk-ant-fake-loopback-harness-key-0000',
+          NO_PROXY: '127.0.0.1,localhost',
+          no_proxy: '127.0.0.1,localhost',
+        },
       });
-    } catch (err) {
-      runErrorCode = err?.code || 'unknown';
+      const runSession = runController.createSession();
+      const runPreview = runController.preview({
+        agentSessionId: runSession.agentSessionId,
+        sourceRef: { kind: 'fixture', fixtureId: AGENT_FIXTURE_ID },
+        selectedPaths: ['pricing.ts', 'coupon.ts'],
+        excludedPaths: [],
+        approvedContextIds: [],
+        presetQuestionId: 'q-rounding-regression',
+        locale: 'en',
+        agentId: 'claude',
+      });
+      const expectedFp = computeContextFingerprint({
+        sourceKind: 'fixture',
+        fixtureId: AGENT_FIXTURE_ID,
+        headRef: 'feat/checkout-coupon',
+        selectedPaths: ['pricing.ts', 'coupon.ts'],
+        excludedPaths: [],
+        approvedContextIds: [],
+        presetQuestionId: 'q-rounding-regression',
+        locale: 'en',
+        agentId: 'claude',
+      });
+      try {
+        const out = await runController.run({
+          agentSessionId: runSession.agentSessionId,
+          confirmToken: runPreview.confirmToken,
+          runId: 'harness-run-1',
+          expectedContextFingerprint: expectedFp,
+          expectedContextEpoch: runPreview.contextEpoch,
+        });
+        runOk = Boolean(out?.ok);
+      } catch (err) {
+        runErrorCode = err?.code || 'unknown';
+      }
+    } else {
+      // Standalone direct spawn for claude probe ONLY inside harness (never via src/agent.mjs).
+      const directEnv = buildAgentEnv({
+        env: process.env,
+        tmpDir: tmpdir(),
+        homeDir: disposableHome,
+        extraAllowed: {
+          ANTHROPIC_BASE_URL: recorder.url,
+          ANTHROPIC_API_KEY: 'sk-ant-fake-loopback-harness-key-0000',
+          HTTP_PROXY: denyProxy.url,
+          HTTPS_PROXY: denyProxy.url,
+          NO_PROXY: '127.0.0.1,localhost',
+          no_proxy: '127.0.0.1,localhost',
+        },
+      });
+      const directRes = await runDirectClaudeLoopback({
+        executable: resolvedClaude.executable,
+        argv: buildClaudeArgv(AGENT_SYSTEM_PROMPT),
+        env: directEnv,
+        stdinPayload: previewRes.stdinPayload,
+        timeoutMs: 15_000,
+      });
+      runOk = directRes.ok;
+      runErrorCode = directRes.errorCode;
     }
 
     const afterFiles = listFilesRecursive(disposableHome);
@@ -264,7 +356,7 @@ export async function runLoopbackIsolationHarness({ mode = 'fake', claudeBinaryP
       deniedConnectHosts: denyProxy.connectHosts,
       deniedHttpHosts: denyProxy.httpHosts,
       newHomeFilesCount: newFiles.length,
-      runOk: Boolean(runOutcome?.ok),
+      runOk,
       runErrorCode,
       conditions,
     };

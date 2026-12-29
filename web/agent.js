@@ -8,9 +8,6 @@ function statusBadgeHtml(snap, lang) {
   if (mode === 'fake') {
     return `<span class="agent-pill is-sim">${ico('FlaskConical', 14)} ${h(t(lang, 'agent.modeFake'))}</span>`;
   }
-  if (mode === 'live_demo_once') {
-    return `<span class="agent-pill is-warn">${ico('TriangleAlert', 14)} ${h(t(lang, 'agent.modeLiveOnce'))}</span>`;
-  }
   return `<span class="agent-pill is-locked">${ico('ShieldOff', 14)} ${h(t(lang, 'agent.modeLiveLocked'))}</span>`;
 }
 
@@ -47,7 +44,7 @@ export function renderAgentBodyHtml(snap, lang) {
     ? `<div class="agent-alert is-locked" role="alert">${ico('ShieldOff', 16)} ${h(L('agent.privateBlocked'))}</div>`
     : !isFixture
       ? `<div class="agent-alert is-warn" role="status">${ico('Info', 16)} ${h(L('agent.unsupportedSource'))}</div>`
-      : mode !== 'fake' && mode !== 'live_demo_once'
+      : mode !== 'fake'
         ? `<div class="agent-alert is-locked" role="status">${ico('ShieldOff', 16)} ${h(L('agent.destUnverified'))}</div>`
         : '';
 

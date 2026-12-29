@@ -20,7 +20,6 @@ const { values } = parseArgs({
     'github-fixture': { type: 'boolean' },
     'github-live-confirm': { type: 'boolean' },
     'agent-fake': { type: 'boolean' },
-    'agent-live-demo-once': { type: 'boolean' },
   },
 });
 
@@ -76,11 +75,7 @@ if (process.env.DIFFFOX_GITHUB_TOKEN && !liveConfirm) {
   );
 }
 
-const agentConfig = values['agent-fake']
-  ? { mode: 'fake' }
-  : values['agent-live-demo-once']
-    ? { mode: 'live_demo_once', liveDemoOnce: true }
-    : { mode: 'live_locked' };
+const agentConfig = values['agent-fake'] ? { mode: 'fake' } : { mode: 'live_locked' };
 
 const repos = values.repo || [];
 const srv = server({ allowedOrigin, pair, repos, githubPrivate, agent: agentConfig });

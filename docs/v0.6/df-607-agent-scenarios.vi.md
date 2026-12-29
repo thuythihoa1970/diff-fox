@@ -10,6 +10,12 @@
 
 ## 1. Luồng chính (Happy Path · Offline simulation · Fixture `sample-v06`)
 
+![Xem trước stdin và xác nhận từng lần](screenshots/19-agent-preview-confirm.png)
+
+![Kết quả agent kèm nhãn trích dẫn và khối Chưa có nguồn](screenshots/20-agent-result-citations.png)
+
+![Nhảy 1 chạm từ trích dẫn tới đúng dòng code tô sáng](screenshots/21-agent-citation-to-code.png)
+
 ```text
 +-----------------------------------------------------------------------+
 | Local Coding Agent Trial (DF-607)                                [X]  |
@@ -90,6 +96,9 @@
 ## 3. Luồng lỗi & trạng thái khóa gửi thật (AC5, AC7, AC8, AC26–AC27)
 
 ### 3a. Khóa gửi thật mặc định / đích chưa xác minh
+
+![Trạng thái khóa gửi thật và giữ nguyên review thủ công](screenshots/18-agent-locked.png)
+
 ```text
 +-----------------------------------------------------------------------+
 | [!] Offline simulation (fake agent) - real agent sends locked         |
@@ -98,8 +107,8 @@
 | [ Preview packet (0 spawn) ]                        [ Run once (off) ]|
 +-----------------------------------------------------------------------+
 ```
-- API `/api/agent/run` ở chế độ mặc định trả `403 real_agent_disabled` (**0 spawn**).
-- Ngoại lệ `--agent-live-demo-once` (chỉ khi chủ sở hữu chủ động bật): xác minh tức thời cấu hình (`HOME`/hook/MCP/`CLAUDE.md`/binary/version/argv/env), ép proxy `CONNECT` allowlist loopback, trần cứng `maxLiveRuns = 1` (`403 live_demo_quota_exhausted` ở lượt 2, `403 live_config_drifted` khi drift).
+- Đường gửi `claude` thật **đã được gỡ hoàn toàn khỏi PR/runtime sản phẩm** (`bin/serve.mjs` chỉ có cờ `--agent-fake`; `src/agent.mjs` chỉ tồn tại hai chế độ `'fake'` và `'live_locked'`, mọi giá trị khác đều khóa cứng `403 real_agent_disabled`, **0 spawn**).
+- Kiểm chứng cô lập đối với binary `claude` thật chỉ nằm ở harness độc lập `scripts/agent-isolation-harness.mjs` (dùng `HOME` dùng một lần chứa canary, khóa giả và server loopback).
 
 ### 3b. Lỗi tiến trình & đổi ngữ cảnh
 | Tình huống | Phản hồi / Trạng thái UI | Hành vi an toàn |
@@ -117,11 +126,13 @@
 
 ## 4. Bảng chỉ số đo & phần chưa đo (AC21–AC23)
 
-| Tiêu chí | Ngưỡng mục tiêu | Trạng thái đo | Ghi chú trung thực |
+| Tiêu chí | Ngưỡng mục tiêu | Kết quả đo / Trạng thái | Ghi chú trung thực |
 | --- | --- | --- | --- |
-| Thiết lập (offline fake mode) | `< 5 phút` | Đạt (tự động cục bộ) | Chỉ cần `npm ci && npm run build && npm start -- --agent-fake` |
-| Bắt đầu review sau kết nối (mở sample → mở agent → preview) | `≤ 3 thao tác` | **Đo bằng kịch bản** | `1` mở sample + `1` mở Coding Agent + `1` Preview = `3` thao tác |
-| Từ trích dẫn đã khớp → dòng code tô sáng | `≤ 2 thao tác` | **Đo bằng kịch bản** | Bấm `View code` = `1` thao tác (≤ `2`) |
+| Thiết lập (offline fake mode) | `< 5 phút` | **Chưa đo thời gian thực** (chỉ có lệnh cục bộ) | `npm ci && npm run build && npm start -- --agent-fake`; chưa đo trên máy reviewer mới |
+| Bắt đầu review sau kết nối (mở sample → Coding Agent → Preview) | `≤ 3 thao tác` | **Đạt — `3` thao tác** | Đo trực tiếp trên Google Chrome headless (`dist/index.html`) **và** walkthrough DOM tự động trong `test/agent.test.mjs` (`1` mở sample + `1` mở Coding Agent + `1` Preview) |
+| Từ trích dẫn đã khớp → dòng code tô sáng | `≤ 2 thao tác` | **Đạt — `1` thao tác** | Đo trực tiếp trên Chrome headless: bấm `View code` tại `pricing.ts:3 (old)` hiển thị ngay `.line.cited` (`return roundMoney(subtotal + tax);`); test DOM tự động kiểm `1` click |
 | Hiểu tổng quan | `1–3 phút` | **Chưa đo** | Cần reviewer người thật trên đồng hồ |
 | Giảm thời gian mà không tăng bỏ sót nghiêm trọng | `50–70%` | **Chưa đo** | Không ngoại suy từ fixture `sample/` |
-| Chạy thật OAuth + `HOME` thật | Phê duyệt riêng D2 | **Đã khóa cứng mặc định** | Chỉ kiểm chứng bằng `fake-agent` + harness loopback |
+| Chạy thật OAuth + `HOME` thật | Không có trong PR này | **Đã gỡ đường gửi thật** | Khóa cứng `403 real_agent_disabled`, 0 spawn |
+
+**Ghi nhận thực tế `scripts/agent-isolation-harness.mjs --mode=claude` (trong sandbox, khóa giả, `127.0.0.1`):** `version: 2.1.304`, `versionCheckConnections: 0`, `previewSpawns: 0`, `a_hooksAndMcpBlocked: true`, nhưng `newHomeFilesCount: 3` (`d_noSessionFilesWritten: false`) và `runErrorCode: agent_timeout`. Vì vậy đường gửi thật được gỡ khỏi PR này và giữ khóa cứng hoàn toàn.

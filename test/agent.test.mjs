@@ -1,9 +1,7 @@
 // Comprehensive offline test suite for DF-607 local coding agent trial (PLAN v4).
 // Covers AC25a, AC25b, AC26, AC27, AC28, AC29, AC30, AC31. Zero external network, zero real AI calls.
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
@@ -19,7 +17,6 @@ import {
   buildAgentEnv,
   buildClaudeArgv,
   createAgentController,
-  createLoopbackAllowlistProxy,
 } from '../src/agent.mjs';
 import { createDefaultPrivateFixtureState } from '../fixtures/github-private.mjs';
 import { DICTS, t } from '../src/i18n.mjs';
@@ -27,7 +24,8 @@ import { checklist, markdown } from '../src/review.mjs';
 import { server } from '../src/server.mjs';
 import { FORBIDDEN_AI_EXPORT_KEYS, FORBIDDEN_SESSION_KEYS, portable } from '../src/session.mjs';
 import { createAgentUiController } from '../web/agent-client.js';
-import { renderAgentActionsHtml, renderAgentBodyHtml } from '../web/agent.js';
+import { openAgentModal, renderAgentActionsHtml, renderAgentBodyHtml } from '../web/agent.js';
+import { createStartFlowController } from '../web/start-state.js';
 import { runLoopbackIsolationHarness } from '../scripts/agent-isolation-harness.mjs';
 
 async function startTestServer(opts = {}) {
@@ -332,111 +330,49 @@ test('AC25b: API server 0-spawn matrix (non-fixture fields, context change, toke
   }
 });
 
-test('AC25b (AC5): default live_locked returns 403 real_agent_disabled; live_demo_once enforces drift lock, proxy block, and 1-run quota', async () => {
-  // Default live_locked
-  const locked = createAgentController({ mode: 'live_locked' });
-  const s1 = locked.createSession();
-  const p1 = locked.preview(defaultPreviewPayload(s1.agentSessionId));
-  await assert.rejects(
-    () =>
-      locked.run({
-        agentSessionId: s1.agentSessionId,
-        confirmToken: p1.confirmToken,
-        runId: 'live-locked-1',
-        expectedContextFingerprint: p1.contextFingerprint,
-        expectedContextEpoch: p1.contextEpoch,
-      }),
-    (err) => err instanceof AgentError && err.status === 403 && err.code === 'real_agent_disabled',
-  );
-  assert.equal(locked.getSpawnStats().totalSpawns, 0);
+test('AC25b (AC5): real-send path is removed and always hard-locked (403 real_agent_disabled, 0 spawn)', async () => {
+  // Default and any live/unknown mode options must all stay hard-locked.
+  for (const opts of [
+    { mode: 'live_locked' },
+    { mode: 'live' },
+    { mode: 'live_demo_once', liveDemoOnce: true },
+    {},
+  ]) {
+    const locked = createAgentController(opts);
+    assert.equal(locked.getMode(), 'live_locked');
+    assert.equal(locked.getLockReason(), 'real_agent_disabled');
+    const s1 = locked.createSession();
+    const st = await locked.status({ agentSessionId: s1.agentSessionId, checkBinary: false });
+    assert.equal(st.mode, 'live_locked');
+    assert.equal(st.destinationVerification, 'unverified');
+    assert.equal(st.canRunReal, false);
+    assert.equal(st.canRun, false);
 
-  // live_demo_once drift detection
-  const driftHome = mkdtempSync(join(tmpdir(), 'difffox-drift-home-'));
-  const fakeBin = join(driftHome, 'claude-stub.sh');
-  writeFileSync(fakeBin, '#!/bin/sh\necho "2.1.304"\n');
-  chmodSync(fakeBin, 0o755);
-  try {
-    const demoDrift = createAgentController({
-      mode: 'live_demo_once',
-      liveDemoOnce: true,
-      liveHomeDir: driftHome,
-      binaryResolver: () => ({ executable: fakeBin, binaryRealpathHash: 'sha256:stub' }),
-    });
-    const sd = demoDrift.createSession();
-    const pd = demoDrift.preview(defaultPreviewPayload(sd.agentSessionId));
-    // Mutate HOME config after preview -> must lock with live_config_drifted (0 spawn).
-    writeFileSync(join(driftHome, '.claude.json'), '{"drifted":true}\n');
+    const p1 = locked.preview(defaultPreviewPayload(s1.agentSessionId));
+    assert.equal(p1.canRunReal, false);
+    assert.equal(p1.canRun, false);
     await assert.rejects(
       () =>
-        demoDrift.run({
-          agentSessionId: sd.agentSessionId,
-          confirmToken: pd.confirmToken,
-          runId: 'drift-1',
-          expectedContextFingerprint: pd.contextFingerprint,
-          expectedContextEpoch: pd.contextEpoch,
+        locked.run({
+          agentSessionId: s1.agentSessionId,
+          confirmToken: p1.confirmToken,
+          runId: 'live-locked-1',
+          expectedContextFingerprint: p1.contextFingerprint,
+          expectedContextEpoch: p1.contextEpoch,
         }),
-      (err) => err instanceof AgentError && err.status === 403 && err.code === 'live_config_drifted',
+      (err) => err instanceof AgentError && err.status === 403 && err.code === 'real_agent_disabled',
     );
-    assert.equal(demoDrift.getSpawnStats().runSpawns, 0);
-
-    // live_demo_once single-run quota exhaustion
-    const demoOnce = createAgentController({
-      mode: 'live_demo_once',
-      liveDemoOnce: true,
-      liveHomeDir: driftHome,
-      binaryResolver: () => ({ executable: fakeBin, binaryRealpathHash: 'sha256:stub' }),
-      timeoutMs: 2_000,
-    });
-    const so = demoOnce.createSession();
-    const po1 = demoOnce.preview(defaultPreviewPayload(so.agentSessionId));
-    await demoOnce
-      .run({
-        agentSessionId: so.agentSessionId,
-        confirmToken: po1.confirmToken,
-        runId: 'once-1',
-        expectedContextFingerprint: po1.contextFingerprint,
-        expectedContextEpoch: po1.contextEpoch,
-      })
-      .catch(() => {});
-    assert.equal(demoOnce.getLiveRunsUsed(), 1);
-    const po2 = demoOnce.preview(defaultPreviewPayload(so.agentSessionId));
-    await assert.rejects(
-      () =>
-        demoOnce.run({
-          agentSessionId: so.agentSessionId,
-          confirmToken: po2.confirmToken,
-          runId: 'once-2',
-          expectedContextFingerprint: po2.contextFingerprint,
-          expectedContextEpoch: po2.contextEpoch,
-        }),
-      (err) => err instanceof AgentError && err.status === 403 && err.code === 'live_demo_quota_exhausted',
-    );
-  } finally {
-    rmSync(driftHome, { recursive: true, force: true });
+    assert.equal(locked.getSpawnStats().totalSpawns, 0);
   }
 
-  // Loopback CONNECT allowlist proxy blocks disallowed host with 403 and triggers violation callback.
-  const violations = [];
-  const proxy = await createLoopbackAllowlistProxy({
-    allowHosts: ['allowed.invalid'],
-    onViolation: (v) => violations.push(v),
-  });
-  try {
-    const net = await import('node:net');
-    const resp = await new Promise((resolve) => {
-      const sock = net.connect(proxy.port, '127.0.0.1', () => {
-        sock.write('CONNECT evil.invalid:443 HTTP/1.1\r\nHost: evil.invalid:443\r\n\r\n');
-      });
-      let out = '';
-      sock.on('data', (c) => (out += c.toString()));
-      sock.on('close', () => resolve(out));
-    });
-    assert.match(resp, /403 Forbidden/);
-    assert.deepEqual(proxy.blockedHosts, ['evil.invalid']);
-    assert.equal(violations.length, 1);
-  } finally {
-    await proxy.close();
-  }
+  // CLI must not expose any real-send flag.
+  const serveSrc = readFileSync('bin/serve.mjs', 'utf8');
+  assert.equal(serveSrc.includes('agent-live-demo-once'), false);
+  assert.equal(serveSrc.includes('live_demo_once'), false);
+  const agentSrc = readFileSync('src/agent.mjs', 'utf8');
+  assert.equal(agentSrc.includes('live_demo_once'), false);
+  assert.equal(agentSrc.includes('createLoopbackAllowlistProxy'), false);
+  assert.equal(agentSrc.includes('verified_live'), false);
 });
 
 // AC2 + AC3 + AC26: Fixed argv, strict env allowlist, process error/timeout/SIGKILL/oversize handling.
@@ -513,16 +449,16 @@ test('AC26: fixed argv, env allowlist canary strip, error/invalid JSON/timeout/S
     (err) => err.code === 'agent_timeout' && err.details?.forcedSigkill === true,
   );
 
-  // Missing binary returns agent_not_found cleanly.
+  // Missing binary returns agent_not_found cleanly (even while real sends stay locked).
   const missing = createAgentController({
-    mode: 'live_demo_once',
-    liveDemoOnce: true,
+    mode: 'live_locked',
     binaryResolver: () => null,
   });
   const ms = missing.createSession();
   const mst = await missing.status({ agentSessionId: ms.agentSessionId, checkBinary: true });
   assert.equal(mst.available, false);
   assert.equal(mst.errorCode, 'agent_not_found');
+  assert.equal(mst.canRunReal, false);
 });
 
 // AC27: Cancel mid-run + cross-tab cancel rejection + context change discards late output.
@@ -848,60 +784,199 @@ test('AC4/AC25b: real DF-606 /pair + /load blocks agent across alive, expired, a
   }
 });
 
-// Explicit AC22 / AC30 deterministic action-count verification.
-test('AC22/AC30: deterministic action counts (<=3 start after connect, <=2 citation to code)', () => {
-  const startActions = ['open_sample', 'open_coding_agent', 'preview_packet'];
-  assert.ok(startActions.length <= 3, `expected <=3 start actions, got ${startActions.length}`);
+// Interactive DOM walkthrough against live loopback server (AC22 / AC30).
+test('AC22/AC30: live UI walkthrough measures <=3 actions to start/preview and 1 action from citation to code', async () => {
+  const sampleModel = JSON.parse(readFileSync('web/sample.json', 'utf8'));
+  const { baseUrl, close } = await startTestServer({
+    agent: { mode: 'fake', fakeAgentScenario: 'normal' },
+  });
+  const prevDoc = globalThis.document;
+  let runCalls = 0;
 
-  const verifiedSnap = {
-    sourceKind: 'fixture',
-    privateTainted: false,
-    selectedPaths: ['pricing.ts'],
-    excludedPaths: [],
-    approvedContextIds: [],
-    presetQuestionId: 'q-rounding-regression',
-    status: {
-      mode: 'fake',
-      version: '2.1.304',
-      expectedVersion: '2.1.304',
-      fixture: { paths: ['pricing.ts'], contexts: [] },
-    },
-    previewData: null,
-    lastResult: {
-      stale: false,
-      cancelled: false,
-      verified: {
-        ok: true,
-        claims: [
-          {
-            text: 'Removed roundMoney()',
-            status: 'verified',
-            citations: [
-              {
-                path: 'pricing.ts',
-                side: 'current',
-                line: 6,
-                quote: 'return net + tax;',
-                status: 'verified',
-              },
-            ],
-          },
-        ],
-        unsourced: [],
-        stats: { citationsVerified: 1, citationsTotal: 1, unsourcedCount: 0 },
-      },
-    },
-    confirmed: false,
-    checking: false,
-    previewing: false,
-    running: false,
-    canRunNow: false,
-    canUseDraft: true,
+  const parseAttrs = (raw) => {
+    const out = {};
+    for (const m of raw.matchAll(/([a-zA-Z0-9_-]+)="([^"]*)"/g)) {
+      const k = m[1];
+      out[k] = m[2].replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+    }
+    return out;
   };
-  const html = renderAgentBodyHtml(verifiedSnap, 'en');
-  assert.match(html, /data-agent-jump="pricing\.ts"/);
-  assert.match(html, /data-agent-side="current"/);
-  assert.match(html, /data-agent-line="6"/);
-  const citationToCodeActions = ['click_view_code'];
-  assert.ok(citationToCodeActions.length <= 2, `expected <=2 citation->code actions, got ${citationToCodeActions.length}`);
+  const attrsToDataset = (attrs) => {
+    const ds = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      if (!k.startsWith('data-')) continue;
+      const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      ds[camel] = v;
+    }
+    return ds;
+  };
+
+  let lastHtml = '';
+  const elements = new Map();
+  const dialog = {
+    open: true,
+    dataset: {},
+    classList: { add() {} },
+    onclick: null,
+    querySelectorAll(selector) {
+      const attrMatch = selector.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+      if (!attrMatch) return [];
+      const attrName = attrMatch[1];
+      const matches = [];
+      for (const m of lastHtml.matchAll(/<input\b([^>]*)>/g)) {
+        const attrs = parseAttrs(m[1]);
+        if (Object.hasOwn(attrs, attrName)) {
+          const key = `${attrName}=${attrs[attrName]}`;
+          if (!elements.has(key)) {
+            elements.set(key, {
+              checked: /\bchecked\b/.test(m[1]),
+              disabled: /\bdisabled\b/.test(m[1]),
+              dataset: attrsToDataset(attrs),
+              onchange: null,
+            });
+          }
+          matches.push(elements.get(key));
+        }
+      }
+      return matches;
+    },
+  };
+
+  globalThis.document = {
+    querySelector(sel) {
+      if (sel === '#dialog') return dialog;
+      if (sel === '#agent-confirm-run') {
+        if (!lastHtml.includes('id="agent-confirm-run"')) return null;
+        if (!elements.has('#agent-confirm-run')) {
+          elements.set('#agent-confirm-run', { checked: false, onchange: null });
+        }
+        return elements.get('#agent-confirm-run');
+      }
+      return null;
+    },
+  };
+
+  const waitTick = () => new Promise((r) => setTimeout(r, 25));
+  const clickButton = async (selectorAttr, selectorVal) => {
+    const re = new RegExp(`<button\\b([^>]*${selectorAttr}="${selectorVal}"[^>]*)>`);
+    const m = lastHtml.match(re);
+    assert.ok(m, `expected button ${selectorAttr}="${selectorVal}" in modal HTML`);
+    assert.equal(/\bdisabled\b/.test(m[1]), false, `button ${selectorAttr}="${selectorVal}" must be enabled`);
+    const dataset = attrsToDataset(parseAttrs(m[1]));
+    const target = {
+      dataset,
+      closest(sel) {
+        if (sel === '[data-agent-jump]' && dataset.agentJump) return target;
+        if (sel === '[data-action]' && dataset.action) return target;
+        return null;
+      },
+    };
+    await dialog.onclick?.({ target });
+  };
+
+  try {
+    const startFlow = createStartFlowController({ initialModel: sampleModel, lang: 'en' });
+    let startClicks = 0;
+    // Action 1: open sample review from start screen.
+    const loadTok = startFlow.beginLoad('sample', 'sample');
+    assert.equal(startFlow.commitLoadedSession(loadTok, sampleModel, null).committed, true);
+    startClicks += 1;
+
+    const controller = createAgentUiController({
+      baseUrl,
+      sameOrigin: true,
+      initialLocale: 'en',
+      initialSource: 'fixture',
+      fetcher: async (url, init) => {
+        if (String(url).endsWith('/api/agent/run')) runCalls += 1;
+        return globalThis.fetch(url, {
+          ...init,
+          headers: { Origin: baseUrl, ...(init?.headers || {}) },
+        });
+      },
+    });
+
+    const jumped = [];
+    const drafts = [];
+    const reviewNotes = [];
+    const modal = (_title, body, actions) => {
+      elements.clear();
+      lastHtml = body + '\n' + actions;
+    };
+
+    // Action 2: open Coding Agent modal.
+    startClicks += 1;
+    openAgentModal({
+      controller,
+      lang: 'en',
+      modal,
+      onJumpToCode: (payload) => jumped.push(payload),
+      onUseDraftNote: (draft) => drafts.push(draft),
+    });
+    await waitTick();
+
+    // Action 3: click Preview packet button inside the live modal.
+    startClicks += 1;
+    await clickButton('data-action', 'agent-preview');
+    assert.ok(startClicks <= 3, `expected <=3 actions to reach preview, got ${startClicks}`);
+    assert.match(lastHtml, /id="agent-stdin-preview"/);
+    assert.match(lastHtml, /id="agent-confirm-run"/);
+
+    // Tick confirm checkbox and click Run once.
+    const confirmBox = globalThis.document.querySelector('#agent-confirm-run');
+    confirmBox.checked = true;
+    confirmBox.onchange();
+    await clickButton('data-action', 'agent-run');
+    assert.equal(runCalls, 1);
+    assert.match(lastHtml, /Source matched/);
+    assert.match(lastHtml, /Unsourced \(Unverified\)/);
+
+    // Click actual [data-agent-jump] button -> 1 action to reach highlighted code (<=2).
+    const htmlBeforeJump = lastHtml;
+    let jumpClicks = 0;
+    await clickButton('data-agent-jump', 'pricing.ts');
+    jumpClicks += 1;
+    assert.ok(jumpClicks <= 2, `expected <=2 actions citation->code, got ${jumpClicks}`);
+    assert.equal(jumped.length, 1);
+    assert.equal(jumped[0].path, 'pricing.ts');
+    assert.ok(Number.isInteger(jumped[0].line) && jumped[0].line >= 1);
+    assert.ok(jumped[0].quote.length > 0);
+
+    // Re-open modal HTML & verify draft note button pre-fills without mutating review.notes.
+    openAgentModal({
+      controller,
+      lang: 'en',
+      modal,
+      onJumpToCode: (payload) => jumped.push(payload),
+      onUseDraftNote: (draft) => drafts.push(draft),
+    });
+    await waitTick();
+    assert.match(htmlBeforeJump, /data-action="agent-use-draft"/);
+    await clickButton('data-action', 'agent-use-draft');
+    assert.equal(drafts.length, 1);
+    assert.ok(drafts[0].startsWith(AGENT_DRAFT_PREFIX_EN));
+    assert.equal(reviewNotes.length, 0);
+
+    // Re-open modal, exclude coupon.ts -> synchronously marks [STALE], disables Run & Draft, 0 extra /run.
+    openAgentModal({
+      controller,
+      lang: 'en',
+      modal,
+      onJumpToCode: (payload) => jumped.push(payload),
+      onUseDraftNote: (draft) => drafts.push(draft),
+    });
+    await waitTick();
+    const excludeBoxes = dialog.querySelectorAll('[data-agent-exclude]');
+    const couponBox = excludeBoxes.find((el) => el.dataset.agentExclude === 'coupon.ts');
+    assert.ok(couponBox, 'expected coupon.ts exclude checkbox');
+    couponBox.checked = true;
+    couponBox.onchange();
+    assert.match(lastHtml, /\[STALE\]/);
+    assert.match(lastHtml, /<button[^>]*data-action="agent-run"[^>]*disabled/);
+    assert.match(lastHtml, /<button[^>]*data-action="agent-use-draft"[^>]*disabled/);
+    assert.equal(runCalls, 1);
+  } finally {
+    globalThis.document = prevDoc;
+    await close();
+  }
 });

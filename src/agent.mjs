@@ -1,5 +1,7 @@
 // Node-only hardened coding agent runtime for DF-607 (PLAN v4).
 // NEVER import this module from browser code (web/).
+// Real agent sends are hard-locked by default (403 real_agent_disabled, 0 spawn);
+// only offline fake-agent simulation is enabled in this build.
 import { spawn as nodeSpawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
@@ -13,8 +15,6 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { createServer as createHttpServer } from 'node:http';
-import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,18 +64,6 @@ const RUN_ALLOWED_KEYS = new Set([
 ]);
 
 const ALLOWED_SOURCE_REF_KEYS = new Set(['kind', 'fixtureId']);
-
-const DISALLOWED_HOME_FILES = Object.freeze([
-  '.claude.json',
-  '.claude/settings.json',
-  '.claude/settings.local.json',
-  '.claude/CLAUDE.md',
-  '.claude/mcp.json',
-  '.claude/hooks',
-  '.claude/plugins',
-  '.claude/commands',
-  '.claude/agents',
-]);
 
 const MINIMAL_SYSTEM_PATH = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
 
@@ -353,123 +341,10 @@ export function resolveClaudeBinary({
   return null;
 }
 
-function digestHomeConfig(homeDir) {
-  if (!homeDir || !existsSync(homeDir)) return 'sha256:' + sha256Full('missing-home');
-  const entries = [];
-  for (const rel of DISALLOWED_HOME_FILES) {
-    const full = join(homeDir, rel);
-    try {
-      const st = statSync(full);
-      if (st.isFile()) {
-        const contentHash = sha256Full(readFileSync(full));
-        entries.push([rel, 'file', st.size, contentHash]);
-      } else if (st.isDirectory()) {
-        const children = readdirSync(full).sort();
-        entries.push([rel, 'dir', children.length, sha256Full(children.join('\0'))]);
-      }
-    } catch {
-      entries.push([rel, 'absent']);
-    }
-  }
-  return 'sha256:' + sha256Full(JSON.stringify(entries));
-}
-
 function parseVersionString(raw) {
   const text = String(raw || '').trim();
   const match = /\b(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\b/.exec(text);
   return match ? match[1] : text.slice(0, 64);
-}
-
-// Pure loopback CONNECT allowlist proxy for optional --agent-live-demo-once verification.
-export async function createLoopbackAllowlistProxy({
-  allowHosts = [],
-  onViolation = null,
-} = {}) {
-  const allowed = new Set(allowHosts.map((h) => String(h || '').toLowerCase().trim()).filter(Boolean));
-  const observedHosts = [];
-  const blockedHosts = [];
-  const activeSockets = new Set();
-
-  const recordUnique = (list, host) => {
-    if (!list.includes(host)) list.push(host);
-  };
-
-  const proxyServer = createHttpServer((req, res) => {
-    // Reject plain HTTP forwarding fail-closed.
-    let targetHost = '';
-    try {
-      targetHost = new URL(req.url || '').hostname.toLowerCase();
-    } catch {
-      targetHost = String(req.headers.host || '').split(':')[0].toLowerCase();
-    }
-    if (targetHost) {
-      recordUnique(observedHosts, targetHost);
-      recordUnique(blockedHosts, targetHost);
-    }
-    onViolation?.({ kind: 'http_request_blocked', host: targetHost || 'unknown' });
-    res.writeHead(403, { 'Content-Type': 'text/plain' }).end('Blocked by DiffFox loopback allowlist proxy');
-  });
-
-  proxyServer.on('connect', (req, clientSocket, head) => {
-    activeSockets.add(clientSocket);
-    clientSocket.once('close', () => activeSockets.delete(clientSocket));
-
-    const authority = String(req.url || '').trim();
-    const lastColon = authority.lastIndexOf(':');
-    const hostRaw = lastColon > 0 ? authority.slice(0, lastColon) : authority;
-    const portNum = lastColon > 0 ? Number(authority.slice(lastColon + 1)) : 443;
-    const host = hostRaw.replace(/^\[|\]$/g, '').toLowerCase();
-
-    recordUnique(observedHosts, host);
-
-    if (!host || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535 || !allowed.has(host)) {
-      recordUnique(blockedHosts, host || 'unknown');
-      onViolation?.({ kind: 'connect_blocked', host: host || 'unknown' });
-      clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      clientSocket.end();
-      return;
-    }
-
-    const upstream = net.connect(portNum, host, () => {
-      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-      if (head && head.length > 0) upstream.write(head);
-      upstream.pipe(clientSocket);
-      clientSocket.pipe(upstream);
-    });
-    activeSockets.add(upstream);
-    upstream.once('close', () => activeSockets.delete(upstream));
-    upstream.on('error', () => {
-      if (!clientSocket.destroyed) {
-        clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
-        clientSocket.end();
-      }
-    });
-    clientSocket.on('error', () => upstream.destroy());
-  });
-
-  await new Promise((resolveListen, rejectListen) => {
-    proxyServer.once('error', rejectListen);
-    proxyServer.listen(0, '127.0.0.1', resolveListen);
-  });
-  const addr = proxyServer.address();
-  const proxyUrl = `http://127.0.0.1:${addr.port}`;
-
-  return {
-    proxyUrl,
-    port: addr.port,
-    observedHosts,
-    blockedHosts,
-    async close() {
-      for (const s of activeSockets) {
-        try {
-          s.destroy();
-        } catch {
-          // Ignore close races.
-        }
-      }
-      await new Promise((resolveClose) => proxyServer.close(() => resolveClose()));
-    },
-  };
 }
 
 export function createAgentController({
@@ -477,8 +352,6 @@ export function createAgentController({
   mode = 'live_locked',
   fakeAgentPath = join(REPO_ROOT, 'fixtures', 'fake-agent.mjs'),
   fakeAgentScenario = 'normal',
-  liveDemoOnce = false,
-  allowedLiveHosts = ['api.anthropic.com'],
   now = () => Date.now(),
   timeoutMs = AGENT_DEFAULT_TIMEOUT_MS,
   killGraceMs = AGENT_KILL_GRACE_MS,
@@ -501,13 +374,9 @@ export function createAgentController({
     10_000,
   );
 
-  // Valid runtime modes: 'fake' | 'live_locked' | 'live_demo_once'
-  let runtimeMode =
-    mode === 'fake' ? 'fake' : liveDemoOnce || mode === 'live_demo_once' ? 'live_demo_once' : 'live_locked';
-  let liveLockedReason =
-    runtimeMode === 'live_locked' ? 'real_agent_disabled' : null;
-  let liveRunsUsed = 0;
-  let capturedLiveFingerprint = null;
+  // Fail-closed: only offline fake mode or hard-locked mode exist in DF-607.
+  const runtimeMode = mode === 'fake' ? 'fake' : 'live_locked';
+  const lockReason = runtimeMode === 'fake' ? null : 'real_agent_disabled';
 
   const spawnStats = {
     versionSpawns: 0,
@@ -585,20 +454,6 @@ export function createAgentController({
       binaryRealpathHash: found.binaryRealpathHash,
       isFake: false,
     };
-  }
-
-  function computeLiveConfigFingerprint(spec, version) {
-    const argv = buildClaudeArgv(AGENT_SYSTEM_PROMPT);
-    const effectiveHome = liveHomeDir || (typeof env?.HOME === 'string' ? env.HOME : '');
-    const envKeys = Object.keys(buildAgentEnv({ env, tmpDir: '/tmp', homeDir: effectiveHome })).sort();
-    return 'sha256:' + sha256Full(JSON.stringify({
-      binaryRealpathHash: spec?.binaryRealpathHash || '',
-      version: version || '',
-      argvHash: sha256Full(JSON.stringify(argv)),
-      envAllowlistHash: sha256Full(JSON.stringify(envKeys)),
-      homeConfigDigest: digestHomeConfig(effectiveHome),
-      allowedLiveHosts: [...allowedLiveHosts].sort(),
-    }));
   }
 
   function terminateChild(child, record) {
@@ -721,7 +576,7 @@ export function createAgentController({
     let publicMode = 'live_locked';
     let destinationVerification = 'unverified';
     let effectiveDestination = 'Locked (real agent sends disabled by default)';
-    let canRunReal = false;
+    const canRunReal = false;
     let canRun = false;
 
     if (runtimeMode === 'fake') {
@@ -729,22 +584,6 @@ export function createAgentController({
       destinationVerification = 'verified_loopback_fake';
       effectiveDestination = 'Local offline simulation (fixtures/fake-agent.mjs · 0 external network)';
       canRun = available && platformSupported && !session?.privateTainted;
-    } else if (runtimeMode === 'live_demo_once') {
-      if (liveRunsUsed >= 1 || liveLockedReason === 'live_demo_quota_exhausted') {
-        publicMode = 'live_locked';
-        destinationVerification = 'unverified';
-        effectiveDestination = 'Locked (1-run live demo quota exhausted)';
-      } else if (liveLockedReason) {
-        publicMode = 'live_locked';
-        destinationVerification = 'unverified';
-        effectiveDestination = `Locked (${liveLockedReason})`;
-      } else {
-        publicMode = 'live_demo_once';
-        destinationVerification = 'verified_live';
-        effectiveDestination = `Loopback CONNECT allowlist: ${allowedLiveHosts.join(', ')} (max 1 run)`;
-        canRunReal = available && platformSupported && !session?.privateTainted;
-        canRun = canRunReal;
-      }
     }
 
     return {
@@ -757,8 +596,7 @@ export function createAgentController({
       versionMismatch,
       errorCode,
       mode: publicMode,
-      lockReason: runtimeMode === 'fake' ? null : liveLockedReason,
-      liveRunsRemaining: runtimeMode === 'live_demo_once' ? Math.max(0, 1 - liveRunsUsed) : 0,
+      lockReason,
       destinationVerification,
       effectiveDestination,
       canRunReal,
@@ -811,9 +649,6 @@ export function createAgentController({
     }
     try {
       const version = await probeVersion(spec);
-      if (runtimeMode === 'live_demo_once' && !liveLockedReason && liveRunsUsed === 0) {
-        capturedLiveFingerprint = computeLiveConfigFingerprint(spec, version);
-      }
       return buildStatusResponse({ available: true, version, session });
     } catch (err) {
       const code = err instanceof AgentError ? err.code : 'agent_spawn_error';
@@ -967,7 +802,8 @@ export function createAgentController({
     }
     const excludedSet = new Set(excludedPaths);
 
-    const rawSelected = input.selectedPaths === undefined ? fixture.paths.filter((p) => !excludedSet.has(p)) : input.selectedPaths;
+    const rawSelected =
+      input.selectedPaths === undefined ? fixture.paths.filter((p) => !excludedSet.has(p)) : input.selectedPaths;
     const selectedPaths = normalizePathList(rawSelected, 'non_fixture_path');
     if (selectedPaths.length === 0) {
       throw new AgentError('empty_selection', 'Select at least one fixture file to preview.', { status: 400 });
@@ -1032,16 +868,20 @@ export function createAgentController({
       session,
     });
     const argvHash = sha256Full(JSON.stringify(buildClaudeArgv(AGENT_SYSTEM_PROMPT)));
-    const bundleHash = 'bundle:' + sha256Full(JSON.stringify({
-      stdin: stdinPayload,
-      agentId,
-      binaryRealpathHash: spec?.binaryRealpathHash || 'unavailable',
-      argvHash,
-      effectiveDestination: statusView.effectiveDestination,
-      fixtureSnapshotHash: fixture.snapshotHash,
-      contextFingerprint,
-      locale,
-    }));
+    const bundleHash =
+      'bundle:' +
+      sha256Full(
+        JSON.stringify({
+          stdin: stdinPayload,
+          agentId,
+          binaryRealpathHash: spec?.binaryRealpathHash || 'unavailable',
+          argvHash,
+          effectiveDestination: statusView.effectiveDestination,
+          fixtureSnapshotHash: fixture.snapshotHash,
+          contextFingerprint,
+          locale,
+        }),
+      );
 
     const confirmToken = randomBytes(16).toString('hex');
     const createdAt = now();
@@ -1063,10 +903,6 @@ export function createAgentController({
       binaryRealpathHash: spec?.binaryRealpathHash || null,
       createdAt,
       expiresAt,
-      liveConfigFingerprint:
-        runtimeMode === 'live_demo_once' && spec && !liveLockedReason
-          ? computeLiveConfigFingerprint(spec, CLAUDE_EXPECTED_VERSION)
-          : null,
     };
 
     // Each preview replaces any prior token for this session.
@@ -1104,7 +940,8 @@ export function createAgentController({
     const session = getSessionOrThrow(input.agentSessionId);
     const confirmToken = typeof input.confirmToken === 'string' ? input.confirmToken.trim() : '';
     const runId = typeof input.runId === 'string' ? input.runId.trim() : '';
-    const expectedFp = typeof input.expectedContextFingerprint === 'string' ? input.expectedContextFingerprint.trim() : '';
+    const expectedFp =
+      typeof input.expectedContextFingerprint === 'string' ? input.expectedContextFingerprint.trim() : '';
     const expectedEpoch = input.expectedContextEpoch;
 
     if (!runId) {
@@ -1114,7 +951,11 @@ export function createAgentController({
     // 1. Check cross-session token theft first (403 session_mismatch, 0 spawn).
     if (confirmToken) {
       for (const [otherId, otherSession] of sessions.entries()) {
-        if (otherId !== session.id && otherSession.activeToken && safeEqual(otherSession.activeToken.confirmToken, confirmToken)) {
+        if (
+          otherId !== session.id &&
+          otherSession.activeToken &&
+          safeEqual(otherSession.activeToken.confirmToken, confirmToken)
+        ) {
           throw new AgentError('session_mismatch', 'Confirmation token belongs to another tab session.', {
             status: 403,
           });
@@ -1190,16 +1031,16 @@ export function createAgentController({
       });
     }
 
-    // 7. Real-agent fail-closed gate (AC5).
+    // 7. Hard-lock real sends unconditionally (AC5: 403 real_agent_disabled, 0 spawn).
     if (!platformSupported) {
       session.activeToken = null;
       throw new AgentError('platform_unsupported', 'Coding agent trial is not supported on Windows.', {
         status: 403,
       });
     }
-    if (runtimeMode === 'live_locked') {
+    if (runtimeMode !== 'fake') {
       session.activeToken = null;
-      throw new AgentError('real_agent_disabled', 'Real agent sends are locked in the default trial build.', {
+      throw new AgentError('real_agent_disabled', 'Real agent sends are locked in DF-607.', {
         status: 403,
       });
     }
@@ -1208,37 +1049,6 @@ export function createAgentController({
     if (!spec) {
       session.activeToken = null;
       throw new AgentError('agent_not_found', 'Coding agent binary not found.', { status: 404 });
-    }
-    if (token.binaryRealpathHash && spec.binaryRealpathHash !== token.binaryRealpathHash) {
-      session.activeToken = null;
-      if (runtimeMode === 'live_demo_once') liveLockedReason = 'live_config_drifted';
-      throw new AgentError('live_config_drifted', 'Agent binary changed after preview.', { status: 403 });
-    }
-
-    if (runtimeMode === 'live_demo_once') {
-      if (liveRunsUsed >= 1 || liveLockedReason === 'live_demo_quota_exhausted') {
-        session.activeToken = null;
-        liveLockedReason = 'live_demo_quota_exhausted';
-        throw new AgentError('live_demo_quota_exhausted', 'One-run live demo quota has been exhausted.', {
-          status: 403,
-        });
-      }
-      if (liveLockedReason) {
-        session.activeToken = null;
-        throw new AgentError(liveLockedReason, 'Live demo gate is locked.', { status: 403 });
-      }
-      const currentFp = computeLiveConfigFingerprint(spec, CLAUDE_EXPECTED_VERSION);
-      const baseline = token.liveConfigFingerprint || capturedLiveFingerprint;
-      if (baseline && currentFp !== baseline) {
-        session.activeToken = null;
-        liveLockedReason = 'live_config_drifted';
-        throw new AgentError('live_config_drifted', 'Effective live configuration drifted before run.', {
-          status: 403,
-        });
-      }
-      // Consume the single live demo ticket synchronously BEFORE any await or spawn.
-      liveRunsUsed = 1;
-      liveLockedReason = 'live_demo_quota_exhausted';
     }
 
     // 8. Synchronously consume confirmToken and reserve inFlightRun BEFORE any await / spawn.
@@ -1262,37 +1072,11 @@ export function createAgentController({
     serverInFlightRun = runRecord;
 
     const tempDir = mkdtempSync(join(tmpdir(), 'difffox-agent-run-'));
-    let allowlistProxy = null;
-    let proxyViolated = false;
-    let proxyViolationHost = '';
-
     try {
-      let extraAllowed = extraEnvForHarness ? { ...extraEnvForHarness } : {};
-      if (runtimeMode === 'live_demo_once') {
-        allowlistProxy = await createLoopbackAllowlistProxy({
-          allowHosts: allowedLiveHosts,
-          onViolation: ({ host }) => {
-            proxyViolated = true;
-            proxyViolationHost = host;
-            runRecord.cancelled = true;
-            runRecord.cancelReason = 'proxy_host_blocked';
-            terminateChild(runRecord.child, runRecord);
-          },
-        });
-        extraAllowed = {
-          ...extraAllowed,
-          HTTP_PROXY: allowlistProxy.proxyUrl,
-          HTTPS_PROXY: allowlistProxy.proxyUrl,
-          http_proxy: allowlistProxy.proxyUrl,
-          https_proxy: allowlistProxy.proxyUrl,
-          NO_PROXY: '',
-          no_proxy: '',
-        };
-      }
-      if (spec.isFake) {
-        extraAllowed.FAKE_AGENT_SCENARIO = fakeAgentScenario;
-      }
-
+      const extraAllowed = {
+        ...(extraEnvForHarness || {}),
+        FAKE_AGENT_SCENARIO: fakeAgentScenario,
+      };
       const childEnv = buildAgentEnv({
         env,
         tmpDir: tempDir,
@@ -1383,15 +1167,6 @@ export function createAgentController({
         }
       });
 
-      if (proxyViolated) {
-        liveLockedReason = 'live_proxy_violation';
-        throw new AgentError(
-          'live_proxy_violation',
-          `Blocked disallowed outbound host: ${proxyViolationHost || 'unknown'}`,
-          { status: 403 },
-        );
-      }
-
       if (runRecord.cancelled) {
         return {
           ok: false,
@@ -1452,7 +1227,6 @@ export function createAgentController({
         });
       }
 
-      const safeObservedHosts = allowlistProxy ? [...allowlistProxy.observedHosts] : [];
       return {
         ok: true,
         runId,
@@ -1462,7 +1236,6 @@ export function createAgentController({
         locale: token.locale,
         mode: runtimeMode,
         verified,
-        observedHosts: safeObservedHosts,
         spawnStats: { ...spawnStats },
       };
     } catch (err) {
@@ -1476,7 +1249,6 @@ export function createAgentController({
       if (runRecord.killTimer) clearTimeout(runRecord.killTimer);
       if (session.inFlightRun === runRecord) session.inFlightRun = null;
       if (serverInFlightRun === runRecord) serverInFlightRun = null;
-      if (allowlistProxy) await allowlistProxy.close();
       try {
         rmSync(tempDir, { recursive: true, force: true });
       } catch {}
@@ -1519,7 +1291,6 @@ export function createAgentController({
       if (runtimeMode === 'fake') fakeAgentScenario = scenario;
     },
     getMode: () => runtimeMode,
-    getLiveRunsUsed: () => liveRunsUsed,
-    getLockReason: () => liveLockedReason,
+    getLockReason: () => lockReason,
   };
 }
