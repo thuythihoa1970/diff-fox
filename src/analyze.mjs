@@ -6,7 +6,32 @@ export const isSource = (path) => /\.(?:[cm]?[jt]sx?)$/i.test(path) && !/\.d\.[c
 export { ignored };
 const testFile = (path) => /(^|\/)(__tests__|tests?|spec)\/|[._-](spec|test)\.[cm]?[jt]sx?$/i.test(path);
 const position = (source, node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+const endPosition = (source, node) =>
+  source.getLineAndCharacterOfPosition(Math.max(node.getStart(source), node.getEnd() - 1)).line + 1;
 const short = (text) => text.replace(/\s+/g, ' ').slice(0, 140);
+
+function guardSpans(node, owner, file) {
+  const spans = [];
+  for (let child = node, p = node.parent; p && p !== owner; child = p, p = p.parent) {
+    if (ts.isIfStatement(p) && child !== p.expression) {
+      spans.push([position(file, p.expression), endPosition(file, p.expression)]);
+    }
+    if (ts.isConditionalExpression(p) && child !== p.condition) {
+      spans.push([position(file, p.condition), endPosition(file, p.condition)]);
+    }
+    if (
+      ts.isBinaryExpression(p) &&
+      p.right === child &&
+      ['&&', '||', '??'].includes(p.operatorToken.getText(file))
+    ) {
+      spans.push([position(file, p.left), endPosition(file, p.left)]);
+    }
+    if (ts.isCaseClause(p)) {
+      spans.push([position(file, p.expression), endPosition(file, p.expression)]);
+    }
+  }
+  return spans.reverse();
+}
 
 function guard(node, owner, file) {
   const checks = [];
@@ -448,8 +473,10 @@ export function indexSnapshot(files) {
           steps.push({
             kind,
             line: position(file, node),
+            endLine: endPosition(file, node),
             text: short(text),
             guard: guard(node, owner, file),
+            guardSpans: guardSpans(node, owner, file),
           });
         }
         let to,
@@ -490,10 +517,12 @@ export function indexSnapshot(files) {
             to,
             kind,
             line: position(file, node),
+            endLine: endPosition(file, node),
             expr: short(expr.getText(file)),
             invocation: short(node.getText(file)),
             awaited: ts.isAwaitExpression(node.parent),
             guard: guard(node, owner, file),
+            guardSpans: guardSpans(node, owner, file),
           });
           callMeta.push(traceViaPaths(expr, from, to));
         }
@@ -540,9 +569,11 @@ function groupEdges(calls) {
     if (!map.has(id)) map.set(id, { id, from: call.from, to: call.to, kind: call.kind, sites: [] });
     map.get(id).sites.push({
       line: call.line,
+      endLine: call.endLine,
       invocation: call.invocation,
       awaited: call.awaited,
       guard: call.guard,
+      guardSpans: call.guardSpans,
       expr: call.expr,
     });
   }

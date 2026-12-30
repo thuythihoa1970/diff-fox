@@ -985,3 +985,185 @@ test('PR #56 Review #3 (AC1/AC3): no double-count across flowId+entryNodeId, dup
   assert.equal(fgAmb.flows.find((f) => f.entryNodeId === 'src/flow-a.ts::processOrder').blockerCount, 0);
   assert.equal(fgAmb.flows.find((f) => f.entryNodeId === 'src/flow-b.ts::processOrder').blockerCount, 0);
 });
+
+test('PR #56 Round 2 #2 (AC2/AC6): revoking L12 inside L10-L14 keeps surviving L10-L11 and L13-L14 for add-only, delete-only, 2-sided hunks and AST subtraction with 0 trace of L12', () => {
+  const makeLines = (n, prefix) => Array.from({ length: n }, (_, i) => `${prefix}_${i + 1}`).join('\n') + '\n';
+  const curFile = makeLines(16, 'cur');
+  const oldFile = makeLines(16, 'old');
+
+  const cases = [
+    {
+      name: 'add-only',
+      file: { path: 'notes.txt', added: 5, removed: 0, old: '', current: curFile, hunks: [{ currentSpan: [10, 14], oldSpan: null }] },
+      revokedSpans: [{ path: 'notes.txt', side: 'current', startLine: 12, endLine: 12 }],
+      expectedCur: [[10, 11], [13, 14]],
+      expectedOld: [],
+    },
+    {
+      name: 'delete-only',
+      file: { path: 'notes.txt', added: 0, removed: 5, old: oldFile, current: '', hunks: [{ currentSpan: null, oldSpan: [10, 14] }] },
+      revokedSpans: [{ path: 'notes.txt', side: 'old', startLine: 12, endLine: 12 }],
+      expectedCur: [],
+      expectedOld: [[10, 11], [13, 14]],
+    },
+    {
+      name: 'two-sided-both-revoked',
+      file: { path: 'notes.txt', added: 5, removed: 5, old: oldFile, current: curFile, hunks: [{ currentSpan: [10, 14], oldSpan: [10, 14] }] },
+      revokedSpans: [{ path: 'notes.txt', startLine: 12, endLine: 12 }],
+      expectedCur: [[10, 11], [13, 14]],
+      expectedOld: [[10, 11], [13, 14]],
+    },
+  ];
+
+  for (const tc of cases) {
+    const model = {
+      schema: 1,
+      metadata: { repo: 'acme/split', pr: '910', base: 'main', head: 'feat/split', baseSha: MERGE_BASE_SHA, headSha: HEAD_SHA },
+      files: [tc.file],
+      nodes: [],
+      edges: [],
+      impacts: [],
+      stats: { contracts: [], diagnostics: [] },
+    };
+    const fg = buildFlowGroups(model, [], { revokedScope: { revokedSpans: tc.revokedSpans } }, null, null, { lang: 'en' });
+    assertCountInvariants(fg, tc.name);
+    assert.equal(fg.counts.uncoveredHunks, 2, `[${tc.name}] must keep 2 surviving segments`);
+    const curTargets = fg.unassigned.filter((u) => u.curTarget).map((u) => [u.curTarget.line, u.curTarget.endLine]);
+    const oldTargets = fg.unassigned.filter((u) => u.oldTarget).map((u) => [u.oldTarget.line, u.oldTarget.endLine]);
+    assert.deepEqual(curTargets, tc.expectedCur, `[${tc.name}] current segments mismatch`);
+    assert.deepEqual(oldTargets, tc.expectedOld, `[${tc.name}] old segments mismatch`);
+    assert.doesNotMatch(JSON.stringify(fg), /L12|12-12|12–L12/, `[${tc.name}] revoked L12 must not appear`);
+  }
+
+  // Combined with AST overlap: AST covers L10-L11 -> only L13-L14 survives as hunk (0 double count!)
+  const astOverlapModel = {
+    schema: 1,
+    metadata: { repo: 'acme/split-ast', pr: '911', base: 'main', head: 'feat/split-ast', baseSha: MERGE_BASE_SHA, headSha: HEAD_SHA },
+    files: [{ path: 'src/mix.ts', added: 5, removed: 0, old: '', current: curFile, hunks: [{ currentSpan: [10, 14], oldSpan: null }] }],
+    nodes: [
+      {
+        id: 'src/mix.ts::fn',
+        name: 'fn',
+        path: 'src/mix.ts',
+        kind: 'function',
+        test: false,
+        state: 'added',
+        current: { line: 10, code: 'line10\nline11' },
+      },
+    ],
+    edges: [],
+    impacts: [],
+    stats: { contracts: [], diagnostics: [] },
+  };
+  const fgAst = buildFlowGroups(
+    astOverlapModel,
+    [],
+    { revokedScope: { revokedSpans: [{ path: 'src/mix.ts', side: 'current', startLine: 12, endLine: 12 }] } },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assertCountInvariants(fgAst, 'split-with-ast');
+  assert.equal(fgAst.counts.astUnits, 1);
+  assert.equal(fgAst.counts.uncoveredHunks, 1);
+  const surv = fgAst.unassigned.find((u) => u.kind === 'hunk');
+  assert.deepEqual([surv.curTarget.line, surv.curTarget.endLine], [13, 14]);
+  assert.doesNotMatch(JSON.stringify(fgAst), /L12|12-12/);
+});
+
+test('PR #56 Round 2 #3 (AC1/AC3): single remaining name candidate in file B does NOT receive check or scenario targeting file A', () => {
+  // File A renamed oldName -> newName; only File B still has oldName.
+  const base = new Map([
+    ['src/flow-a.ts', "import { shared } from './shared';\nexport function newName(x: number) { return shared(x); }\n"],
+    ['src/flow-b.ts', "import { shared } from './shared';\nexport function oldName(x: number) { return shared(x); }\n"],
+    ['src/shared.ts', 'export function shared(x: number) { return x; }\n'],
+  ]);
+  const head = new Map([
+    ['src/flow-a.ts', "import { shared } from './shared';\nexport function newName(x: number) { return shared(x); }\n"],
+    ['src/flow-b.ts', "import { shared } from './shared';\nexport function oldName(x: number) { return shared(x); }\n"],
+    ['src/shared.ts', 'export function shared(x: number) { return x + 1; }\n'],
+  ]);
+
+  // 3a. Check targeting src/flow-a.ts with stale bare symbol oldName -> Flow B MUST stay 0!
+  const mCheck = analyze(base, head, {
+    repo: 'acme/path-mismatch-check',
+    pr: '912',
+    base: 'main',
+    head: 'feat/pm',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+    checks: [
+      {
+        name: 'stale-check-on-a',
+        status: 'failed',
+        signalScope: 'flow',
+        symbol: 'oldName',
+        path: 'src/flow-a.ts',
+        line: 2,
+      },
+    ],
+  });
+  const fgCheck = buildFlowGroups(mCheck, [], {}, null, null, { lang: 'en' });
+  const flowBCheck = fgCheck.flows.find((f) => f.entryNodeId === 'src/flow-b.ts::oldName');
+  assert.ok(flowBCheck);
+  assert.equal(flowBCheck.blockerCount, 0, 'Flow B must NOT receive check whose path is src/flow-a.ts');
+
+  // 3b. Scenario targeting src/flow-a.ts with stale bare testId oldName -> Flow B MUST stay 0!
+  const mSc = analyze(base, head, {
+    repo: 'acme/path-mismatch-sc',
+    pr: '913',
+    base: 'main',
+    head: 'feat/pm2',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+    task: '- Old flow A check [oldName]',
+  });
+  mSc.evidence = {
+    repository: mSc.metadata.repo,
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+    scenarios: [
+      {
+        id: 'oldName',
+        requirementId: 'REQ-01',
+        testId: 'oldName',
+        input: { x: 1 },
+        testRevision: 'r1',
+        environment: 'Node',
+        base: { runId: 'b1', observed: '1', status: 'passed' },
+        head: { runId: 'h1', observed: '2', status: 'failed' },
+        mode: 'preserve',
+        expected: '1',
+        path: 'src/flow-a.ts',
+        line: 2,
+      },
+    ],
+  };
+  const scRows = checklist(mSc, mSc.metadata.task);
+  const scObj = mSc.evidence.scenarios[0];
+  const scRev = {
+    results: {},
+    findings: {},
+    proofs: {
+      [proofKey(scRows[0], scObj)]: recordProof(mSc, scRows[0], scObj, {
+        mode: 'preserve',
+        author: 'Reviewer',
+        reference: 'ci-a',
+        expected: '1',
+      }),
+    },
+  };
+  const fgSc = buildFlowGroups(mSc, scRows, scRev, null, null, { lang: 'en' });
+  const flowBSc = fgSc.flows.find((f) => f.entryNodeId === 'src/flow-b.ts::oldName');
+  assert.ok(flowBSc);
+  assert.equal(flowBSc.blockerCount, 0, 'Flow B must NOT receive scenario whose path is src/flow-a.ts');
+});
+
+test('PR #56 Round 2 #4 (AC4/AC7): neutral omittedDiffGap i18n keys in EN and VI do not claim unchanged lines', () => {
+  const en = t('en', 'review.omittedDiffGap', { count: 2800 });
+  const vi = t('vi', 'review.omittedDiffGap', { count: 2800 });
+  assert.match(en, /2800/);
+  assert.doesNotMatch(en, /unchanged/i);
+  assert.match(vi, /2800/);
+  assert.doesNotMatch(vi, /không đổi/i);
+});

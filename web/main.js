@@ -2125,7 +2125,11 @@ function sourceLines(
     const winEnd = Math.min(entries.length, lastCitedIdx + 1 + CITE_PAD);
     for (let i = 0; i < headEnd; i++) text += renderEntry(entries[i]);
     if (winStart > headEnd) {
-      text += `<span class="gap">${h(L('review.unchangedGap', { count: winStart - headEnd }))}</span>`;
+      let omittedCount = 0;
+      for (let i = headEnd; i < winStart; i++) {
+        omittedCount += entries[i].type === 'gap' ? entries[i].size : 1;
+      }
+      text += `<span class="gap">${h(L('review.omittedDiffGap', { count: omittedCount }))}</span>`;
     }
     for (let i = winStart; i < winEnd; i++) text += renderEntry(entries[i]);
     if (winEnd < entries.length) {
@@ -2169,23 +2173,60 @@ function diff(n) {
   if (!sanOld.hasSide && !sanCur.hasSide) return redactedBox();
   return `<div class="codebox">${sourceLines(sanOld.code, sanCur.code, a?.line || 1, b?.line || 1, n.path, false, panel.citation, { hasOld: sanOld.hasSide, hasCurrent: sanCur.hasSide }, { revokedOldLines: sanOld.revokedLines, revokedCurLines: sanCur.revokedLines })}</div>`;
 }
+function isRangeRevoked(idx, filePath, side, startLine, endLine, nodeId) {
+  const s = Number.isSafeInteger(startLine) && startLine > 0 ? startLine : 1;
+  const e = Number.isSafeInteger(endLine) && endLine >= s ? endLine : s;
+  for (let ln = s; ln <= e; ln++) {
+    if (idx.isLineRevoked(filePath, side, ln, nodeId)) return true;
+  }
+  return false;
+}
+function isGuardRevoked(idx, filePath, side, entry, nodeId, san) {
+  if (!entry?.guard) return false;
+  if (Array.isArray(entry.guardSpans) && entry.guardSpans.length > 0) {
+    return entry.guardSpans.some(
+      (sp) => Array.isArray(sp) && sp.length >= 2 && isRangeRevoked(idx, filePath, side, sp[0], sp[1], nodeId),
+    );
+  }
+  // Legacy models without guardSpans fail closed whenever any line on the side is revoked.
+  return Boolean(san?.anyRevoked);
+}
+function isEntryRevoked(idx, filePath, side, entry, nodeId, san, textValue = '') {
+  if (!san?.hasSide) return true;
+  if (Number.isSafeInteger(entry?.endLine) && entry.endLine >= entry.line) {
+    return isRangeRevoked(idx, filePath, side, entry.line, entry.endLine, nodeId);
+  }
+  if (idx.isLineRevoked(filePath, side, entry.line, nodeId)) return true;
+  if (!san.anyRevoked) return false;
+  // Legacy models without endLine: allow only if the entire text can be verified on the single permitted line.
+  const normSingle = String(textValue || '').replace(/\s+/g, ' ').trim();
+  if (!normSingle) return true;
+  const lineStart = Number.isSafeInteger(san.startLine) && san.startLine > 0 ? san.startLine : 1;
+  const rawLines = String(san.code || '').replace(/\r\n/g, '\n').split('\n');
+  const singleLine = rawLines[entry.line - lineStart];
+  if (typeof singleLine !== 'string' || singleLine.startsWith(REVOKED_LINE_SENTINEL)) return true;
+  return !singleLine.replace(/\s+/g, ' ').includes(normSingle);
+}
 function logic(n) {
   const idx = flowIndex();
   if (idx.isNodeExcluded(n)) return redactedBox();
   const blocks = ['old', 'current']
-    .filter((side) => {
-      const v = n[side];
-      if (!v) return false;
-      const lines = typeof v.code === 'string' ? v.code.replace(/\r\n/g, '\n').split('\n').length : 0;
-      const startLine = Number.isSafeInteger(v.line) && v.line > 0 ? v.line : 1;
-      const endLine = lines > 0 ? startLine + lines - 1 : null;
-      return !idx.isSideFullyRevoked(n.path, side, { startLine, endLine, nodeId: n.id });
-    })
     .map((side) => {
       const v = n[side];
-      const safeSteps = (v.steps || []).filter((s) => !idx.isLineRevoked(n.path, side, s.line, n.id));
-      return `<h4>${h(L(side === 'old' ? 'common.beforePr' : 'common.afterPr'))}</h4><div class="steps">${safeSteps.map((s) => `<div><i>${ico(s.kind === 'branch' ? 'Split' : s.kind === 'return' ? 'Undo2' : 'CodeXml', 14)}</i><div><small>${h(L('ins.line', { line: s.line }))}${s.guard ? ' · ' + h(idx.maskLine(s.guard, n.path)) : ''}</small><code>${h(idx.maskLine(s.text, n.path))}</code></div></div>`).join('') || `<p>${h(L('ins.noSteps'))}</p>`}</div>`;
-    });
+      if (!v) return null;
+      const startLine = Number.isSafeInteger(v.line) && v.line > 0 ? v.line : 1;
+      const san = idx.sanitizeSideCode(v.code, n.path, side, startLine, n.id);
+      if (!san.hasSide) return null;
+      san.startLine = startLine;
+      const safeSteps = (v.steps || []).filter(
+        (s) => !isEntryRevoked(idx, n.path, side, s, n.id, san, s.text),
+      );
+      return `<h4>${h(L(side === 'old' ? 'common.beforePr' : 'common.afterPr'))}</h4><div class="steps">${safeSteps.map((s) => {
+        const showGuard = s.guard && !isGuardRevoked(idx, n.path, side, s, n.id, san);
+        return `<div><i>${ico(s.kind === 'branch' ? 'Split' : s.kind === 'return' ? 'Undo2' : 'CodeXml', 14)}</i><div><small>${h(L('ins.line', { line: s.line }))}${showGuard ? ' · ' + h(idx.maskLine(s.guard, n.path)) : ''}</small><code>${h(idx.maskLine(s.text, n.path))}</code></div></div>`;
+      }).join('') || `<p>${h(L('ins.noSteps'))}</p>`}</div>`;
+    })
+    .filter(Boolean);
   if (blocks.length === 0) return redactedBox();
   return blocks.join('') + `<p>${h(L('ins.stepsHint'))}</p>`;
 }
@@ -2202,37 +2243,69 @@ function connections(n) {
   const idx = flowIndex();
   if (idx.isNodeExcluded(n)) return redactedBox();
   const edges = model.edges.filter((e) => e.from === n.id || e.to === n.id);
-  return (
-    edges
-      .map((e) => {
-        const outgoing = e.from === n.id,
-          target = outgoing ? e.to : e.from,
-          targetNode = byId(target),
-          fromNode = byId(e.from),
-          targetExcluded = idx.isNodeExcluded(targetNode || target);
-        const label = L(
-          e.kind === 'ref' ? (outgoing ? 'ins.refOut' : 'ins.refIn') : outgoing ? 'ins.callOut' : 'ins.callIn',
-        );
-        return `<div class="connection"><small>${h(label)} · ${h(stateText(e.state))}</small>
-      ${btn('related', h(safeNodeName(targetNode, idx)), 'Route', 'link', at(indexOf(target)))}
-      ${['old', 'current']
+  const rendered = edges
+    .map((e) => {
+      const outgoing = e.from === n.id,
+        target = outgoing ? e.to : e.from,
+        targetNode = byId(target),
+        fromNode = byId(e.from),
+        fromExcluded = Boolean(fromNode && idx.isNodeExcluded(fromNode)),
+        targetExcluded = idx.isNodeExcluded(targetNode || target);
+      if (fromExcluded) return '';
+      const sideRows = ['old', 'current']
         .filter((side) => e[side] && (side === 'current' || e.state !== 'same'))
-        .map((side) =>
-          e[side]
+        .map((side) => {
+          const fromSideObj = fromNode?.[side];
+          const fromStart = Number.isSafeInteger(fromSideObj?.line) && fromSideObj.line > 0 ? fromSideObj.line : 1;
+          const fromSan = fromSideObj
+            ? idx.sanitizeSideCode(fromSideObj.code, fromNode.path, side, fromStart, fromNode.id)
+            : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '' };
+          fromSan.startLine = fromStart;
+          const targetSideObj = targetNode?.[side];
+          const targetSideRevoked = Boolean(
+            targetExcluded ||
+              (targetSideObj &&
+                idx.isSideFullyRevoked(targetNode.path, side, {
+                  startLine: Number.isSafeInteger(targetSideObj.line) && targetSideObj.line > 0 ? targetSideObj.line : 1,
+                  endLine:
+                    typeof targetSideObj.code === 'string' && targetSideObj.code.length > 0
+                      ? (Number.isSafeInteger(targetSideObj.line) && targetSideObj.line > 0 ? targetSideObj.line : 1) +
+                        targetSideObj.code.replace(/\r\n/g, '\n').split('\n').length -
+                        1
+                      : null,
+                  nodeId: targetNode.id,
+                })),
+          );
+          if (!fromSan.hasSide) return '';
+          return e[side]
+            .filter(
+              (s) => !isEntryRevoked(idx, fromNode?.path || '', side, s, fromNode?.id || null, fromSan, s.invocation),
+            )
             .map((s) => {
               const sideName = L(side === 'old' ? 'common.before' : 'common.after');
-              if (targetExcluded) {
+              if (targetSideRevoked) {
                 return `<code>${h(sideName)} · ${h(L('common.maskedLink'))}</code>`;
               }
-              const guard = s.guard ? L('ins.if', { guard: idx.maskLine(s.guard, fromNode?.path) }) : '';
+              const showGuard =
+                s.guard && !isGuardRevoked(idx, fromNode?.path || '', side, s, fromNode?.id || null, fromSan);
+              const guard = showGuard ? L('ins.if', { guard: idx.maskLine(s.guard, fromNode?.path) }) : '';
               return `<code>${h(sideName)} L${h(s.line)} · ${h(guard)}${h(idx.maskLine(s.invocation, fromNode?.path))}</code>`;
             })
-            .join(''),
-        )
-        .join('')}</div>`;
-      })
-      .join('') || `<p>${h(L('ins.noLinks'))}</p>`
-  );
+            .join('');
+        })
+        .join('');
+      // Omit the entire connection card when no call site remains permitted.
+      if (!sideRows) return '';
+      const label = L(
+        e.kind === 'ref' ? (outgoing ? 'ins.refOut' : 'ins.refIn') : outgoing ? 'ins.callOut' : 'ins.callIn',
+      );
+      return `<div class="connection"><small>${h(label)} · ${h(stateText(e.state))}</small>
+      ${btn('related', h(safeNodeName(targetNode, idx)), 'Route', 'link', at(indexOf(target)))}
+      ${sideRows}</div>`;
+    })
+    .filter(Boolean)
+    .join('');
+  return rendered || `<p>${h(L('ins.noLinks'))}</p>`;
 }
 function inspector() {
   const idx = flowIndex();
@@ -2278,7 +2351,15 @@ function inspector() {
       'view',
     )}
     ${panel.view === 'diff' ? diff(n) : panel.view === 'logic' ? logic(n) : connections(n)}
-    ${!nodeExcluded && current?.unresolved ? `<p>${h(L('ins.unresolved', { count: current.unresolved, examples: current.examples.map((e) => idx.maskLine(e.name, n.path) + ' L' + e.line).join(', ') }))}</p>` : ''}
+    ${(() => {
+      if (nodeExcluded || !current?.unresolved) return '';
+      const currentSide = n.current ? 'current' : 'old';
+      const safeExamples = (current.examples || []).filter(
+        (e) => !idx.isLineRevoked(n.path, currentSide, e.line, n.id),
+      );
+      if (safeExamples.length === 0) return '';
+      return `<p>${h(L('ins.unresolved', { count: safeExamples.length, examples: safeExamples.map((e) => idx.maskLine(e.name, n.path) + ' L' + e.line).join(', ') }))}</p>`;
+    })()}
     ${
       !r
         ? `<h4>${h(L('ins.related'))}</h4>${

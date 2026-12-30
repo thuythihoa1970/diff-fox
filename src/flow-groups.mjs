@@ -105,6 +105,40 @@ export function subtractCoveredSpans(span, coveredSpans) {
   return out;
 }
 
+function subtractRevokedLinesFromSpan(path, side, span, scopeCtx) {
+  if (!span) return [];
+  const norm = normalizeRelativePath(path || '');
+  if (!norm || ignored(norm) || scopeCtx?.contentsRevoked) return [];
+  if (isPathInRevokedScope(norm, scopeCtx?.revokedScope)) return [];
+  const rawRevokedSpans = Array.isArray(scopeCtx?.revokedScope?.revokedSpans)
+    ? scopeCtx.revokedScope.revokedSpans
+    : [];
+  const matchingSpans = [];
+  for (const rs of rawRevokedSpans) {
+    if (!rs || typeof rs !== 'object') continue;
+    if (rs.path && normalizeRelativePath(rs.path) !== norm) continue;
+    if (rs.side && rs.side !== side) continue;
+    if (Number.isSafeInteger(rs.startLine) && Number.isSafeInteger(rs.endLine) && rs.startLine <= rs.endLine) {
+      matchingSpans.push([rs.startLine, rs.endLine]);
+    }
+  }
+  const surviving = matchingSpans.length
+    ? subtractCoveredSpans(span, matchingSpans)
+    : [span];
+  return surviving.filter(([s, e]) =>
+    isSourcePermitted(
+      {
+        kind: 'diff',
+        path: norm,
+        side,
+        line: s,
+        span: { startLine: s, endLine: e },
+      },
+      scopeCtx,
+    ),
+  );
+}
+
 function countChunkLines(value) {
   if (!value) return 0;
   return value.split('\n').length - Number(value.endsWith('\n'));
@@ -609,40 +643,19 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     seenTextFilePaths.add(path);
     const hunks = extractDiffHunks(file);
     for (const hk of hunks) {
-      // Fail-closed per-side permission filter BEFORE subtracting AST spans, hashing IDs, or building labels/missingSides.
-      const curAllowed =
-        hk.currentSpan &&
-        isSourcePermitted(
-          {
-            kind: 'diff',
-            path,
-            side: 'current',
-            line: hk.currentSpan[0],
-            span: { startLine: hk.currentSpan[0], endLine: hk.currentSpan[1] },
-          },
-          scopeCtx,
-        );
-      const oldAllowed =
-        hk.oldSpan &&
-        isSourcePermitted(
-          {
-            kind: 'diff',
-            path,
-            side: 'old',
-            line: hk.oldSpan[0],
-            span: { startLine: hk.oldSpan[0], endLine: hk.oldSpan[1] },
-          },
-          scopeCtx,
-        );
+      // Fail-closed per-line permission split BEFORE subtracting AST spans, hashing IDs, or building labels/missingSides.
+      // Revoking a single line (e.g. L12 in L10-L14) keeps surviving segments (L10-L11, L13-L14).
+      const permittedCurSpans = subtractRevokedLinesFromSpan(path, 'current', hk.currentSpan, scopeCtx);
+      const permittedOldSpans = subtractRevokedLinesFromSpan(path, 'old', hk.oldSpan, scopeCtx);
 
-      if (!curAllowed && !oldAllowed) continue;
+      if (permittedCurSpans.length === 0 && permittedOldSpans.length === 0) continue;
 
-      const remCur = curAllowed
-        ? subtractCoveredSpans(hk.currentSpan, coveredByPathCurrent.get(path) || [])
-        : [];
-      const remOld = oldAllowed
-        ? subtractCoveredSpans(hk.oldSpan, coveredByPathOld.get(path) || [])
-        : [];
+      const remCur = permittedCurSpans.flatMap((sp) =>
+        subtractCoveredSpans(sp, coveredByPathCurrent.get(path) || []),
+      );
+      const remOld = permittedOldSpans.flatMap((sp) =>
+        subtractCoveredSpans(sp, coveredByPathOld.get(path) || []),
+      );
 
       if (remCur.length === 0 && remOld.length === 0) continue;
 
@@ -985,10 +998,10 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
         } else {
           const candidates = permittedNodeByName.get(c.symbol) || [];
           const normPath = normalizeRelativePath(c.path || '');
-          const narrowed =
-            candidates.length > 1 && normPath
-              ? candidates.filter((nid) => permittedNodesById.get(nid)?.path === normPath)
-              : candidates;
+          // Always verify path even when only a single name candidate exists (prevents renamed A leaking to B).
+          const narrowed = normPath
+            ? candidates.filter((nid) => permittedNodesById.get(nid)?.path === normPath)
+            : candidates;
           if (narrowed.length === 1) {
             addFlowSignal(flowSignalsByEntryId, narrowed[0], sig);
             if (failed) directEntryProofIds.add(narrowed[0]);
@@ -1062,6 +1075,34 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       continue;
     }
 
+    // Helper: verify whether a candidate entry node reaches a node at (targetPath, targetLine) via permitted edges.
+    const nodeMatchesTarget = (meta, targetPath, targetLine) => {
+      if (!meta || meta.path !== targetPath) return false;
+      if (!targetLine || targetLine < 1) return true;
+      for (const ext of [meta.curExt, meta.oldExt]) {
+        if (ext && targetLine >= ext.line && targetLine <= ext.endLine) return true;
+      }
+      if (!meta.curExt && !meta.oldExt) return true;
+      return false;
+    };
+    const canReachLocation = (startId, targetPath, targetLine) => {
+      for (const snap of ['current', 'old']) {
+        const visited = new Set([startId]);
+        const queue = [startId];
+        for (let q = 0; q < queue.length; q++) {
+          const id = queue[q];
+          if (nodeMatchesTarget(permittedNodesById.get(id), targetPath, targetLine)) return true;
+          for (const nextId of adj[snap].get(id) || []) {
+            if (!visited.has(nextId)) {
+              visited.add(nextId);
+              queue.push(nextId);
+            }
+          }
+        }
+      }
+      return false;
+    };
+
     let resolvedEntryId = null;
     if (sc.entryNodeId) {
       if (permittedNodesById.has(sc.entryNodeId)) resolvedEntryId = sc.entryNodeId;
@@ -1074,15 +1115,25 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
         if (!candidateName) continue;
         const candidates = permittedNodeByName.get(candidateName) || [];
         if (candidates.length === 0) continue;
-        if (candidates.length === 1) {
-          resolvedEntryId = candidates[0];
+        if (scPath) {
+          // Always verify scPath even when candidates.length === 1 (prevents renamed A assigning to B).
+          const byEntryPath = candidates.filter((nid) => permittedNodesById.get(nid)?.path === scPath);
+          if (byEntryPath.length === 1) {
+            resolvedEntryId = byEntryPath[0];
+            break;
+          }
+          if (byEntryPath.length > 1) {
+            const byRow = rowIds.length ? byEntryPath.filter((nid) => rowIds.includes(nid)) : [];
+            resolvedEntryId = byRow.length === 1 ? byRow[0] : null;
+            break;
+          }
+          // Otherwise only allow if the entry reaches (scPath, scLine) over permitted call edges (e.g. sample.json renewPlan -> pricing.ts:6).
+          const byReach = candidates.filter((nid) => canReachLocation(nid, scPath, scLine));
+          resolvedEntryId = byReach.length === 1 ? byReach[0] : null;
           break;
         }
-        const byPath = scPath
-          ? candidates.filter((nid) => permittedNodesById.get(nid)?.path === scPath)
-          : [];
-        if (byPath.length === 1) {
-          resolvedEntryId = byPath[0];
+        if (candidates.length === 1) {
+          resolvedEntryId = candidates[0];
           break;
         }
         const byRow = rowIds.length
