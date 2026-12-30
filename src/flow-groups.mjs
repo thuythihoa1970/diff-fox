@@ -1,0 +1,1602 @@
+// Pure browser-safe & Node-safe flow-based change grouping engine for DF-703 (DiffFox v0.7 Stage B).
+// Zero external dependencies, zero node:* imports, zero network calls, zero mutations of model/review/assess().
+// Strict fail-closed permission filtering BEFORE constructing IDs, titles, shared tags, counts, missingSides, or targets.
+import { assess, findings } from './advice.mjs';
+import { isEvidenceScopeMismatch } from './business-summary.mjs';
+import { extractSideSource } from './context.mjs';
+import { evaluatePrivateAuthLease, isPrivateGitHubModel } from './github-private-state.mjs';
+import {
+  DEFAULT_LOCALE,
+  getLocalGitFreshness,
+  isGitHubScopeIncomplete,
+  isLocalGitScopeIncomplete,
+  t,
+} from './i18n.mjs';
+import {
+  createRevocationContext,
+  filterPermittedSources,
+  isSourcePermitted,
+} from './risk-overview.mjs';
+import {
+  isLocationInRevokedScope,
+  isPathInRevokedScope,
+  isSpanInRevokedScope,
+} from './session.mjs';
+import { fileDiff, ignored, normalizeRelativePath, sha256Hex16 } from './shared.mjs';
+
+const EPISTEMIC_RANK = Object.freeze({
+  stated_req: 0,
+  evidenced: 1,
+  evidence: 1,
+  missing_data: 2,
+  inference: 3,
+  none: 4,
+});
+
+const CONFIG_EXT_RE = /\.(?:json|ya?ml|toml|ini|conf|env|cfg|xml|properties)$/i;
+const BINARY_EXT_RE = /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|pdf|zip|gz|tar|wasm|bin|exe|dll|so|dylib|woff2?|ttf|eot|otf|mp[34]|mov|avi|sqlite3?|db)$/i;
+
+function compareStr(a, b) {
+  const x = String(a ?? '');
+  const y = String(b ?? '');
+  if (x < y) return -1;
+  if (x > y) return 1;
+  return 0;
+}
+
+export function compareFlowGroups(a, b) {
+  if (a.priorityRank !== b.priorityRank) return a.priorityRank - b.priorityRank;
+  if (a.blockerCount !== b.blockerCount) return b.blockerCount - a.blockerCount;
+  if (a.riskCount !== b.riskCount) return b.riskCount - a.riskCount;
+  if (a.epistemicRank !== b.epistemicRank) return a.epistemicRank - b.epistemicRank;
+  return compareStr(a.canonicalKey, b.canonicalKey);
+}
+
+export function compareFlowMembers(a, b) {
+  if (a.priorityRank !== b.priorityRank) return a.priorityRank - b.priorityRank;
+  if (a.hopOrder !== b.hopOrder) return a.hopOrder - b.hopOrder;
+  if (a.epistemicRank !== b.epistemicRank) return a.epistemicRank - b.epistemicRank;
+  return compareStr(a.canonicalKey, b.canonicalKey);
+}
+
+export function compareFlowFlatItems(a, b) {
+  if (a.priorityRank !== b.priorityRank) return a.priorityRank - b.priorityRank;
+  if (a.kindRank !== b.kindRank) return a.kindRank - b.kindRank;
+  if (a.epistemicRank !== b.epistemicRank) return a.epistemicRank - b.epistemicRank;
+  return compareStr(a.canonicalKey, b.canonicalKey);
+}
+
+// Subtract covered 1-based inclusive [start, end] AST spans from a hunk span.
+// Returns sorted, non-overlapping remaining spans.
+export function subtractCoveredSpans(span, coveredSpans) {
+  if (!Array.isArray(span) || span.length < 2) return [];
+  const start = Number(span[0]);
+  const end = Number(span[1]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || start > end) {
+    return [];
+  }
+  const cov = [];
+  for (const s of coveredSpans || []) {
+    if (!Array.isArray(s) || s.length < 2) continue;
+    const cs = Number(s[0]);
+    const ce = Number(s[1]);
+    if (!Number.isSafeInteger(cs) || !Number.isSafeInteger(ce) || cs > ce) continue;
+    if (ce < start || cs > end) continue;
+    cov.push([Math.max(start, cs), Math.min(end, ce)]);
+  }
+  if (cov.length === 0) return [[start, end]];
+  cov.sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const merged = [cov[0].slice()];
+  for (let i = 1; i < cov.length; i++) {
+    const last = merged[merged.length - 1];
+    if (cov[i][0] <= last[1] + 1) {
+      if (cov[i][1] > last[1]) last[1] = cov[i][1];
+    } else {
+      merged.push(cov[i].slice());
+    }
+  }
+  const out = [];
+  let cursor = start;
+  for (const [ms, me] of merged) {
+    if (cursor < ms) out.push([cursor, ms - 1]);
+    cursor = me + 1;
+  }
+  if (cursor <= end) out.push([cursor, end]);
+  return out;
+}
+
+function countChunkLines(value) {
+  if (!value) return 0;
+  return value.split('\n').length - Number(value.endsWith('\n'));
+}
+
+function countTextLines(text) {
+  if (typeof text !== 'string' || text.length === 0) return 0;
+  return text.replace(/\r\n/g, '\n').split('\n').length - Number(text.endsWith('\n'));
+}
+
+function formatSpanText(sp) {
+  if (!sp) return '';
+  return sp[0] === sp[1] ? `L${sp[0]}` : `L${sp[0]}–L${sp[1]}`;
+}
+
+function normalizeSpan(raw) {
+  if (!Array.isArray(raw) || raw.length < 2) return null;
+  const s = Number(raw[0]);
+  const e = Number(raw[1]);
+  if (!Number.isSafeInteger(s) || !Number.isSafeInteger(e) || s < 1 || s > e) return null;
+  return [s, e];
+}
+
+// Extract diff hunks from a file entry using fileDiff(), grouping adjacent removed/added chunks into 1 hunk.
+// Also accepts explicit file.hunks metadata when provided by fixtures or upstream callers.
+export function extractDiffHunks(file) {
+  if (!file || typeof file !== 'object') return [];
+  const normPath = normalizeRelativePath(file.path || '');
+  const isConfig = CONFIG_EXT_RE.test(normPath);
+
+  if (Array.isArray(file.hunks)) {
+    return file.hunks
+      .filter((hk) => hk && typeof hk === 'object')
+      .map((hk) => {
+        const oldSpan = normalizeSpan(hk.oldSpan);
+        const currentSpan = normalizeSpan(hk.currentSpan);
+        const reasonKind =
+          hk.reasonKind ||
+          (isConfig ? 'config' : oldSpan && !currentSpan ? 'deleted_outside_ast' : 'hunk');
+        return {
+          oldSpan,
+          currentSpan,
+          reasonKind,
+          fromOldHead: Boolean(hk.fromOldHead),
+          missingOldReason: typeof hk.missingOldReason === 'string' ? hk.missingOldReason : '',
+          missingCurrentReason: typeof hk.missingCurrentReason === 'string' ? hk.missingCurrentReason : '',
+        };
+      })
+      .filter((hk) => hk.oldSpan || hk.currentSpan);
+  }
+
+  const hasOldText = typeof file.old === 'string';
+  const hasCurText = typeof file.current === 'string';
+  if (!hasOldText && !hasCurText) return [];
+
+  const { chunks } = fileDiff(hasOldText ? file.old : '', hasCurText ? file.current : '');
+  const hunks = [];
+  let oldLine = 1;
+  let curLine = 1;
+  let pending = null;
+
+  const flush = () => {
+    if (!pending) return;
+    const oldSpan = pending.oldCount > 0 ? [pending.oldStart, pending.oldStart + pending.oldCount - 1] : null;
+    const currentSpan =
+      pending.curCount > 0 ? [pending.curStart, pending.curStart + pending.curCount - 1] : null;
+    if (oldSpan || currentSpan) {
+      const reasonKind = isConfig
+        ? 'config'
+        : oldSpan && !currentSpan
+          ? 'deleted_outside_ast'
+          : 'hunk';
+      hunks.push({
+        oldSpan,
+        currentSpan,
+        reasonKind,
+        fromOldHead: Boolean(file.fromOldHead),
+        missingOldReason: '',
+        missingCurrentReason: '',
+      });
+    }
+    pending = null;
+  };
+
+  for (const c of chunks) {
+    const lineCount = countChunkLines(c.value);
+    if (c.added) {
+      if (!pending) pending = { oldStart: oldLine, oldCount: 0, curStart: curLine, curCount: 0 };
+      if (pending.curCount === 0) pending.curStart = curLine;
+      pending.curCount += lineCount;
+      curLine += lineCount;
+    } else if (c.removed) {
+      if (!pending) pending = { oldStart: oldLine, oldCount: 0, curStart: curLine, curCount: 0 };
+      if (pending.oldCount === 0) pending.oldStart = oldLine;
+      pending.oldCount += lineCount;
+      oldLine += lineCount;
+    } else {
+      flush();
+      oldLine += lineCount;
+      curLine += lineCount;
+    }
+  }
+  flush();
+  return hunks;
+}
+
+function detectHeadChange(model, review) {
+  const lgFresh = getLocalGitFreshness(model, review);
+  const gh = model?.metadata?.github || {};
+  const changed = Boolean(
+    review?.privateHeadChanged ||
+      review?.outdated ||
+      lgFresh?.status === 'source_changed' ||
+      gh.headChanged,
+  );
+  const oldSha = String(
+    review?.previousHeadSha || gh.previousHeadSha || gh.headSha || model?.metadata?.headSha || 'old',
+  ).slice(0, 8);
+  const newSha = String(
+    review?.latestHeadSha || gh.latestHeadSha || lgFresh?.latestHeadSha || 'latest',
+  ).slice(0, 8);
+  return { changed, oldSha, newSha };
+}
+
+function hasActiveRevocation(scopeCtx, model) {
+  const rs = scopeCtx?.revokedScope || {};
+  if (
+    (Array.isArray(rs.excludedPaths) && rs.excludedPaths.length > 0) ||
+    (Array.isArray(rs.revokedPaths) && rs.revokedPaths.length > 0) ||
+    (Array.isArray(rs.revokedSnippetIds) && rs.revokedSnippetIds.length > 0) ||
+    (Array.isArray(rs.revokedSpans) && rs.revokedSpans.length > 0)
+  ) {
+    return true;
+  }
+  if (scopeCtx?.revokedIssueKeys && scopeCtx.revokedIssueKeys.size > 0) return true;
+  if (
+    scopeCtx?.contentsRevoked ||
+    scopeCtx?.issuesRevoked ||
+    scopeCtx?.ciChecksRevoked ||
+    scopeCtx?.ciStatusesRevoked ||
+    scopeCtx?.ciActionsRevoked
+  ) {
+    return true;
+  }
+  const partials = model?.metadata?.github?.privateBridge?.partialRevocations;
+  if (Array.isArray(partials) && partials.length > 0) return true;
+  const incomplete = model?.metadata?.github?.incompleteReasons;
+  if (Array.isArray(incomplete) && incomplete.some((r) => String(r).endsWith('_revoked'))) return true;
+  return false;
+}
+
+function isEdgeViaPermitted(model, snapshot, fromId, toId, kind, scopeCtx) {
+  const entries = model?.contextMeta?.edgeSiteViaPaths?.[snapshot];
+  if (!Array.isArray(entries)) return true;
+  const match = entries.find(
+    (e) => e && e.from === fromId && e.to === toId && (kind ? e.kind === kind : e.kind !== 'ref'),
+  );
+  if (!match || !Array.isArray(match.sites)) return true;
+  if (match.sites.length === 0) return true;
+  let anyPermittedSite = false;
+  for (const site of match.sites) {
+    let siteOk = true;
+    if (Array.isArray(site?.viaPaths)) {
+      for (const vp of site.viaPaths) {
+        const norm = normalizeRelativePath(vp || '');
+        if (norm && (ignored(norm) || isPathInRevokedScope(norm, scopeCtx.revokedScope))) {
+          siteOk = false;
+          break;
+        }
+      }
+    }
+    if (siteOk) {
+      anyPermittedSite = true;
+      break;
+    }
+  }
+  return anyPermittedSite;
+}
+
+function parseLocationParts(rawLoc) {
+  if (typeof rawLoc !== 'string' || !rawLoc.trim()) return { path: '', line: 0, side: null, nodeId: '' };
+  const raw = rawLoc.trim();
+  const isOld = /\((?:trước PR|before PR)\)$/i.test(raw);
+  const cleaned = raw.replace(/\s*\((?:trước PR|before PR)\)$/i, '').trim();
+  const m = cleaned.match(/^(.+?):(\d+)$/);
+  if (m) {
+    const base = m[1];
+    const line = Number(m[2]);
+    if (base.includes('::')) {
+      return {
+        path: normalizeRelativePath(base.split('::')[0]),
+        nodeId: base,
+        line: Number.isInteger(line) && line > 0 ? line : 0,
+        side: isOld ? 'old' : null,
+      };
+    }
+    return {
+      path: normalizeRelativePath(base),
+      nodeId: '',
+      line: Number.isInteger(line) && line > 0 ? line : 0,
+      side: isOld ? 'old' : null,
+    };
+  }
+  if (cleaned.includes('::')) {
+    return {
+      path: normalizeRelativePath(cleaned.split('::')[0]),
+      nodeId: cleaned,
+      line: 0,
+      side: isOld ? 'old' : null,
+    };
+  }
+  return { path: normalizeRelativePath(cleaned), nodeId: '', line: 0, side: isOld ? 'old' : null };
+}
+
+function isAstNodeSpanPermitted(node, side, scopeCtx) {
+  const path = normalizeRelativePath(node?.path || '');
+  if (!path || ignored(path) || scopeCtx.contentsRevoked) return { ok: false, ext: null };
+  if (isPathInRevokedScope(path, scopeCtx.revokedScope)) return { ok: false, ext: null };
+
+  const ext = extractSideSource(node, side);
+  if (ext.ok) {
+    const ok = isSourcePermitted(
+      {
+        kind: 'ast',
+        nodeId: node.id,
+        path,
+        side,
+        line: ext.line,
+        span: ext.span,
+      },
+      scopeCtx,
+    );
+    return ok ? { ok: true, ext } : { ok: false, ext: null };
+  }
+  // Fallback when AST side exists in model.nodes without full code snippet.
+  const sideObj = node?.[side];
+  if (!sideObj) return { ok: false, ext: null };
+  const line = Number.isSafeInteger(sideObj.line) && sideObj.line > 0 ? sideObj.line : null;
+  const ok = isSourcePermitted(
+    {
+      kind: 'ast',
+      nodeId: node.id,
+      path,
+      side,
+      line,
+    },
+    scopeCtx,
+  );
+  return ok ? { ok: true, ext: null } : { ok: false, ext: null };
+}
+
+function classifyFileKind(path, reason = '') {
+  const r = String(reason || '').toLowerCase();
+  if (r.includes('too_large') || r.includes('truncat') || r.includes('budget_exceeded')) return 'truncated';
+  if (r === 'binary' || BINARY_EXT_RE.test(path)) return 'binary';
+  return 'unverified';
+}
+
+function hasUsableExcerpt(file, side, span) {
+  if (!span) return false;
+  if (side === 'current') {
+    if (file.currentMissing || typeof file.current !== 'string' || file.current.length === 0) return false;
+    return span[1] <= countTextLines(file.current);
+  }
+  if (file.oldMissing || typeof file.old !== 'string' || file.old.length === 0) return false;
+  return span[1] <= countTextLines(file.old);
+}
+
+function getFileUnitReason(fileKind, lang) {
+  if (fileKind === 'truncated') return t(lang, 'fg.reason.truncated');
+  if (fileKind === 'binary') return t(lang, 'fg.reason.binary');
+  return t(lang, 'fg.reason.unverifiedFile');
+}
+
+function getHunkReason(reasonKind, sideSummary, lang) {
+  if (reasonKind === 'config') return t(lang, 'fg.reason.configHunk', { span: sideSummary });
+  if (reasonKind === 'deleted_outside_ast') return t(lang, 'fg.reason.deletedHunk', { span: sideSummary });
+  return t(lang, 'fg.reason.uncoveredHunk', { span: sideSummary });
+}
+
+function isCheckPrLevel(c) {
+  if (!c || typeof c !== 'object') return false;
+  if (c.signalScope === 'pr_level') return true;
+  if (c.flowId || c.entryNodeId) return false;
+  return !c.path && !c.symbol && !c.nodeId;
+}
+
+export function getFlowGroupsTabItems(flowGroups, tab = 'priority', expanded = false) {
+  if (!flowGroups) return [];
+  if (flowGroups.fullRevoked) return flowGroups.neutralCard ? [flowGroups.neutralCard] : [];
+  if (tab === 'shared') return Array.isArray(flowGroups.sharedChanges) ? flowGroups.sharedChanges : [];
+  if (tab === 'unassigned') return Array.isArray(flowGroups.unassigned) ? flowGroups.unassigned : [];
+  const list = tab === 'risk' ? flowGroups.riskFlows : flowGroups.flows;
+  if (!Array.isArray(list)) return [];
+  return expanded ? list : list.slice(0, 3);
+}
+
+export function buildFlowGroups(model, rows = [], review = {}, advice = null, overview = null, opts = {}) {
+  const lang = opts.lang === 'vi' ? 'vi' : DEFAULT_LOCALE;
+  const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const safeRows = Array.isArray(rows) ? rows : [];
+  const safeReview = review && typeof review === 'object' ? review : {};
+  const computedAdvice =
+    advice && typeof advice === 'object'
+      ? advice
+      : assess(model, safeRows, safeReview, findings(model, { lang }), { lang });
+
+  const isPrivate = isPrivateGitHubModel(model);
+  const lease = isPrivate ? evaluatePrivateAuthLease(model, safeReview, nowMs) : null;
+  const authState =
+    safeReview?.privateAuthState || model?.metadata?.github?.privateBridge?.authState || null;
+  const isFullRevoked = Boolean(
+    isPrivate &&
+      ((lease && ['repo_revoked', 'account_revoked', 'expired'].includes(lease.status)) ||
+        authState?.revocationRedacted ||
+        authState?.leaseExpiredRedacted),
+  );
+
+  // Full fail-closed path: strictly 1 neutral card, zero paths/symbols/IDs/links.
+  if (isFullRevoked) {
+    const hiddenCount =
+      Number.isSafeInteger(overview?.neutralRevokedBlockers) && overview.neutralRevokedBlockers > 0
+        ? overview.neutralRevokedBlockers
+        : Number.isSafeInteger(safeReview?.privateNeutralBlockers)
+          ? safeReview.privateNeutralBlockers
+          : 0;
+    const neutralCard = {
+      id: 'fg:full-revoked',
+      canonicalKey: '\u00000\u0000fg:full-revoked',
+      name: t(lang, 'fg.fullRevoked.title'),
+      reason:
+        t(lang, 'fg.fullRevoked.reason') +
+        (hiddenCount > 0 ? ' ' + t(lang, 'fg.neutralHidden', { count: hiddenCount }) : ''),
+      epistemic: 'missing_data',
+      priorityRank: 0,
+      epistemicRank: EPISTEMIC_RANK.missing_data,
+      blockerCount: 0,
+      riskCount: 0,
+      stale: false,
+      target: null,
+      members: [],
+      chain: [],
+      isNeutralRevoked: true,
+    };
+    return {
+      lang,
+      headChanged: false,
+      oldHeadSha: '',
+      newHeadSha: '',
+      fullRevoked: true,
+      neutralCard,
+      flows: [],
+      validFlows: [],
+      riskFlows: [],
+      sharedChanges: [],
+      unassigned: [],
+      prLevelSignals: [],
+      zeroFlowsIncomplete: false,
+      neutralHiddenCount: hiddenCount,
+      counts: {
+        astUnits: 0,
+        uncoveredHunks: 0,
+        fileLevelUnits: 0,
+        unique: 0,
+        assignedUnique: 0,
+        shared: 0,
+        unassigned: 0,
+        flows: 0,
+        stale: 0,
+      },
+    };
+  }
+
+  const scopeCtx = createRevocationContext(model, safeReview, opts.revokedScope || null);
+  const activeRevocation = hasActiveRevocation(scopeCtx, model);
+  const headInfo = detectHeadChange(model, safeReview);
+  const wrongEvidenceScope = isEvidenceScopeMismatch(model, safeReview);
+  const fileList = Array.isArray(model?.files) ? model.files : [];
+  const fileIndexByPath = new Map(fileList.map((f, idx) => [normalizeRelativePath(f?.path || ''), idx]));
+
+  // --- 1. Permitted nodes & changed AST units (fail-closed per side) ---
+  const permittedNodesById = new Map();
+  const astUnitsById = new Map();
+  const astUnits = [];
+  const coveredByPathCurrent = new Map();
+  const coveredByPathOld = new Map();
+
+  for (const node of model?.nodes || []) {
+    if (!node || typeof node !== 'object' || !node.id) continue;
+    const path = normalizeRelativePath(node.path || '');
+    if (!path || ignored(path) || scopeCtx.contentsRevoked) continue;
+    if (isPathInRevokedScope(path, scopeCtx.revokedScope)) continue;
+
+    const curCheck = node.current ? isAstNodeSpanPermitted(node, 'current', scopeCtx) : { ok: false, ext: null };
+    const oldCheck = node.old ? isAstNodeSpanPermitted(node, 'old', scopeCtx) : { ok: false, ext: null };
+    if (!curCheck.ok && !oldCheck.ok) continue;
+
+    permittedNodesById.set(node.id, {
+      node,
+      path,
+      curOk: curCheck.ok,
+      oldOk: oldCheck.ok,
+      curExt: curCheck.ext,
+      oldExt: oldCheck.ext,
+    });
+
+    if (node.state === 'same') continue;
+
+    if (curCheck.ext) {
+      if (!coveredByPathCurrent.has(path)) coveredByPathCurrent.set(path, []);
+      coveredByPathCurrent.get(path).push([curCheck.ext.line, curCheck.ext.endLine]);
+    }
+    if (oldCheck.ext) {
+      if (!coveredByPathOld.has(path)) coveredByPathOld.set(path, []);
+      coveredByPathOld.get(path).push([oldCheck.ext.line, oldCheck.ext.endLine]);
+    }
+
+    const chosenSide = curCheck.ok ? 'current' : 'old';
+    const chosenExt = chosenSide === 'current' ? curCheck.ext : oldCheck.ext;
+    const sideObj = chosenSide === 'current' ? node.current : node.old;
+    const startLine = chosenExt?.line || (Number.isSafeInteger(sideObj?.line) && sideObj.line > 0 ? sideObj.line : 1);
+    const endLine = chosenExt?.endLine || startLine;
+    const stale = Boolean(headInfo.changed && !node.isLatestHead);
+
+    const unit = {
+      id: node.id,
+      kind: 'ast',
+      symbol: node.name || path,
+      path,
+      line: startLine,
+      endLine,
+      side: chosenSide,
+      state: node.state,
+      test: Boolean(node.test),
+      stale,
+      canonicalKey: `${path}\u0000${String(startLine)}\u0000${node.id}`,
+      target: {
+        type: 'node',
+        nodeId: node.id,
+        path,
+        line: startLine,
+        endLine,
+        side: chosenSide,
+        oldSnapshot: stale,
+        oldHeadSha: stale ? headInfo.oldSha : '',
+        newHeadSha: stale ? headInfo.newSha : '',
+      },
+      unitSignals: [],
+    };
+    astUnitsById.set(node.id, unit);
+    astUnits.push(unit);
+  }
+
+  // --- 2. Uncovered hunks & binary/truncated file-level units (fail-closed per side BEFORE AST subtraction/hashing) ---
+  const uncoveredHunks = [];
+  const fileLevelUnits = [];
+  const seenFileUnitPaths = new Set();
+  const seenTextFilePaths = new Set();
+
+  for (let fileIndex = 0; fileIndex < fileList.length; fileIndex++) {
+    const file = fileList[fileIndex];
+    if (!file || typeof file !== 'object') continue;
+    const path = normalizeRelativePath(file.path || '');
+    if (!path || ignored(path) || scopeCtx.contentsRevoked) continue;
+    if (isPathInRevokedScope(path, scopeCtx.revokedScope)) continue;
+
+    const isBinOrTrunc = Boolean(
+      file.binary ||
+        file.truncated ||
+        file.isBinaryOrTruncated ||
+        (file.old == null && file.current == null && (file.added > 0 || file.removed > 0) && !Array.isArray(file.hunks)),
+    );
+
+    if (isBinOrTrunc) {
+      if (seenFileUnitPaths.has(path)) continue;
+      seenFileUnitPaths.add(path);
+      const fileKind = file.fileKind || (file.truncated ? 'truncated' : 'binary');
+      const fId = `file:${sha256Hex16(`${path}:${fileKind}`)}`;
+      const fileStale = Boolean(headInfo.changed && !file.isLatestHead);
+      fileLevelUnits.push({
+        id: fId,
+        kind: 'file',
+        isBinaryOrTruncated: true,
+        fileKind,
+        path,
+        title: path,
+        reason: getFileUnitReason(fileKind, lang),
+        epistemic: 'missing_data',
+        epistemicRank: EPISTEMIC_RANK.missing_data,
+        priorityRank: 2,
+        kindRank: 2,
+        stale: fileStale,
+        oldHeadSha: fileStale ? headInfo.oldSha : '',
+        newHeadSha: fileStale ? headInfo.newSha : '',
+        canonicalKey: `${path}\u00000\u0000${fId}`,
+        target: { type: 'scope', signalScope: 'file_level' },
+        missingSides: [],
+      });
+      continue;
+    }
+
+    seenTextFilePaths.add(path);
+    const hunks = extractDiffHunks(file);
+    for (const hk of hunks) {
+      // Fail-closed per-side permission filter BEFORE subtracting AST spans, hashing IDs, or building labels/missingSides.
+      const curAllowed =
+        hk.currentSpan &&
+        isSourcePermitted(
+          {
+            kind: 'diff',
+            path,
+            side: 'current',
+            line: hk.currentSpan[0],
+            span: { startLine: hk.currentSpan[0], endLine: hk.currentSpan[1] },
+          },
+          scopeCtx,
+        );
+      const oldAllowed =
+        hk.oldSpan &&
+        isSourcePermitted(
+          {
+            kind: 'diff',
+            path,
+            side: 'old',
+            line: hk.oldSpan[0],
+            span: { startLine: hk.oldSpan[0], endLine: hk.oldSpan[1] },
+          },
+          scopeCtx,
+        );
+
+      if (!curAllowed && !oldAllowed) continue;
+
+      const remCur = curAllowed
+        ? subtractCoveredSpans(hk.currentSpan, coveredByPathCurrent.get(path) || [])
+        : [];
+      const remOld = oldAllowed
+        ? subtractCoveredSpans(hk.oldSpan, coveredByPathOld.get(path) || [])
+        : [];
+
+      if (remCur.length === 0 && remOld.length === 0) continue;
+
+      const isStaleHunk = Boolean(headInfo.changed && !file.isLatestHead && !hk.isLatestHead);
+      const pairCount = Math.max(remCur.length, remOld.length);
+
+      for (let s = 0; s < pairCount; s++) {
+        const curSp = s < remCur.length ? remCur[s] : null;
+        const oldSp = s < remOld.length ? remOld[s] : null;
+        const curSpanText = formatSpanText(curSp);
+        const oldSpanText = formatSpanText(oldSp);
+        const chosenSide = curSp ? 'current' : 'old';
+        const primarySp = curSp || oldSp;
+        const spanText = chosenSide === 'current' ? curSpanText : oldSpanText;
+        const sideCurrentLabel = t(lang, 'fg.side.current');
+        const sideOldLabel = t(lang, 'fg.side.old');
+        const sideSummary =
+          curSp && oldSp
+            ? `${sideCurrentLabel} ${curSpanText} · ${sideOldLabel} ${oldSpanText}`
+            : chosenSide === 'old'
+              ? `${sideOldLabel} ${oldSpanText}`
+              : `${sideCurrentLabel} ${curSpanText}`;
+
+        // Hash strictly from permitted spans only (1 unit even when both sides remain).
+        const hId = `hunk:${sha256Hex16(
+          `${path}|${curSp ? `${curSp[0]}-${curSp[1]}` : 'none'}|${oldSp ? `${oldSp[0]}-${oldSp[1]}` : 'none'}`,
+        )}`;
+
+        const curTarget =
+          curSp && hasUsableExcerpt(file, 'current', curSp)
+            ? {
+                type: 'file',
+                fileIndex,
+                path,
+                line: curSp[0],
+                endLine: curSp[1],
+                side: 'current',
+                oldSnapshot: isStaleHunk,
+                oldHeadSha: isStaleHunk ? headInfo.oldSha : '',
+                newHeadSha: isStaleHunk ? headInfo.newSha : '',
+              }
+            : null;
+        const oldTarget =
+          oldSp && hasUsableExcerpt(file, 'old', oldSp)
+            ? {
+                type: 'file',
+                fileIndex,
+                path,
+                line: oldSp[0],
+                endLine: oldSp[1],
+                side: 'old',
+                oldSnapshot: isStaleHunk,
+                oldHeadSha: isStaleHunk ? headInfo.oldSha : '',
+                newHeadSha: isStaleHunk ? headInfo.newSha : '',
+              }
+            : null;
+
+        // Only permitted remaining sides may appear in missingSides (revoked sides were nulled above).
+        const missingSides = [];
+        if (curSp && !curTarget) {
+          missingSides.push({
+            side: 'current',
+            span: curSpanText,
+            reason: hk.missingCurrentReason || t(lang, 'fg.missingSide.default'),
+          });
+        }
+        if (oldSp && !oldTarget) {
+          missingSides.push({
+            side: 'old',
+            span: oldSpanText,
+            reason: hk.missingOldReason || t(lang, 'fg.missingSide.default'),
+          });
+        }
+
+        const primaryTarget = curTarget || oldTarget || null;
+        const altTarget = curTarget && oldTarget ? oldTarget : null;
+        const titleRange =
+          curSp && oldSp
+            ? `${curSpanText} / ${sideOldLabel} ${oldSpanText}`
+            : chosenSide === 'old'
+              ? `${sideOldLabel} ${oldSpanText}`
+              : curSpanText;
+
+        uncoveredHunks.push({
+          id: hId,
+          kind: 'hunk',
+          isBinaryOrTruncated: false,
+          path,
+          side: chosenSide,
+          line: primarySp[0],
+          endLine: primarySp[1],
+          oldLine: oldSp ? oldSp[0] : null,
+          oldEndLine: oldSp ? oldSp[1] : null,
+          spanText,
+          curSpanText,
+          oldSpanText,
+          sideSummary,
+          title: `${path} (${titleRange})`,
+          reason: getHunkReason(hk.reasonKind, sideSummary, lang),
+          epistemic: 'missing_data',
+          epistemicRank: EPISTEMIC_RANK.missing_data,
+          priorityRank: 2,
+          kindRank: 1,
+          stale: isStaleHunk,
+          oldHeadSha: isStaleHunk ? headInfo.oldSha : '',
+          newHeadSha: isStaleHunk ? headInfo.newSha : '',
+          canonicalKey: `${path}\u0000${String(primarySp[0])}\u0000${hId}`,
+          target: primaryTarget,
+          altTarget,
+          curTarget,
+          oldTarget,
+          missingSides,
+        });
+      }
+    }
+  }
+
+  // Collect binary/truncated/unverified files from GitHub/localGit coverage and metadata.skipped.
+  const coverageCandidates = [];
+  const ghCov = model?.metadata?.github?.coverage;
+  const lgCov = model?.metadata?.localGit?.coverage;
+  for (const cov of [ghCov, lgCov]) {
+    if (!cov || typeof cov !== 'object') continue;
+    for (const s of cov.skipped || []) {
+      if (s?.path) coverageCandidates.push({ path: s.path, reason: s.reason || 'non_source' });
+    }
+    for (const u of cov.unverified || []) {
+      if (u?.path) coverageCandidates.push({ path: u.path, reason: u.reason || 'file_too_large' });
+    }
+  }
+  for (const sp of model?.metadata?.skipped || []) {
+    if (typeof sp === 'string' && sp) coverageCandidates.push({ path: sp, reason: '' });
+    else if (sp?.path) coverageCandidates.push({ path: sp.path, reason: sp.reason || '' });
+  }
+  for (const cand of coverageCandidates) {
+    const path = normalizeRelativePath(cand.path || '');
+    if (!path || ignored(path) || scopeCtx.contentsRevoked) continue;
+    if (isPathInRevokedScope(path, scopeCtx.revokedScope)) continue;
+    if (seenTextFilePaths.has(path) || seenFileUnitPaths.has(path)) continue;
+    seenFileUnitPaths.add(path);
+    const fileKind = classifyFileKind(path, cand.reason);
+    const fId = `file:${sha256Hex16(`${path}:${fileKind}`)}`;
+    fileLevelUnits.push({
+      id: fId,
+      kind: 'file',
+      isBinaryOrTruncated: true,
+      fileKind,
+      path,
+      title: path,
+      reason: getFileUnitReason(fileKind, lang),
+      epistemic: 'missing_data',
+      epistemicRank: EPISTEMIC_RANK.missing_data,
+      priorityRank: 2,
+      kindRank: 2,
+      stale: Boolean(headInfo.changed),
+      oldHeadSha: headInfo.changed ? headInfo.oldSha : '',
+      newHeadSha: headInfo.changed ? headInfo.newSha : '',
+      canonicalKey: `${path}\u00000\u0000${fId}`,
+      target: { type: 'scope', signalScope: 'file_level' },
+      missingSides: [],
+    });
+  }
+
+  // --- 3. Build snapshot-isolated permitted adjacency graphs (NEVER stitch old and current) ---
+  const adj = { current: new Map(), old: new Map() };
+  const inDegreeProd = { current: new Map(), old: new Map() };
+  const edgeSet = { current: new Set(), old: new Set() };
+
+  for (const edge of model?.edges || []) {
+    if (!edge || edge.kind === 'ref') continue;
+    if (!permittedNodesById.has(edge.from) || !permittedNodesById.has(edge.to)) continue;
+    const fromMeta = permittedNodesById.get(edge.from);
+    const toMeta = permittedNodesById.get(edge.to);
+
+    for (const snap of ['current', 'old']) {
+      if (snap === 'current' && edge.state === 'removed') continue;
+      if (snap === 'old' && edge.state === 'added') continue;
+      const sites = edge[snap];
+      if (!Array.isArray(sites) || sites.length === 0) continue;
+      if (snap === 'current' && (!fromMeta.curOk || !toMeta.curOk)) continue;
+      if (snap === 'old' && (!fromMeta.oldOk || !toMeta.oldOk)) continue;
+      if (!isEdgeViaPermitted(model, snap, edge.from, edge.to, edge.kind, scopeCtx)) continue;
+
+      const eKey = `${edge.from}->${edge.to}`;
+      edgeSet[snap].add(eKey);
+      if (!adj[snap].has(edge.from)) adj[snap].set(edge.from, []);
+      const list = adj[snap].get(edge.from);
+      if (!list.includes(edge.to)) list.push(edge.to);
+      if (!fromMeta.node.test && edge.from !== edge.to) {
+        inDegreeProd[snap].set(edge.to, (inDegreeProd[snap].get(edge.to) || 0) + 1);
+      }
+    }
+  }
+
+  // --- 4. Partition signals into 3 explicit scopes: pr_level / flow / unit ---
+  const prLevelSignals = [];
+  const flowSignalsByEntryId = new Map();
+  const flowSignalsByFlowId = new Map();
+  const directEntryProofIds = new Set();
+
+  const addFlowSignal = (map, key, sig) => {
+    if (!key) return;
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(sig);
+  };
+
+  // Helper to resolve an AST unit matching a check/finding location.
+  const findAstUnitForLocation = (path, line, symbol) => {
+    if (symbol && astUnitsById.has(symbol)) return astUnitsById.get(symbol);
+    const norm = normalizeRelativePath(path || '');
+    if (!norm) return null;
+    const candidates = astUnits.filter((u) => u.path === norm);
+    if (candidates.length === 0) return null;
+    if (line > 0) {
+      const exact = candidates.find((u) => line >= u.line && line <= u.endLine);
+      if (exact) return exact;
+    }
+    if (symbol) {
+      const byName = candidates.find((u) => u.symbol === symbol);
+      if (byName) return byName;
+    }
+    return candidates[0];
+  };
+
+  // Build candidate name -> entry node ID map for matching flow-scoped cases.
+  const permittedNodeByName = new Map();
+  for (const [id, meta] of permittedNodesById.entries()) {
+    if (!meta.node.name) continue;
+    if (!permittedNodeByName.has(meta.node.name)) permittedNodeByName.set(meta.node.name, []);
+    permittedNodeByName.get(meta.node.name).push(id);
+  }
+
+  // 4a. GitHub HEAD CI checks & statuses (PR-level unless explicitly mapped).
+  const ghCi = model?.metadata?.github?.ci;
+  if (ghCi) {
+    const ciSha = String(ghCi.headSha || '').slice(0, 8) || 'HEAD';
+    for (const [i, cr] of (ghCi.checkRuns || []).entries()) {
+      if (cr?.state !== 'failed') continue;
+      if (!isSourcePermitted({ kind: 'ci_check', checkName: cr.name, sha: ciSha }, scopeCtx)) continue;
+      const label = cr.checkSuiteId ? `${cr.name} (suite #${cr.checkSuiteId})` : cr.name;
+      prLevelSignals.push({
+        id: `pr-ci-cr:${Number.isSafeInteger(cr.id) ? cr.id : sha256Hex16(String(cr.id ?? i))}`,
+        label: t(lang, 'fg.prLevel.ciFailed', { name: label, sha: ciSha }),
+        epistemic: 'evidenced',
+        signalScope: 'pr_level',
+        stale: Boolean(headInfo.changed),
+        target: { type: 'scope', signalScope: 'pr_level' },
+      });
+    }
+    for (const [i, st] of (ghCi.statuses || []).entries()) {
+      if (st?.state !== 'failed') continue;
+      if (!isSourcePermitted({ kind: 'ci_status', checkName: st.context, sha: ciSha }, scopeCtx)) continue;
+      prLevelSignals.push({
+        id: `pr-ci-st:${sha256Hex16(String(st.context || i))}`,
+        label: t(lang, 'fg.prLevel.ciFailed', { name: st.context || String(i), sha: ciSha }),
+        epistemic: 'evidenced',
+        signalScope: 'pr_level',
+        stale: Boolean(headInfo.changed),
+        target: { type: 'scope', signalScope: 'pr_level' },
+      });
+    }
+    if (ghCi.rollup && ghCi.rollup !== 'passed') {
+      const ciAllRevoked = scopeCtx.ciChecksRevoked && scopeCtx.ciStatusesRevoked && scopeCtx.ciActionsRevoked;
+      if (!ciAllRevoked) {
+        const reasons = [
+          ...(Array.isArray(ghCi.incompleteReasons) ? ghCi.incompleteReasons : []),
+          ...(Array.isArray(ghCi.unverifiedReruns) && ghCi.unverifiedReruns.length ? ['rerun_unverified'] : []),
+        ];
+        prLevelSignals.push({
+          id: `pr-ci-rollup:${ghCi.rollup}`,
+          label: t(lang, 'fg.prLevel.ciIncomplete', {
+            rollup: t(lang, `ci.rollup.${ghCi.rollup}`),
+            sha: ciSha,
+            details: reasons.join(', ') || ghCi.rollup,
+          }),
+          epistemic: 'missing_data',
+          signalScope: 'pr_level',
+          stale: false,
+          target: { type: 'scope', signalScope: 'pr_level' },
+        });
+      }
+    }
+  }
+
+  // 4b. Attached checks: PR-level vs flow-scoped vs unit-scoped.
+  const checks = Array.isArray(model?.metadata?.checks) ? model.metadata.checks : [];
+  for (let i = 0; i < checks.length; i++) {
+    const c = checks[i];
+    if (!c || c.status === 'passed') continue;
+    const failed = c.status === 'failed';
+    const checkSource = {
+      kind: c.path ? 'code' : 'ci_check',
+      path: c.path || '',
+      line: Number.isSafeInteger(c.line) && c.line > 0 ? c.line : 0,
+      side: 'current',
+      nodeId: c.entryNodeId || c.symbol || '',
+      checkName: c.name || '',
+      sha: String(model?.metadata?.headSha || '').slice(0, 8),
+    };
+    if (!isSourcePermitted(checkSource, scopeCtx)) continue;
+
+    if (isCheckPrLevel(c)) {
+      prLevelSignals.push({
+        id: `pr-check:${i}`,
+        label: t(lang, failed ? 'fg.prLevel.checkFailed' : 'fg.prLevel.checkPending', {
+          name: c.name || t(lang, 'fg.prLevel.unnamed'),
+        }),
+        epistemic: failed ? 'evidenced' : 'missing_data',
+        signalScope: 'pr_level',
+        stale: Boolean(headInfo.changed),
+        target: { type: 'scope', signalScope: 'pr_level' },
+      });
+      continue;
+    }
+
+    if (c.flowId || c.entryNodeId || c.signalScope === 'flow') {
+      const sig = {
+        epistemic: failed ? 'evidenced' : 'missing_data',
+        label: c.name || t(lang, failed ? 'fg.signal.flowFailed' : 'fg.signal.flowPending'),
+        blockerCount: failed ? 1 : 0,
+        riskCount: failed ? 0 : 1,
+      };
+      if (c.flowId) addFlowSignal(flowSignalsByFlowId, c.flowId, sig);
+      if (c.entryNodeId && permittedNodesById.has(c.entryNodeId)) {
+        addFlowSignal(flowSignalsByEntryId, c.entryNodeId, sig);
+        if (failed) directEntryProofIds.add(c.entryNodeId);
+      } else if (c.symbol && permittedNodesById.has(c.symbol)) {
+        addFlowSignal(flowSignalsByEntryId, c.symbol, sig);
+        if (failed) directEntryProofIds.add(c.symbol);
+      }
+      continue;
+    }
+
+    // Otherwise unit-scoped (e.g., check bound to a specific changed function like pricing.ts::calculateTotal).
+    const unit = findAstUnitForLocation(c.path, c.line, c.symbol);
+    if (unit) {
+      unit.unitSignals.push({
+        id: `unit-check:${i}`,
+        epistemic: failed ? 'evidenced' : 'missing_data',
+        label: c.name || t(lang, failed ? 'fg.signal.unitFailed' : 'fg.signal.unitPending'),
+        riskCount: failed ? 1 : 0,
+        blockerCount: 0,
+      });
+    }
+  }
+
+  // 4c. Manual testsFailed flag (PR-level).
+  if (safeReview.testsFailed) {
+    prLevelSignals.push({
+      id: 'pr-review:tests-failed',
+      label: t(lang, 'fg.prLevel.reviewerTestsFailed'),
+      epistemic: 'evidenced',
+      signalScope: 'pr_level',
+      stale: Boolean(headInfo.changed),
+      target: { type: 'scope', signalScope: 'pr_level' },
+    });
+  }
+
+  // 4d. Behavior cases from assess() (flow-scoped strictly to matching entry node or flowId).
+  const cases = Array.isArray(computedAdvice?.cases) ? computedAdvice.cases : [];
+  for (const c of cases) {
+    if (!c) continue;
+    const sc = c.scenario;
+    if (!sc) continue;
+    if (!c.demo && wrongEvidenceScope) continue;
+    const scPath = normalizeRelativePath(sc.path || '');
+    const scLine = Number.isSafeInteger(sc.line) && sc.line > 0 ? sc.line : 0;
+    if (
+      scPath &&
+      !isSourcePermitted({ kind: 'behavior', path: scPath, line: scLine, side: 'current' }, scopeCtx)
+    ) {
+      continue;
+    }
+    const rowIds = Array.isArray(c.row?.ids) ? c.row.ids : [];
+    const matchingEntryIds = new Set();
+    if (sc.entryNodeId && permittedNodesById.has(sc.entryNodeId)) matchingEntryIds.add(sc.entryNodeId);
+    for (const candidateName of [sc.testId, sc.id]) {
+      if (!candidateName) continue;
+      for (const nid of permittedNodeByName.get(candidateName) || []) {
+        matchingEntryIds.add(nid);
+      }
+    }
+    if (matchingEntryIds.size === 0 && sc.flowId) {
+      if (c.state === 'fail' || c.state === 'pass') {
+        addFlowSignal(flowSignalsByFlowId, sc.flowId, {
+          epistemic: 'evidenced',
+          label: t(lang, c.state === 'fail' ? 'fg.signal.caseFailed' : 'fg.signal.casePassed', {
+            req: c.row?.requirementId || sc.id || 'case',
+          }),
+          blockerCount: c.state === 'fail' ? 1 : 0,
+          riskCount: 0,
+        });
+      }
+      continue;
+    }
+    for (const eid of matchingEntryIds) {
+      if (c.state === 'fail') {
+        directEntryProofIds.add(eid);
+        addFlowSignal(flowSignalsByEntryId, eid, {
+          epistemic: 'evidenced',
+          label: t(lang, 'fg.signal.caseFailed', { req: c.row?.requirementId || sc.id || 'case' }),
+          blockerCount: 1,
+          riskCount: 0,
+        });
+      } else if (c.state === 'pass') {
+        // Direct passing proof marks entry node as evidenced membership (still 0 blocker).
+        directEntryProofIds.add(eid);
+      }
+    }
+    // Check explicit row fail bound to an entry node separately below.
+    void rowIds;
+  }
+
+  // 4e. Reviewer-marked FAIL checklist rows bound to permitted entry nodes.
+  for (const r of safeRows) {
+    if (safeReview.results?.[r.key]?.status !== 'fail') continue;
+    const ids = Array.isArray(r.ids) ? r.ids.filter(Boolean) : [];
+    const permittedIds = ids.filter((nid) => permittedNodesById.has(nid));
+    if (permittedIds.length === 0) continue;
+    for (const nid of permittedIds) {
+      if (astUnitsById.has(nid)) {
+        astUnitsById.get(nid).unitSignals.push({
+          id: `unit-row-fail:${sha256Hex16(String(r.key))}`,
+          epistemic: 'evidenced',
+          label: t(lang, 'fg.signal.reviewerRowFail'),
+          riskCount: 1,
+          blockerCount: 0,
+        });
+      } else {
+        directEntryProofIds.add(nid);
+        addFlowSignal(flowSignalsByEntryId, nid, {
+          epistemic: 'evidenced',
+          label: t(lang, 'fg.signal.reviewerRowFail'),
+          blockerCount: 1,
+          riskCount: 0,
+        });
+      }
+    }
+  }
+
+  // 4f. AST / syntax / contract / AI advice items -> unit-scoped signals only.
+  const unitRules = new Set(['syntax', 'contract', 'guard', 'await', 'removed', 'frequency', 'branch', 'return', 'ai']);
+  for (const item of computedAdvice?.items || []) {
+    if (!item || !unitRules.has(item.rule)) continue;
+    const loc = parseLocationParts(item.location);
+    const targetNodeId = item.node || loc.nodeId || '';
+    const targetPath = loc.path || (targetNodeId.includes('::') ? normalizeRelativePath(targetNodeId.split('::')[0]) : '');
+    if (
+      targetPath &&
+      !isSourcePermitted(
+        { kind: item.rule === 'ai' ? 'ai' : 'ast', path: targetPath, nodeId: targetNodeId, line: loc.line || null },
+        scopeCtx,
+      )
+    ) {
+      continue;
+    }
+    const unit = findAstUnitForLocation(targetPath, loc.line, targetNodeId);
+    if (!unit) continue;
+    const isHigh = item.tier === 'block' || item.kind === 'block';
+    unit.unitSignals.push({
+      id: `unit-adv:${sha256Hex16(String(item.id || `${item.rule}:${unit.id}`))}`,
+      epistemic: item.rule === 'ai' ? 'inference' : isHigh ? 'evidenced' : 'inference',
+      label: activeRevocation
+        ? t(lang, 'fg.signal.unitFiltered', { rule: item.rule })
+        : item.title || t(lang, 'fg.signal.unitFiltered', { rule: item.rule }),
+      riskCount: 1,
+      blockerCount: 0,
+    });
+  }
+
+  // --- 5. Construct flows from model.impacts (Source A) & unrooted changed prod entries (Source B) ---
+  const rawFlowSpecs = [];
+  const usedImpactRoots = new Set();
+
+  for (const imp of model?.impacts || []) {
+    if (!imp || imp.test) continue;
+    const snapshot = Array.isArray(imp.current) && imp.current.length ? 'current' : 'old';
+    const rawIds = snapshot === 'current' ? imp.current : imp.old || [];
+    if (!Array.isArray(rawIds) || rawIds.length === 0) continue;
+
+    const permittedChainIds = rawIds.filter((nid) => permittedNodesById.has(nid));
+    if (permittedChainIds.length === 0) continue;
+
+    // Partition permittedChainIds into contiguous segments connected by REAL permitted edges in the same snapshot.
+    const segments = [];
+    let curSeg = [permittedChainIds[0]];
+    for (let i = 1; i < permittedChainIds.length; i++) {
+      const prev = permittedChainIds[i - 1];
+      const curr = permittedChainIds[i];
+      if (edgeSet[snapshot].has(`${prev}->${curr}`)) {
+        curSeg.push(curr);
+      } else {
+        segments.push(curSeg);
+        curSeg = [curr];
+      }
+    }
+    segments.push(curSeg);
+
+    const removedAny = permittedChainIds.length < rawIds.length;
+    const chainInterrupted = segments.length > 1;
+    const directEdgeControl = Boolean(removedAny && !chainInterrupted && permittedChainIds.length >= 2);
+    const entryId = permittedChainIds[0];
+    usedImpactRoots.add(entryId);
+
+    // Collect reachable changed AST members strictly from contiguous permitted edges.
+    const memberHopMap = new Map();
+    const visitReachable = (snap, seeds, baseHop = 0) => {
+      const visited = new Set(seeds);
+      const queue = seeds.map((id) => ({ id, hop: baseHop }));
+      for (let q = 0; q < queue.length; q++) {
+        const { id, hop } = queue[q];
+        if (astUnitsById.has(id)) {
+          const prevHop = memberHopMap.get(id);
+          if (prevHop == null || hop < prevHop) memberHopMap.set(id, hop);
+        }
+        for (const nextId of adj[snap].get(id) || []) {
+          if (!visited.has(nextId)) {
+            visited.add(nextId);
+            queue.push({ id: nextId, hop: hop + 1 });
+          }
+        }
+      }
+    };
+
+    if (chainInterrupted) {
+      // Keep members per contiguous segment, marking disconnected members as interrupted.
+      for (const seg of segments) {
+        visitReachable(snapshot, seg, seg === segments[0] ? 0 : 1);
+      }
+    } else {
+      // Preserve hop order from the impact chain first, then downstream changed AST helpers.
+      for (let i = 0; i < permittedChainIds.length; i++) {
+        const nid = permittedChainIds[i];
+        if (astUnitsById.has(nid)) memberHopMap.set(nid, i);
+      }
+      const tailId = permittedChainIds[permittedChainIds.length - 1];
+      const visited = new Set(permittedChainIds);
+      const queue = [{ id: tailId, hop: permittedChainIds.length - 1 }];
+      for (let q = 0; q < queue.length; q++) {
+        const { id, hop } = queue[q];
+        for (const nextId of adj[snapshot].get(id) || []) {
+          if (visited.has(nextId)) continue;
+          visited.add(nextId);
+          if (astUnitsById.has(nextId) && !memberHopMap.has(nextId)) {
+            memberHopMap.set(nextId, hop + 1);
+          }
+          queue.push({ id: nextId, hop: hop + 1 });
+        }
+      }
+      // Include removed old-side AST callees reachable on the 'old' snapshot (never stitched into 'current' chain).
+      if (snapshot === 'current' && Array.isArray(imp.old) && imp.old.length > 0) {
+        const oldTail = imp.old[imp.old.length - 1];
+        if (permittedNodesById.has(oldTail) && permittedNodesById.get(oldTail).oldOk) {
+          for (const nextId of adj.old.get(oldTail) || []) {
+            const unit = astUnitsById.get(nextId);
+            if (unit && unit.state === 'removed' && !memberHopMap.has(nextId)) {
+              memberHopMap.set(nextId, permittedChainIds.length);
+            }
+          }
+        }
+      }
+    }
+
+    if (memberHopMap.size === 0) continue;
+
+    rawFlowSpecs.push({
+      explicitFlowId: imp.flowId || null,
+      snapshot,
+      entryId,
+      permittedChainIds,
+      segments,
+      chainInterrupted,
+      directEdgeControl,
+      removedAny,
+      fromOldHead: !imp.isLatestHead,
+      memberHopMap,
+      isImpactDerived: true,
+    });
+  }
+
+  // Source B: production AST changed entries not covered by model.impacts roots with in-degree 0 calling changed AST nodes.
+  for (const unit of astUnits) {
+    if (unit.test || usedImpactRoots.has(unit.id)) continue;
+    const snap = unit.side === 'old' ? 'old' : 'current';
+    if ((inDegreeProd[snap].get(unit.id) || 0) > 0) continue;
+    const callees = (adj[snap].get(unit.id) || []).filter((cid) => astUnitsById.has(cid));
+    const hasDirectProof = directEntryProofIds.has(unit.id) || flowSignalsByEntryId.has(unit.id);
+    if (callees.length === 0 && !hasDirectProof) continue;
+
+    const memberHopMap = new Map([[unit.id, 0]]);
+    const visited = new Set([unit.id]);
+    const queue = [{ id: unit.id, hop: 0 }];
+    for (let q = 0; q < queue.length; q++) {
+      const { id, hop } = queue[q];
+      for (const nextId of adj[snap].get(id) || []) {
+        if (visited.has(nextId)) continue;
+        visited.add(nextId);
+        if (astUnitsById.has(nextId)) memberHopMap.set(nextId, hop + 1);
+        queue.push({ id: nextId, hop: hop + 1 });
+      }
+    }
+    if (snap === 'current') {
+      for (const nextId of adj.old.get(unit.id) || []) {
+        const calUnit = astUnitsById.get(nextId);
+        if (calUnit && calUnit.state === 'removed' && !memberHopMap.has(nextId)) {
+          memberHopMap.set(nextId, 1);
+        }
+      }
+    }
+
+    const firstCallee = callees[0];
+    const chainIds = firstCallee ? [unit.id, firstCallee] : [unit.id];
+    rawFlowSpecs.push({
+      explicitFlowId: null,
+      snapshot: snap,
+      entryId: unit.id,
+      permittedChainIds: chainIds,
+      segments: [chainIds],
+      chainInterrupted: false,
+      directEdgeControl: false,
+      removedAny: false,
+      fromOldHead: Boolean(unit.stale),
+      memberHopMap,
+      isImpactDerived: false,
+    });
+  }
+
+  // Materialize permitted flows with strict 2-axis epistemic separation.
+  const permittedFlows = [];
+  const nodeToFlows = new Map();
+
+  for (const spec of rawFlowSpecs) {
+    const flowId =
+      spec.explicitFlowId ||
+      `flow:${sha256Hex16(`${spec.snapshot}:${spec.permittedChainIds.join('|')}`)}`;
+    const flowStale = Boolean(headInfo.changed && spec.fromOldHead);
+    const entryMeta = permittedNodesById.get(spec.entryId);
+    const entryLabel = entryMeta?.node?.name || entryMeta?.path || spec.entryId;
+
+    const flowSigList = [
+      ...(flowSignalsByEntryId.get(spec.entryId) || []),
+      ...(spec.explicitFlowId ? flowSignalsByFlowId.get(spec.explicitFlowId) || [] : []),
+    ];
+    const hasDirectEntryProof =
+      !flowStale && !spec.chainInterrupted && (directEntryProofIds.has(spec.entryId) || flowSigList.some((s) => s.epistemic === 'evidenced'));
+
+    const primarySegmentSet = new Set(spec.segments[0] || []);
+    const members = [];
+    let unitRiskCount = 0;
+
+    for (const [unitId, hopOrder] of spec.memberHopMap.entries()) {
+      const unit = astUnitsById.get(unitId);
+      if (!unit) continue;
+
+      // Axis 1 (membershipEpistemic):
+      // - Interrupted segment disconnect -> missing_data.
+      // - Entry node (hop 0) with direct snapshot proof -> evidenced.
+      // - Everything linked via static call graph -> ALWAYS inference (even when flow test fails!).
+      const isEntryDirect =
+        !spec.chainInterrupted && unitId === spec.entryId && hasDirectEntryProof;
+      const inInterruptedDisconnect = spec.chainInterrupted && !primarySegmentSet.has(unitId);
+      const memberEp =
+        spec.chainInterrupted && inInterruptedDisconnect
+          ? 'missing_data'
+          : spec.chainInterrupted
+            ? 'missing_data'
+            : isEntryDirect
+              ? 'evidenced'
+              : 'inference';
+
+      const membershipNote = spec.chainInterrupted
+        ? t(lang, 'fg.member.interruptedNote')
+        : isEntryDirect
+          ? t(lang, 'fg.member.directProofNote')
+          : t(lang, 'fg.member.staticGraphNote');
+
+      const bestUnitSig =
+        unit.unitSignals.length > 0
+          ? unit.unitSignals.find((s) => s.epistemic === 'evidenced') || unit.unitSignals[0]
+          : null;
+      if (!flowStale) unitRiskCount += unit.unitSignals.reduce((acc, s) => acc + (s.riskCount || 0), 0);
+
+      const memberPriority = bestUnitSig ? 1 : isEntryDirect && flowSigList.some((s) => s.blockerCount > 0) ? 0 : 2;
+      members.push({
+        unitId: unit.id,
+        id: `${flowId}::${unit.id}`,
+        symbol: unit.symbol,
+        path: unit.path,
+        line: unit.line,
+        endLine: unit.endLine,
+        side: unit.side,
+        hopOrder,
+        priorityRank: memberPriority,
+        membershipEpistemic: memberEp,
+        epistemicRank: EPISTEMIC_RANK[memberEp] ?? 3,
+        membershipNote,
+        unitSignal: bestUnitSig
+          ? {
+              epistemic: bestUnitSig.epistemic,
+              label: bestUnitSig.label,
+              riskCount: unit.unitSignals.reduce((acc, s) => acc + (s.riskCount || 0), 0),
+              blockerCount: 0,
+            }
+          : null,
+        stale: Boolean(flowStale || unit.stale),
+        canonicalKey: unit.canonicalKey,
+        target: {
+          ...unit.target,
+          oldSnapshot: Boolean(flowStale || unit.stale),
+          oldHeadSha: flowStale || unit.stale ? headInfo.oldSha : '',
+          newHeadSha: flowStale || unit.stale ? headInfo.newSha : '',
+        },
+        sharedCount: 1,
+        sharedTag: '',
+        sharedNote: '',
+      });
+    }
+
+    if (members.length === 0) continue;
+    members.sort(compareFlowMembers);
+
+    const flowBlockerCount = flowStale
+      ? 0
+      : flowSigList.reduce((acc, s) => acc + (s.blockerCount || 0), 0);
+    const flowSignalRisk = flowStale
+      ? 0
+      : flowSigList.reduce((acc, s) => acc + (s.riskCount || 0), 0);
+    const totalRiskCount = flowStale ? 0 : flowSignalRisk + unitRiskCount;
+
+    // Axis 2 (signalEpistemic): independent from membershipEpistemic.
+    let signalEp = 'none';
+    let signalLabel = t(lang, 'fg.signal.none');
+    if (flowStale) {
+      signalEp = 'missing_data';
+      signalLabel = t(lang, 'fg.badge.stale');
+    } else if (flowSigList.length > 0) {
+      const topSig = flowSigList.find((s) => s.blockerCount > 0) || flowSigList[0];
+      signalEp = topSig.epistemic;
+      signalLabel = topSig.label;
+    } else if (unitRiskCount > 0) {
+      signalEp = 'evidenced';
+      signalLabel = t(lang, 'fg.signal.unitOnly');
+    }
+
+    // Header membership badge: Mixed if combining evidenced entry + static inference edges.
+    const allDirect = members.every((m) => m.membershipEpistemic === 'evidenced');
+    const hasDirect = members.some((m) => m.membershipEpistemic === 'evidenced');
+    const hasInfer = members.some((m) => m.membershipEpistemic === 'inference');
+    const membershipMixed = !spec.chainInterrupted && hasDirect && hasInfer;
+    const flowMembershipEp = spec.chainInterrupted
+      ? 'missing_data'
+      : allDirect
+        ? 'evidenced'
+        : 'inference';
+
+    const priorityRank = flowStale
+      ? 2
+      : flowBlockerCount > 0
+        ? 0
+        : totalRiskCount > 0 || spec.chainInterrupted
+          ? 1
+          : 3;
+
+    const chainLabels = spec.permittedChainIds.map((nid) => {
+      const pm = permittedNodesById.get(nid);
+      return { id: nid, label: pm?.node?.name || pm?.path || nid };
+    });
+
+    // Neutral flow title strictly from remaining permitted endpoints (0 canary when B is revoked).
+    const endpointLabels = spec.segments.map((seg) => {
+      const first = permittedNodesById.get(seg[0]);
+      return first?.node?.name || first?.path || seg[0];
+    });
+    const lastId = spec.permittedChainIds[spec.permittedChainIds.length - 1];
+    const lastMeta = permittedNodesById.get(lastId);
+    const lastLabel = lastMeta?.node?.name || lastMeta?.path || lastId;
+    if (spec.chainInterrupted && endpointLabels.length >= 2 && endpointLabels[endpointLabels.length - 1] !== lastLabel) {
+      endpointLabels[endpointLabels.length - 1] = lastLabel;
+    }
+    const flowName = spec.chainInterrupted
+      ? t(lang, 'fg.flow.interruptedTitle', { endpoints: endpointLabels.join(', ') })
+      : t(lang, 'fg.flow.title', { entry: entryLabel });
+
+    const flowObj = {
+      id: flowId,
+      canonicalKey: `${entryMeta?.path || ''}\u0000${entryMeta?.node?.current?.line || entryMeta?.node?.old?.line || 0}\u0000${flowId}`,
+      name: flowName,
+      priorityRank,
+      blockerCount: flowBlockerCount,
+      riskCount: totalRiskCount,
+      membershipEpistemic: flowMembershipEp,
+      membershipMixed,
+      signalEpistemic: signalEp,
+      signalLabel,
+      epistemicRank: EPISTEMIC_RANK[spec.chainInterrupted ? 'missing_data' : flowMembershipEp] ?? 3,
+      stale: flowStale,
+      oldHeadSha: flowStale ? headInfo.oldSha : '',
+      newHeadSha: flowStale ? headInfo.newSha : '',
+      chain: chainLabels,
+      chainInterrupted: spec.chainInterrupted,
+      directEdgeControl: spec.directEdgeControl,
+      members,
+    };
+    permittedFlows.push(flowObj);
+
+    for (const m of members) {
+      if (!nodeToFlows.has(m.unitId)) nodeToFlows.set(m.unitId, []);
+      nodeToFlows.get(m.unitId).push({
+        id: flowObj.id,
+        name: flowObj.name,
+        hasBlocker: flowBlockerCount > 0,
+      });
+    }
+  }
+
+  // --- 6. Annotate shared changes strictly from permitted flows only (0 leak of revoked flows) ---
+  const assignedUnitIds = new Set();
+  const sharedMap = new Map();
+
+  for (const fl of permittedFlows) {
+    for (const mem of fl.members) {
+      assignedUnitIds.add(mem.unitId);
+      const peers = nodeToFlows.get(mem.unitId) || [];
+      mem.sharedCount = peers.length;
+      if (peers.length > 1) {
+        const otherFlows = peers.filter((p) => p.id !== fl.id).map((p) => p.name);
+        const otherFailed = peers.filter((p) => p.id !== fl.id && p.hasBlocker).map((p) => p.name);
+        mem.sharedTag = t(lang, 'fg.shared.tag', { count: peers.length });
+        mem.sharedNote =
+          otherFailed.length > 0
+            ? t(lang, 'fg.shared.noteWithBlocker', {
+                flows: otherFlows.join(', '),
+                failedFlows: otherFailed.join(', '),
+              })
+            : t(lang, 'fg.shared.listOnly', {
+                count: peers.length,
+                flows: peers.map((p) => p.name).join(', '),
+              });
+
+        if (!sharedMap.has(mem.unitId)) {
+          sharedMap.set(mem.unitId, {
+            id: `shared::${mem.unitId}`,
+            unitId: mem.unitId,
+            symbol: mem.symbol,
+            path: mem.path,
+            line: mem.line,
+            endLine: mem.endLine,
+            side: mem.side,
+            title: `${mem.symbol} · ${mem.path}:${mem.line}`,
+            reason: t(lang, 'fg.shared.listOnly', {
+              count: peers.length,
+              flows: peers.map((p) => p.name).join(', '),
+            }),
+            membershipEpistemic: 'inference',
+            epistemicRank: EPISTEMIC_RANK.inference,
+            priorityRank: otherFailed.length > 0 || fl.blockerCount > 0 ? 0 : 1,
+            kindRank: 0,
+            sharedCount: peers.length,
+            stale: mem.stale,
+            oldHeadSha: mem.stale ? headInfo.oldSha : '',
+            newHeadSha: mem.stale ? headInfo.newSha : '',
+            canonicalKey: mem.canonicalKey,
+            target: mem.target,
+          });
+        }
+      }
+    }
+  }
+
+  // --- 7. Unassigned: permitted changed AST units not in any flow + uncovered hunks + binary/truncated files ---
+  const unassigned = [];
+  for (const unit of astUnits) {
+    if (assignedUnitIds.has(unit.id)) continue;
+    unassigned.push({
+      id: `unassigned::${unit.id}`,
+      kind: 'ast',
+      isBinaryOrTruncated: false,
+      path: unit.path,
+      line: unit.line,
+      endLine: unit.endLine,
+      side: unit.side,
+      title: `${unit.symbol} · ${unit.path}:${unit.line}`,
+      reason: t(lang, 'fg.reason.unassignedAst'),
+      epistemic: 'missing_data',
+      epistemicRank: EPISTEMIC_RANK.missing_data,
+      priorityRank: unit.unitSignals.length > 0 ? 1 : 2,
+      kindRank: 0,
+      stale: unit.stale,
+      oldHeadSha: unit.stale ? headInfo.oldSha : '',
+      newHeadSha: unit.stale ? headInfo.newSha : '',
+      canonicalKey: unit.canonicalKey,
+      target: unit.target,
+      altTarget: null,
+      curTarget: unit.side === 'current' ? unit.target : null,
+      oldTarget: unit.side === 'old' ? unit.target : null,
+      missingSides: [],
+    });
+  }
+  for (const hk of uncoveredHunks) unassigned.push(hk);
+  for (const fu of fileLevelUnits) unassigned.push(fu);
+
+  permittedFlows.sort(compareFlowGroups);
+  const sharedChanges = [...sharedMap.values()].sort(compareFlowFlatItems);
+  unassigned.sort(compareFlowFlatItems);
+
+  const validFlows = permittedFlows.filter((f) => !f.stale);
+  const staleFlows = permittedFlows.filter((f) => f.stale);
+  const riskFlows = validFlows.filter(
+    (f) => f.blockerCount > 0 || f.riskCount > 0 || f.chainInterrupted,
+  );
+
+  const counts = {
+    astUnits: astUnits.length,
+    uncoveredHunks: uncoveredHunks.length,
+    fileLevelUnits: fileLevelUnits.length,
+    unique: astUnits.length + uncoveredHunks.length + fileLevelUnits.length,
+    assignedUnique: assignedUnitIds.size,
+    shared: sharedChanges.length,
+    unassigned: unassigned.length,
+    flows: validFlows.length,
+    stale: staleFlows.length,
+  };
+
+  const zeroFlowsIncomplete = Boolean(
+    !headInfo.changed &&
+      permittedFlows.length === 0 &&
+      (computedAdvice.status !== 'ready' ||
+        isGitHubScopeIncomplete(model) ||
+        isLocalGitScopeIncomplete(model) ||
+        prLevelSignals.some((s) => s.epistemic === 'missing_data')),
+  );
+
+  // Neutral guard for any hidden blocker info under revocation.
+  const neutralHiddenCount = activeRevocation
+    ? Number.isSafeInteger(overview?.neutralRevokedBlockers)
+      ? overview.neutralRevokedBlockers
+      : 0
+    : 0;
+
+  return {
+    lang,
+    headChanged: headInfo.changed,
+    oldHeadSha: headInfo.oldSha,
+    newHeadSha: headInfo.newSha,
+    fullRevoked: false,
+    neutralCard: null,
+    flows: permittedFlows,
+    validFlows,
+    riskFlows,
+    sharedChanges,
+    unassigned,
+    prLevelSignals,
+    zeroFlowsIncomplete,
+    neutralHiddenCount,
+    counts,
+  };
+}

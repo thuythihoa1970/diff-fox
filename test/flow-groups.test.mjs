@@ -1,0 +1,804 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import { assess, findings } from '../src/advice.mjs';
+import { analyze } from '../src/analyze.mjs';
+import { buildBusinessSummary } from '../src/business-summary.mjs';
+import { proofKey, recordProof } from '../src/decisions.mjs';
+import {
+  buildFlowGroups,
+  compareFlowFlatItems,
+  compareFlowGroups,
+  compareFlowMembers,
+  extractDiffHunks,
+  getFlowGroupsTabItems,
+  subtractCoveredSpans,
+} from '../src/flow-groups.mjs';
+import { createLocalRepoRegistry, inspectLocalRepo, loadLocalGitReview } from '../src/git-local.mjs';
+import { loadPublicGitHubPr } from '../src/github-pr.mjs';
+import { applyPrivateFullScrub, applyPrivatePartialRevocation } from '../src/github-private-state.mjs';
+import { createDefaultPrivateFixtureState } from '../fixtures/github-private.mjs';
+import { t } from '../src/i18n.mjs';
+import { checklist } from '../src/review.mjs';
+import { buildRiskOverview } from '../src/risk-overview.mjs';
+import { renderFlowGroups } from '../web/flow-groups.js';
+
+const BASE_SHA = '1'.repeat(40);
+const MERGE_BASE_SHA = '2'.repeat(40);
+const HEAD_SHA = 'a'.repeat(40);
+
+function assertCountInvariants(fg, label = '') {
+  const c = fg.counts;
+  assert.equal(
+    c.unique,
+    c.astUnits + c.uncoveredHunks + c.fileLevelUnits,
+    `[${label}] unique must equal astUnits + uncoveredHunks + fileLevelUnits`,
+  );
+  assert.equal(
+    c.unique,
+    c.assignedUnique + c.unassigned,
+    `[${label}] unique must equal assignedUnique + unassigned`,
+  );
+  assert.ok(
+    c.shared <= c.assignedUnique,
+    `[${label}] shared (${c.shared}) must be <= assignedUnique (${c.assignedUnique})`,
+  );
+  assert.equal(c.flows, fg.validFlows.length, `[${label}] counts.flows must equal validFlows.length`);
+  assert.equal(
+    c.stale,
+    fg.flows.filter((f) => f.stale).length,
+    `[${label}] counts.stale must equal stale flows count`,
+  );
+}
+
+function makeSample() {
+  const model = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'web', 'sample.json'), 'utf8'));
+  const rows = checklist(model, model.metadata?.task || '');
+  const review = {
+    results: {},
+    findings: {},
+    notes: [],
+    viewed: [],
+    confirm: false,
+    testsFailed: false,
+    fixture: true,
+    task: model.metadata.task,
+  };
+  return { model, rows, review };
+}
+
+function jsonResp(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    async json() {
+      return structuredClone(body);
+    },
+    async text() {
+      return JSON.stringify(body);
+    },
+    clone() {
+      return jsonResp(body, status);
+    },
+  };
+}
+
+function rawResp(text, status = 200) {
+  const bytes = new TextEncoder().encode(String(text));
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    async arrayBuffer() {
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    },
+    clone() {
+      return rawResp(text, status);
+    },
+  };
+}
+
+test('AC1/AC3/AC7: pure browser-safe engine, EN/VI key parity, assess() unmutated, sample EN<->VI deterministic order, 0 DF-705 clustering', () => {
+  const engineSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'flow-groups.mjs'), 'utf8');
+  assert.doesNotMatch(engineSrc, /from\s+['"]node:/, 'src/flow-groups.mjs must have 0 node:* imports');
+  assert.doesNotMatch(engineSrc, /\bfetch\s*\(/, 'src/flow-groups.mjs must have 0 fetch() calls');
+
+  const i18nSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'i18n.mjs'), 'utf8');
+  const fgKeys = [...new Set([...i18nSrc.matchAll(/'(fg\.[^']+)':/g)].map((m) => m[1]))];
+  assert.ok(fgKeys.length >= 60, `Expected >=60 fg.* keys, got ${fgKeys.length}`);
+  for (const k of fgKeys) {
+    assert.notEqual(t('en', k), k, `Missing EN key: ${k}`);
+    assert.notEqual(t('vi', k), k, `Missing VI key: ${k}`);
+  }
+
+  // Direct comparator checks
+  assert.equal(compareFlowGroups({ priorityRank: 0, blockerCount: 1, riskCount: 0, epistemicRank: 1, canonicalKey: 'b' }, { priorityRank: 1, blockerCount: 0, riskCount: 2, epistemicRank: 1, canonicalKey: 'a' }) < 0, true);
+  assert.equal(compareFlowMembers({ priorityRank: 1, hopOrder: 0, epistemicRank: 1, canonicalKey: 'z' }, { priorityRank: 1, hopOrder: 1, epistemicRank: 1, canonicalKey: 'a' }) < 0, true);
+  assert.equal(compareFlowFlatItems({ priorityRank: 2, kindRank: 0, epistemicRank: 2, canonicalKey: 'z' }, { priorityRank: 2, kindRank: 1, epistemicRank: 2, canonicalKey: 'a' }) < 0, true);
+
+  const { model, rows, review } = makeSample();
+  const modelSnapshot = JSON.stringify(model);
+  const advEn = assess(model, rows, review, findings(model, { lang: 'en' }), { lang: 'en' });
+  const verdictBefore = JSON.stringify({ status: advEn.status, counts: advEn.counts, pending: advEn.pending });
+  const ovEn = buildRiskOverview(model, rows, review, advEn, { lang: 'en' });
+  const fgEn = buildFlowGroups(model, rows, review, advEn, ovEn, { lang: 'en' });
+
+  const advVi = assess(model, rows, review, findings(model, { lang: 'vi' }), { lang: 'vi' });
+  const ovVi = buildRiskOverview(model, rows, review, advVi, { lang: 'vi' });
+  const fgVi = buildFlowGroups(model, rows, review, advVi, ovVi, { lang: 'vi' });
+
+  assert.equal(JSON.stringify(model), modelSnapshot, 'buildFlowGroups must not mutate model');
+  assert.equal(
+    JSON.stringify({ status: advEn.status, counts: advEn.counts, pending: advEn.pending }),
+    verdictBefore,
+    'buildFlowGroups must not mutate assess()',
+  );
+
+  assertCountInvariants(fgEn, 'sample-en');
+  assertCountInvariants(fgVi, 'sample-vi');
+
+  for (const tab of ['priority', 'risk', 'shared', 'unassigned']) {
+    assert.deepEqual(
+      getFlowGroupsTabItems(fgVi, tab, true).map((x) => x.id),
+      getFlowGroupsTabItems(fgEn, tab, true).map((x) => x.id),
+      `EN/VI order mismatch for tab ${tab}`,
+    );
+  }
+
+  // sample.json: renewPlan & previewCart have failing flow-scoped cases; submitOrder passes (no blocker overflow!)
+  const renewFlow = fgEn.flows.find((f) => f.name.includes('renewPlan'));
+  const cartFlow = fgEn.flows.find((f) => f.name.includes('previewCart'));
+  const submitFlow = fgEn.flows.find((f) => f.name.includes('submitOrder'));
+  assert.ok(renewFlow && cartFlow && submitFlow);
+  assert.equal(renewFlow.blockerCount, 1);
+  assert.equal(cartFlow.blockerCount, 1);
+  assert.equal(submitFlow.blockerCount, 0, 'Flow failure in renewPlan/previewCart must NOT spill into submitOrder');
+  assert.equal(renewFlow.membershipEpistemic, 'inference', 'Static call graph edge stays inference even when test fails');
+  assert.equal(renewFlow.signalEpistemic, 'evidenced', 'Direct failing case proves signal axis');
+
+  // Shared change calculateTotal appears in sharedChanges; pricing.ts line 1 import is uncovered hunk in unassigned
+  assert.ok(fgEn.sharedChanges.some((s) => s.symbol === 'calculateTotal'));
+  assert.ok(fgEn.unassigned.some((u) => u.kind === 'hunk' && u.path === 'pricing.ts'));
+
+  const html = renderFlowGroups(fgEn, { tab: 'priority', expanded: true, lang: 'en' });
+  assert.match(html, /id="fg-counts-bar"/);
+  assert.doesNotMatch(html, /Outlier in repetitive group/i);
+  assert.doesNotMatch(html, /cluster/i);
+});
+
+test('AC2: subtractCoveredSpans, mixed file (AST + 2-sided hunk + deleted-only hunk + covered AST hunk + binary/truncated), missingSides', () => {
+  assert.deepEqual(subtractCoveredSpans([1, 10], [[3, 5], [8, 9]]), [[1, 2], [6, 7], [10, 10]]);
+  assert.deepEqual(subtractCoveredSpans([24, 31], [[24, 39]]), []);
+  assert.deepEqual(subtractCoveredSpans([1, 4], []), [[1, 4]]);
+
+  const beforeFile = [
+    "import { legacyRate } from './rates';", // L1 (non-AST import line)
+    "import { legacyCap } from './caps';", // L2 (non-AST import line)
+    '', // L3
+    'export function applyDiscount(price: number) {', // L4
+    '  return price * 0.9;', // L5
+    '}', // L6
+    '', // L7
+    '// legacy trailing comment A', // L8 (non-AST deleted-only comment)
+    '// legacy trailing comment B', // L9
+  ].join('\n') + '\n';
+  const afterFile = [
+    "import { nextRate } from './rates';", // L1 (non-AST import line)
+    "import { nextCap } from './caps';", // L2 (non-AST import line)
+    "import { nextFee } from './fees';", // L3 (non-AST import line)
+    '', // L4
+    'export function applyDiscount(price: number) {', // L5
+    '  return price * 0.85;', // L6
+    '}', // L7
+  ].join('\n') + '\n';
+
+  const model = analyze(
+    new Map([['src/pricing/discount.ts', beforeFile]]),
+    new Map([['src/pricing/discount.ts', afterFile]]),
+    {
+      repo: 'acme/mixed',
+      pr: '818',
+      base: 'main',
+      head: 'feat/mixed',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      title: 'Mixed file coverage',
+      skipped: ['assets/receipt-logo.bin'],
+    },
+  );
+  // Add a truncated file entry
+  model.files.push({
+    path: 'src/generated/currency-table.ts',
+    added: 5000,
+    removed: 0,
+    old: null,
+    current: null,
+    truncated: true,
+    fileKind: 'truncated',
+  });
+
+  // Verify extractDiffHunks groups adjacent lines cleanly
+  const hunks = extractDiffHunks(model.files.find((f) => f.path === 'src/pricing/discount.ts'));
+  assert.ok(hunks.length >= 2);
+
+  const fg = buildFlowGroups(model, [], {}, null, null, { lang: 'en' });
+  assertCountInvariants(fg, 'mixed-file');
+
+  // 1 AST unit (applyDiscount), NO double-count for hunk inside applyDiscount body
+  assert.equal(fg.counts.astUnits, 1);
+  // Uncovered top-level 2-sided hunk counted as 1 + deleted-only old hunk counted as 1
+  const discHunks = fg.unassigned.filter((u) => u.kind === 'hunk' && u.path === 'src/pricing/discount.ts');
+  assert.equal(discHunks.length, 2, `Expected 2 uncovered hunks (2-sided top + deleted-only bottom), got ${discHunks.length}`);
+  const twoSided = discHunks.find((h) => h.curTarget && h.oldTarget);
+  const deletedOnly = discHunks.find((h) => !h.curTarget && h.oldTarget);
+  assert.ok(twoSided, 'Two-sided hunk must keep BOTH curTarget and oldTarget while counting as 1 unit');
+  assert.ok(deletedOnly, 'Deleted-only hunk must open old side');
+  assert.equal(fg.counts.fileLevelUnits, 2, 'Binary + truncated must each count as 1 file-level unit');
+  assert.ok(fg.unassigned.some((u) => u.kind === 'file' && u.path === 'assets/receipt-logo.bin' && u.fileKind === 'binary'));
+  assert.ok(fg.unassigned.some((u) => u.kind === 'file' && u.path === 'src/generated/currency-table.ts' && u.fileKind === 'truncated'));
+
+  // Missing permitted side excerpt (old missing, current kept)
+  const missModel = {
+    ...model,
+    files: [
+      {
+        path: 'src/config.ts',
+        added: 3,
+        removed: 2,
+        old: null,
+        oldMissing: true,
+        current: 'export const A = 1;\nexport const B = 2;\nexport const C = 3;\n',
+        hunks: [
+          {
+            currentSpan: [1, 3],
+            oldSpan: [1, 2],
+            missingOldReason: 'Base blob unavailable',
+          },
+        ],
+      },
+    ],
+    nodes: [],
+    edges: [],
+    impacts: [],
+    stats: { contracts: [], diagnostics: [] },
+    metadata: { repo: 'acme/miss-side', pr: '821', base: 'main', head: 'feat/miss', baseSha: MERGE_BASE_SHA, headSha: HEAD_SHA },
+  };
+  const fgMiss = buildFlowGroups(missModel, [], {}, null, null, { lang: 'en' });
+  assertCountInvariants(fgMiss, 'missing-side');
+  assert.equal(fgMiss.unassigned.length, 1);
+  assert.equal(fgMiss.unassigned[0].missingSides.length, 1);
+  assert.equal(fgMiss.unassigned[0].missingSides[0].side, 'old');
+  assert.ok(fgMiss.unassigned[0].curTarget, 'Permitted current side remains openable');
+  assert.equal(fgMiss.unassigned[0].oldTarget, null);
+});
+
+test('Review Focus #1 (AC2/AC6): 2-sided hunk with one side revoked — keeps 1 unit, opens surviving side, 0 trace of revoked side in missingSides/ID/target/EN/VI even under HEAD drift (stale)', () => {
+  const makeTwoSidedModel = () => ({
+    schema: 1,
+    metadata: {
+      repo: 'acme/two-sided-revoke',
+      pr: '840',
+      base: 'main',
+      head: 'feat/two-sided',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      title: 'Two-sided hunk partial side revoke',
+    },
+    files: [
+      {
+        path: 'src/pricing/discount.ts',
+        added: 4,
+        removed: 3,
+        // Deliberately mark oldMissing so we prove revoked old side NEVER appears in missingSides either!
+        old: null,
+        oldMissing: true,
+        current: 'export const RATE = 1;\nexport const CAP = 2;\nexport const FEE = 3;\nexport const TAX = 4;\n',
+        hunks: [
+          {
+            currentSpan: [1, 4],
+            oldSpan: [10, 13],
+            missingOldReason: 'CANARY_OLD_SIDE_REASON',
+            missingCurrentReason: 'CANARY_CUR_SIDE_REASON',
+          },
+        ],
+      },
+    ],
+    nodes: [],
+    edges: [],
+    impacts: [],
+    stats: { contracts: [], diagnostics: [] },
+  });
+
+  // Case 1a: Revoke OLD side (normal + stale old snapshot)
+  for (const outdated of [false, true]) {
+    for (const lang of ['en', 'vi']) {
+      const m = makeTwoSidedModel();
+      const review = {
+        outdated,
+        latestHeadSha: 'e7b3f80a11112222',
+        revokedScope: {
+          revokedSpans: [{ path: 'src/pricing/discount.ts', side: 'old', startLine: 10, endLine: 13 }],
+        },
+      };
+      const fg = buildFlowGroups(m, [], review, null, null, { lang });
+      assertCountInvariants(fg, `old-revoked-${outdated}-${lang}`);
+      assert.equal(fg.counts.uncoveredHunks, 1, 'Must count as exactly 1 unit');
+      const hk = fg.unassigned[0];
+      assert.equal(hk.missingSides.length, 0, 'Revoked old side MUST NOT appear in missingSides');
+      assert.equal(hk.oldTarget, null);
+      assert.equal(hk.altTarget, null);
+      assert.ok(hk.curTarget, 'Surviving current side must remain openable');
+      assert.equal(hk.curTarget.line, 1);
+      assert.equal(hk.curTarget.endLine, 4);
+      assert.equal(hk.curTarget.oldSnapshot, outdated);
+
+      const serialized = JSON.stringify(fg) + renderFlowGroups(fg, { tab: 'unassigned', lang });
+      assert.doesNotMatch(serialized, /CANARY_OLD_SIDE_REASON/);
+      assert.doesNotMatch(serialized, /10–L13|10-13|L10/);
+    }
+  }
+
+  // Case 1b: Revoke CURRENT side (old side kept with excerpt, current missing marker hidden!)
+  for (const outdated of [false, true]) {
+    for (const lang of ['en', 'vi']) {
+      const m = makeTwoSidedModel();
+      m.files[0].old = Array.from({ length: 13 }, (_, i) => `const old_${i + 1} = ${i + 1};`).join('\n') + '\n';
+      m.files[0].oldMissing = false;
+      m.files[0].current = null;
+      m.files[0].currentMissing = true;
+      const review = {
+        outdated,
+        latestHeadSha: 'e7b3f80a11112222',
+        revokedScope: {
+          revokedSpans: [{ path: 'src/pricing/discount.ts', side: 'current', startLine: 1, endLine: 4 }],
+        },
+      };
+      const fg = buildFlowGroups(m, [], review, null, null, { lang });
+      assertCountInvariants(fg, `cur-revoked-${outdated}-${lang}`);
+      assert.equal(fg.counts.uncoveredHunks, 1, 'Must count as exactly 1 unit');
+      const hk = fg.unassigned[0];
+      assert.equal(hk.missingSides.length, 0, 'Revoked current side MUST NOT appear in missingSides');
+      assert.equal(hk.curTarget, null);
+      assert.equal(hk.altTarget, null);
+      assert.ok(hk.oldTarget, 'Surviving old side must remain openable');
+      assert.equal(hk.oldTarget.side, 'old');
+      assert.equal(hk.oldTarget.line, 10);
+      assert.equal(hk.oldTarget.endLine, 13);
+      assert.equal(hk.oldTarget.oldSnapshot, outdated);
+
+      const serialized = JSON.stringify(fg) + renderFlowGroups(fg, { tab: 'unassigned', lang });
+      assert.doesNotMatch(serialized, /CANARY_CUR_SIDE_REASON/);
+      assert.doesNotMatch(serialized, /L1–L4|1-4/);
+    }
+  }
+});
+
+test('Review Focus #2 (AC1/AC3): shared change — failing test in Flow A does NOT add to Flow B, static edge stays inference, PR-level CI stays separate with 0 code target', () => {
+  const base = new Map([
+    ['src/checkout.ts', "import { applyDiscount } from './discount';\nexport function checkoutSubmit(x: number) { return applyDiscount(x); }\n"],
+    ['src/renewal.ts', "import { applyDiscount } from './discount';\nexport function renewalCharge(x: number) { return applyDiscount(x); }\n"],
+    ['src/discount.ts', 'export function applyDiscount(x: number) { return x * 0.9; }\n'],
+  ]);
+  const head = new Map([
+    ['src/checkout.ts', "import { applyDiscount } from './discount';\nexport function checkoutSubmit(x: number) { return applyDiscount(x) + 1; }\n"],
+    ['src/renewal.ts', "import { applyDiscount } from './discount';\nexport function renewalCharge(x: number) { return applyDiscount(x); }\n"],
+    ['src/discount.ts', 'export function applyDiscount(x: number) { return x * 0.8; }\n'],
+  ]);
+  const model = analyze(base, head, {
+    repo: 'acme/shared-proof',
+    pr: '818',
+    base: 'main',
+    head: 'feat/shared',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+    title: 'Shared discount proof isolation',
+    task: '- Checkout total matches expected [checkoutSubmit]\n- Renewal matches expected [renewalCharge]',
+    checks: [
+      {
+        name: 'ci-pr-smoke',
+        status: 'failed',
+        detail: 'PR-level smoke failure without code binding',
+      },
+    ],
+  });
+  model.evidence = {
+    repository: model.metadata.repo,
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+    scenarios: [
+      {
+        id: 'checkoutSubmit',
+        requirementId: 'REQ-01',
+        testId: 'checkoutSubmit',
+        input: { x: 100 },
+        testRevision: 'r1',
+        environment: 'Node',
+        base: { runId: 'b1', observed: '90', status: 'passed' },
+        head: { runId: 'h1', observed: '81', status: 'failed' },
+        mode: 'preserve',
+        expected: '90',
+        path: 'src/checkout.ts',
+        line: 2,
+      },
+    ],
+  };
+
+  const rows = checklist(model, model.metadata.task);
+  const sc = model.evidence.scenarios[0];
+  const review = {
+    results: {},
+    findings: {},
+    proofs: {
+      [proofKey(rows[0], sc)]: recordProof(model, rows[0], sc, {
+        mode: 'preserve',
+        author: 'Reviewer',
+        reference: 'ci-run-checkout-1',
+        expected: '90',
+      }),
+    },
+  };
+  const adv = assess(model, rows, review, findings(model, { lang: 'en' }), { lang: 'en' });
+  const ov = buildRiskOverview(model, rows, review, adv, { lang: 'en' });
+  const fg = buildFlowGroups(model, rows, review, adv, ov, { lang: 'en' });
+
+  assertCountInvariants(fg, 'shared-proof');
+
+  // Flow A (checkoutSubmit) gets blockerCount=1, mixed membership (entry evidenced + static edge inference)
+  const flowA = fg.flows.find((f) => f.name.includes('checkoutSubmit'));
+  const flowB = fg.flows.find((f) => f.name.includes('renewalCharge'));
+  assert.ok(flowA && flowB);
+  assert.equal(flowA.blockerCount, 1);
+  assert.equal(flowA.priorityRank, 0);
+  assert.equal(flowA.signalEpistemic, 'evidenced');
+  assert.equal(flowA.membershipMixed, true, 'Flow A header must indicate Mixed (entry proved, static edge)');
+  assert.equal(flowA.membershipEpistemic, 'inference', 'Flow A header must NOT over-claim full evidenced');
+  assert.equal(
+    flowA.members.find((m) => m.symbol === 'checkoutSubmit').membershipEpistemic,
+    'evidenced',
+  );
+  assert.equal(
+    flowA.members.find((m) => m.symbol === 'applyDiscount').membershipEpistemic,
+    'inference',
+    'Static call edge to applyDiscount MUST stay inference even though Flow A test failed',
+  );
+
+  // Flow B (renewalCharge) gets blockerCount=0 and does NOT inherit Flow A's failure!
+  assert.equal(flowB.blockerCount, 0, 'Flow A blocker MUST NOT spill into Flow B');
+  assert.notEqual(flowB.signalEpistemic, 'evidenced');
+  assert.equal(flowB.membershipEpistemic, 'inference');
+  const sharedInB = flowB.members.find((m) => m.symbol === 'applyDiscount');
+  assert.ok(sharedInB.sharedTag.includes('2'));
+  assert.match(sharedInB.sharedNote, /NOT added/i);
+
+  // PR-level CI stays separate in prLevelSignals with scope target (0 code target, 0 added to flows)
+  assert.equal(fg.prLevelSignals.length, 1);
+  assert.equal(fg.prLevelSignals[0].signalScope, 'pr_level');
+  assert.equal(fg.prLevelSignals[0].target.type, 'scope');
+  const html = renderFlowGroups(fg, { tab: 'priority', expanded: true, lang: 'en' });
+  assert.match(html, /id="fg-pr-level-strip"/);
+  assert.match(html, /data-action="fg-ci-scope"/);
+  assert.match(html, /Mixed: entry proved, static edge/);
+});
+
+test('AC5/AC6: chain A->B->C losing B creates NO fake A->C edge; direct (A,C) control clears interrupted; edgeSiteViaPaths barrel revoke; Flow A revoke drops shared leak', () => {
+  const makeChainModel = (includeDirectAC = false) => {
+    const base = new Map([
+      ['src/a.ts', "import { midB } from './b';\nexport function entryA(x: number) { return midB(x); }\n"],
+      ['src/b.ts', "import { sinkC } from './c';\nexport function midB(x: number) { return sinkC(x); }\n"],
+      ['src/c.ts', 'export function sinkC(x: number) { return x + 1; }\n'],
+    ]);
+    const head = new Map([
+      ['src/a.ts', "import { midB } from './b';\nexport function entryA(x: number) { return midB(x); }\n"],
+      ['src/b.ts', "import { sinkC } from './c';\nexport function midB(x: number) { return sinkC(x); }\n"],
+      ['src/c.ts', 'export function sinkC(x: number) { return x + 2; }\n'],
+    ]);
+    const m = analyze(base, head, {
+      repo: 'acme/chain',
+      pr: '840',
+      base: 'main',
+      head: 'feat/chain',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      title: 'Chain interruption test',
+    });
+    if (includeDirectAC) {
+      m.edges.push({
+        from: 'src/a.ts::entryA',
+        to: 'src/c.ts::sinkC',
+        kind: 'call',
+        state: 'same',
+        old: [{ line: 2, expr: 'sinkC', invocation: 'sinkC(x)', awaited: false, guard: '' }],
+        current: [{ line: 2, expr: 'sinkC', invocation: 'sinkC(x)', awaited: false, guard: '' }],
+      });
+    }
+    return m;
+  };
+
+  // Without direct edge (A,C): losing B sets chainInterrupted=true, neutral title, 0 leak of midB/b.ts
+  const mNoDirect = makeChainModel(false);
+  const fgInt = buildFlowGroups(
+    mNoDirect,
+    [],
+    { revokedScope: { excludedPaths: ['src/b.ts'] } },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assertCountInvariants(fgInt, 'chain-interrupted');
+  const intFlow = fgInt.flows[0];
+  assert.ok(intFlow);
+  assert.equal(intFlow.chainInterrupted, true);
+  assert.equal(intFlow.directEdgeControl, false);
+  const serInt = JSON.stringify(fgInt) + renderFlowGroups(fgInt, { tab: 'priority', lang: 'en' });
+  assert.doesNotMatch(serInt, /midB|src\/b\.ts/);
+  assert.match(serInt, /interrupted · restricted scope/);
+
+  // Control WITH real direct edge (A,C): chainInterrupted=false, directEdgeControl=true, still 0 leak of midB/b.ts
+  const mDirect = makeChainModel(true);
+  const fgCtrl = buildFlowGroups(
+    mDirect,
+    [],
+    { revokedScope: { excludedPaths: ['src/b.ts'] } },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assertCountInvariants(fgCtrl, 'chain-direct-control');
+  const ctrlFlow = fgCtrl.flows[0];
+  assert.ok(ctrlFlow);
+  assert.equal(ctrlFlow.chainInterrupted, false);
+  assert.equal(ctrlFlow.directEdgeControl, true);
+  assert.doesNotMatch(JSON.stringify(fgCtrl), /midB|src\/b\.ts/);
+
+  // edgeSiteViaPaths barrel revocation breaks edge even if endpoints stay permitted
+  const mVia = makeChainModel(true);
+  mVia.contextMeta.edgeSiteViaPaths.current.push({
+    from: 'src/a.ts::entryA',
+    to: 'src/c.ts::sinkC',
+    kind: 'call',
+    sites: [{ siteIndex: 0, viaPaths: ['src/secret-barrel.ts'], resolved: true }],
+  });
+  const fgVia = buildFlowGroups(
+    mVia,
+    [],
+    { revokedScope: { excludedPaths: ['src/b.ts', 'src/secret-barrel.ts'] } },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assert.equal(fgVia.flows[0].chainInterrupted, true, 'Edge through revoked barrel must NOT stay connected');
+  assert.doesNotMatch(JSON.stringify(fgVia), /secret-barrel|midB/);
+
+  // Shared Flow A revoked -> Flow B drops shared badge and leaks 0 canary EN/VI
+  const mShared = analyze(
+    new Map([
+      ['src/canary-flow-a.ts', "import { sharedUtil } from './shared';\nexport function CANARY_FLOW_A_SECRET(x: number) { return sharedUtil(x); }\n"],
+      ['src/flow-b.ts', "import { sharedUtil } from './shared';\nexport function flowB(x: number) { return sharedUtil(x); }\n"],
+      ['src/shared.ts', 'export function sharedUtil(x: number) { return x; }\n'],
+    ]),
+    new Map([
+      ['src/canary-flow-a.ts', "import { sharedUtil } from './shared';\nexport function CANARY_FLOW_A_SECRET(x: number) { return sharedUtil(x) + 1; }\n"],
+      ['src/flow-b.ts', "import { sharedUtil } from './shared';\nexport function flowB(x: number) { return sharedUtil(x); }\n"],
+      ['src/shared.ts', 'export function sharedUtil(x: number) { return x + 2; }\n'],
+    ]),
+    { repo: 'acme/shared-rev', pr: '841', base: 'main', head: 'feat/rev', baseSha: MERGE_BASE_SHA, headSha: HEAD_SHA },
+  );
+  for (const lang of ['en', 'vi']) {
+    const fgRev = buildFlowGroups(
+      mShared,
+      [],
+      { revokedScope: { excludedPaths: ['src/canary-flow-a.ts'] } },
+      null,
+      null,
+      { lang },
+    );
+    assert.equal(fgRev.counts.shared, 0);
+    assert.doesNotMatch(
+      JSON.stringify(fgRev) + renderFlowGroups(fgRev, { tab: 'shared', lang }),
+      /CANARY_FLOW_A_SECRET|canary-flow-a/,
+    );
+  }
+});
+
+test('AC6/AC7: large PR with blocker (Top 3 + Show all), zero flows incomplete, HEAD drift stale, full revoke, and 3-source regression (Public PR, Local Git, Private GitHub)', async () => {
+  // 1. Large PR (>20 files + 4 flows)
+  const beforeLarge = new Map();
+  const afterLarge = new Map();
+  for (let i = 1; i <= 22; i++) {
+    const p = `src/mod/f-${String(i).padStart(2, '0')}.ts`;
+    beforeLarge.set(p, `export const v${i} = ${i};\n`);
+    afterLarge.set(p, `export const v${i} = ${i + 1};\n`);
+  }
+  for (let i = 1; i <= 4; i++) {
+    const ep = `src/entries/e${i}.ts`;
+    const hp = `src/helpers/h${i}.ts`;
+    beforeLarge.set(ep, `import { h${i} } from '../helpers/h${i}';\nexport function entry${i}() { return h${i}(); }\n`);
+    afterLarge.set(ep, `import { h${i} } from '../helpers/h${i}';\nexport function entry${i}() { return h${i}(); }\n`);
+    beforeLarge.set(hp, `export function h${i}() { return ${i}; }\n`);
+    afterLarge.set(hp, `export function h${i}() { return ${i + 10}; }\n`);
+  }
+  const largeModel = analyze(beforeLarge, afterLarge, {
+    repo: 'acme/large-fg',
+    pr: '812',
+    base: 'main',
+    head: 'feat/large',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+    title: 'Large PR flow groups',
+    checks: [{ name: 'entry4-flow-test', status: 'failed', entryNodeId: 'src/entries/e4.ts::entry4', path: 'src/entries/e4.ts', line: 2 }],
+  });
+  const fgLarge = buildFlowGroups(largeModel, [], {}, null, null, { lang: 'en' });
+  assertCountInvariants(fgLarge, 'large-pr');
+  assert.equal(fgLarge.flows.length, 4);
+  assert.equal(getFlowGroupsTabItems(fgLarge, 'priority', false).length, 3, 'Default priority tab shows Top 3');
+  assert.equal(getFlowGroupsTabItems(fgLarge, 'priority', true).length, 4, 'Expanded priority tab shows all 4');
+  assert.equal(fgLarge.flows[0].blockerCount, 1, 'Failing flow ranks P0 first');
+
+  // 2. Zero flows + incomplete CI -> NOT verified safe
+  const incModel = analyze(
+    new Map([['src/only.ts', 'export const a = 1;\n']]),
+    new Map([['src/only.ts', 'export const a = 2;\n']]),
+    {
+      repo: 'acme/incomplete',
+      pr: '821',
+      base: 'main',
+      head: 'feat/inc',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      checks: [{ name: 'ci', status: 'pending' }],
+    },
+  );
+  const fgInc = buildFlowGroups(incModel, [], {}, null, null, { lang: 'en' });
+  assertCountInvariants(fgInc, 'zero-flows-incomplete');
+  assert.equal(fgInc.flows.length, 0);
+  assert.equal(fgInc.zeroFlowsIncomplete, true);
+  assert.match(renderFlowGroups(fgInc, { lang: 'en' }), /NOT verified safe/);
+
+  // 3. HEAD changed (stale separation + revoked old path)
+  const driftModel = analyze(
+    new Map([
+      ['src/a.ts', "import { b } from './b';\nexport function callA() { return b(); }\n"],
+      ['src/b.ts', 'export function b() { return 1; }\n'],
+      ['src/CANARY_OLD_SNAP.ts', 'export const secret = 1;\n'],
+    ]),
+    new Map([
+      ['src/a.ts', "import { b } from './b';\nexport function callA() { return b(); }\n"],
+      ['src/b.ts', 'export function b() { return 2; }\n'],
+      ['src/CANARY_OLD_SNAP.ts', 'export const secret = 2;\n'],
+    ]),
+    { repo: 'acme/drift', pr: '830', base: 'main', head: 'feat/drift', baseSha: MERGE_BASE_SHA, headSha: HEAD_SHA },
+  );
+  const fgDrift = buildFlowGroups(
+    driftModel,
+    [],
+    { outdated: true, latestHeadSha: 'e7b3f80a11112222', revokedScope: { revokedPaths: ['src/CANARY_OLD_SNAP.ts'] } },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assertCountInvariants(fgDrift, 'head-drift');
+  assert.equal(fgDrift.counts.flows, 0);
+  assert.equal(fgDrift.counts.stale, 1);
+  assert.doesNotMatch(JSON.stringify(fgDrift), /CANARY_OLD_SNAP/);
+  assert.match(renderFlowGroups(fgDrift, { lang: 'en' }), /View old snapshot/);
+
+  // 4. Source 1: Public GitHub PR (mock fetch)
+  const pubBase = 'export function calc(x: number) { return x; }\n';
+  const pubHead = 'export function calc(x: number) { return x * 2; }\n';
+  const pubFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/files')) return jsonResp([{ filename: 'src/calc.ts', status: 'modified', additions: 1, deletions: 1, changes: 2 }]);
+    if (s.includes('/compare/')) return jsonResp({ merge_base_commit: { sha: MERGE_BASE_SHA } });
+    if (s.includes('/check-runs')) return jsonResp({ total_count: 0, check_runs: [] });
+    if (s.includes('/status')) return jsonResp({ state: 'pending', statuses: [] });
+    if (s.includes('/pulls/42')) {
+      return jsonResp({
+        number: 42,
+        title: 'Public PR fixture',
+        body: '',
+        state: 'open',
+        changed_files: 1,
+        base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/pub', private: false } },
+        head: { ref: 'feat/pub', sha: HEAD_SHA, repo: { full_name: 'acme/pub', private: false } },
+      });
+    }
+    if (s.includes(MERGE_BASE_SHA)) return rawResp(pubBase);
+    if (s.includes(HEAD_SHA)) return rawResp(pubHead);
+    return jsonResp({}, 404);
+  };
+  const pubResult = await loadPublicGitHubPr('https://github.com/acme/pub/pull/42', {
+    fetcher: pubFetch,
+    analyzeFn: analyze,
+  });
+  const fgPub = buildFlowGroups(pubResult.model, [], {}, null, null, { lang: 'en' });
+  assertCountInvariants(fgPub, 'public-pr');
+  assert.equal(fgPub.counts.astUnits, 1);
+
+  // 5. Source 2: Local Git temporary repo
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df703-git-'));
+  try {
+    const git = (...args) =>
+      execFileSync('git', args, { cwd: tmpDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    git('init', '-b', 'main');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src/a.ts'), 'export function fn(x: number) { return x; }\n');
+    git('add', '.');
+    git('commit', '-m', 'base');
+    const cBase = git('rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(tmpDir, 'src/a.ts'), 'export function fn(x: number) { return x + 1; }\n');
+    git('add', '.');
+    git('commit', '-m', 'head');
+    const cHead = git('rev-parse', 'HEAD');
+
+    const registry = createLocalRepoRegistry([tmpDir]);
+    const repoEntry = registry.get(registry.listPublic()[0].repoId);
+    const info = await inspectLocalRepo(repoEntry);
+    assert.ok(info.repoId);
+    const lgModel = await loadLocalGitReview(repoEntry, {
+      scopeMode: 'commits',
+      baseRef: cBase,
+      headRef: cHead,
+    });
+    const fgLocal = buildFlowGroups(lgModel, [], {}, null, null, { lang: 'en' });
+    assertCountInvariants(fgLocal, 'local-git');
+    assert.equal(fgLocal.counts.astUnits, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 6. Source 3: Private GitHub fixture + partial & full revoke (0 canary EN/VI)
+  const privFix = createDefaultPrivateFixtureState();
+  assert.ok(privFix);
+  const privModel = analyze(
+    new Map([['src/priv.ts', 'export function CANARY_PRIV_FN() { return 1; }\n']]),
+    new Map([['src/priv.ts', 'export function CANARY_PRIV_FN() { return 2; }\n']]),
+    {
+      repo: 'acme/priv',
+      pr: '845',
+      base: 'main',
+      head: 'feat/priv',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      title: 'CANARY_PRIV_TITLE',
+      scope: 'github_private',
+      github: {
+        provider: 'github_private',
+        headSha: HEAD_SHA,
+        incompleteReasons: [],
+        privateBridge: {
+          mode: 'fixture',
+          permissions: { contents: 'granted', issues: 'granted', checks: 'granted', statuses: 'granted', actions: 'granted' },
+          partialRevocations: [],
+          authState: { status: 'active', verifiedAt: Date.now(), authLeaseTtlMs: 300_000 },
+        },
+        context: { issues: [], conflicts: [], requirements: [] },
+        ci: { headSha: HEAD_SHA, rollup: 'passed', checkRuns: [], statuses: [], incompleteReasons: [], unverifiedReruns: [] },
+      },
+    },
+  );
+  const privReview = {
+    results: {},
+    privateAuthState: { status: 'active', verifiedAt: Date.now(), authLeaseTtlMs: 300_000 },
+  };
+  applyPrivatePartialRevocation(privModel, privReview, { ciChecks: true });
+  const fgPrivPartial = buildFlowGroups(privModel, [], privReview, null, null, { lang: 'en' });
+  assertCountInvariants(fgPrivPartial, 'private-partial');
+
+  applyPrivateFullScrub(privModel, privReview, { kind: 'lease_expired', reason: 'auth_lease_expired' });
+  for (const lang of ['en', 'vi']) {
+    const fgFull = buildFlowGroups(privModel, [], privReview, null, null, { lang });
+    assert.equal(fgFull.fullRevoked, true);
+    assert.equal(fgFull.counts.unique, 0);
+    assert.equal(fgFull.flows.length, 0);
+    const out = JSON.stringify(fgFull) + renderFlowGroups(fgFull, { lang });
+    assert.match(out, /fg-neutral-revoked/);
+    assert.doesNotMatch(out, /CANARY_PRIV_FN|CANARY_PRIV_TITLE|src\/priv\.ts/);
+  }
+});

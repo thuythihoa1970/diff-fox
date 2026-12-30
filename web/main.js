@@ -20,6 +20,8 @@ import { replaceAI, importReview } from '../src/ai.mjs';
 import { banner, board } from './advice.js';
 import { buildBusinessSummary } from '../src/business-summary.mjs';
 import { renderBusinessSummary } from './business-summary.js';
+import { buildFlowGroups } from '../src/flow-groups.mjs';
+import { renderFlowGroups } from './flow-groups.js';
 import { buildRiskOverview } from '../src/risk-overview.mjs';
 import { renderOldSnapshotBanner, renderRiskOverview } from './risk-overview.js';
 import { assess, findings, commentFor } from '../src/advice.mjs';
@@ -126,7 +128,12 @@ let noteDraft = null,
   summaryTab = 'behavior',
   summaryExpanded = false,
   summaryCollapsed = false,
-  latestSummary = null;
+  latestSummary = null,
+  flowGroupsTab = 'priority',
+  flowGroupsExpanded = false,
+  flowGroupsCollapsed = false,
+  latestFlowGroups = null,
+  fgReturnAnchor = null;
 let activeFetchAbort = null;
 let ghProgress = null;
 let lastStageSize = '';
@@ -353,6 +360,11 @@ function load(input, fixture = input === initial && !!initial.metadata.demo, { t
   summaryExpanded = false;
   summaryCollapsed = false;
   latestSummary = null;
+  flowGroupsTab = 'priority';
+  flowGroupsExpanded = false;
+  flowGroupsCollapsed = false;
+  latestFlowGroups = null;
+  fgReturnAnchor = null;
   document.title = formatDocumentTitle('review', nextModel, nextReview.importMeta, currentLang);
   render();
   return true;
@@ -1571,6 +1583,7 @@ function render(opts = {}) {
     <div id="verdict" aria-live="polite"></div>
     <section class="card" id="business-summary" aria-label="${h(L('bsum.aria'))}"></section>
     <section class="card" id="risk-overview" aria-label="${h(L('overview.aria'))}"></section>
+    <section class="card" id="flow-groups" aria-label="${h(L('fg.aria'))}"></section>
     <section class="card" id="cases" aria-label="${h(L('ev.title'))}"></section>
     <div id="lg-scope-slot">${renderLocalGitScopeStrip(Boolean(opts.scopeOpen))}</div>
     <div id="ghpriv-scope-slot">${renderPrivateGitHubScopeStrip()}</div>
@@ -1983,7 +1996,13 @@ function sourceLines(
     const lines = c.value.split('\n');
     if (lines.at(-1) === '') lines.pop();
     const start = citation?.side === 'old' ? a : b;
-    const citedChunk = citation && citation.line >= start && citation.line < start + lines.length;
+    const citeStart = citation?.line;
+    const citeEnd =
+      Number.isSafeInteger(citation?.endLine) && citation.endLine >= citeStart
+        ? citation.endLine
+        : citeStart;
+    const citedChunk =
+      citation && citeStart < start + lines.length && citeEnd >= start;
     const skip = full && !citedChunk && !c.added && !c.removed && lines.length > 16;
     for (let i = 0; i < lines.length; i++) {
       if (skip && i === 5) {
@@ -1999,8 +2018,11 @@ function sourceLines(
         current = c.removed || !sidePresence.hasCurrent ? null : b++;
       const highlighted =
         citation &&
-        ((citation.side === 'old' && old !== null && citation.line === old) ||
-          (citation.side === 'current' && current !== null && citation.line === current));
+        ((citation.side === 'old' && old !== null && old >= citeStart && old <= citeEnd) ||
+          (citation.side === 'current' &&
+            current !== null &&
+            current >= citeStart &&
+            current <= citeEnd));
       const oldSide = c.removed || (highlighted && citation.side === 'old');
       const lineNo = oldSide ? old : current;
       const location = path + ':' + lineNo + (oldSide ? ' (trước PR)' : '');
@@ -2174,6 +2196,7 @@ function close() {
   dialog.close();
   terminateWorker();
   if (startFlow.getState().view === 'review') startFlow.invalidatePendingLoad();
+  restoreFlowGroupsReturnAnchor();
 }
 dialog.oncancel = () => close();
 const editTask = () =>
@@ -2758,6 +2781,66 @@ function search(link = false) {
   $('#query').oninput = update;
   update();
 }
+function renderFlowGroupsSection() {
+  const fgEl = $('#flow-groups');
+  if (fgEl && latestFlowGroups) {
+    fgEl.innerHTML = renderFlowGroups(latestFlowGroups, {
+      tab: flowGroupsTab,
+      expanded: flowGroupsExpanded,
+      collapsed: flowGroupsCollapsed,
+      lang: currentLang,
+    });
+  }
+}
+function restoreFlowGroupsReturnAnchor() {
+  if (!fgReturnAnchor) return;
+  const anchor = fgReturnAnchor;
+  fgReturnAnchor = null;
+  flowGroupsTab = anchor.tab;
+  flowGroupsExpanded = anchor.expanded;
+  flowGroupsCollapsed = anchor.collapsed;
+  renderFlowGroupsSection();
+  const wx = clampScrollPosition(
+    anchor.scrollX,
+    document.documentElement.scrollWidth,
+    window.innerWidth,
+  );
+  const wy = clampScrollPosition(
+    anchor.scrollY,
+    document.documentElement.scrollHeight,
+    window.innerHeight,
+  );
+  window.scrollTo({ left: wx, top: wy, behavior: 'instant' });
+  const triggerEl = anchor.triggerKey
+    ? document.querySelector(`[data-fg-trigger="${CSS.escape(anchor.triggerKey)}"]`)
+    : null;
+  if (triggerEl && !dialog.open) {
+    triggerEl.focus({ preventScroll: true });
+  }
+}
+function findFlowGroupsItemById(fgId) {
+  if (!latestFlowGroups || !fgId) return null;
+  for (const fl of latestFlowGroups.flows || []) {
+    for (const m of fl.members || []) {
+      if (m.id === fgId || m.unitId === fgId) return m;
+    }
+  }
+  for (const sh of latestFlowGroups.sharedChanges || []) {
+    if (sh.id === fgId) return sh;
+  }
+  for (const ua of latestFlowGroups.unassigned || []) {
+    if (ua.id === fgId) return ua;
+  }
+  return null;
+}
+function openFlowGroupsSideSwitch(item, activeSide) {
+  if (!item || (!item.curTarget && !item.oldTarget)) return '';
+  if (!(item.curTarget && item.oldTarget)) return '';
+  return `<div class="fg-side-switch">
+    <button type="button" class="btn ${activeSide === 'current' ? 'primary' : 'outline'} tiny" data-action="fg-switch-side" data-id="${h(item.id)}" data-side="current">${h(L('fg.action.openCurrentSide', { span: item.curSpanText || item.spanText }))}</button>
+    <button type="button" class="btn ${activeSide === 'old' ? 'primary' : 'outline'} tiny" data-action="fg-switch-side" data-id="${h(item.id)}" data-side="old">${h(L('fg.action.openOldSide', { span: item.oldSpanText || item.spanText }))}</button>
+  </div>`;
+}
 function showFile(i, citation) {
   const idx = flowIndex();
   const f = model.files[i],
@@ -2769,11 +2852,12 @@ function showFile(i, citation) {
         hasOld: Boolean(f.old),
         hasCurrent: Boolean(f.current),
       });
+  const sideSwitchHtml = !excluded && citation?.fgSideSwitch ? citation.fgSideSwitch : '';
   modal(
     h(excluded ? L('common.maskedPath') : f.path),
     excluded
       ? redactedBox()
-      : `${citation?.oldSnapshot ? renderOldSnapshotBanner(citation.oldHeadSha, citation.newHeadSha, currentLang) : ''}<div class="row">${colorCount(f)}<small>${h(L('modal.clickLineToNote'))}</small></div>
+      : `${citation?.oldSnapshot ? renderOldSnapshotBanner(citation.oldHeadSha, citation.newHeadSha, currentLang) : ''}${sideSwitchHtml}<div class="row">${colorCount(f)}<small>${h(L('modal.clickLineToNote'))}</small></div>
     ${citationHeader(citation)}<div class="codebox full">${code}</div>`,
     (i > 0 ? btn('file', h(L('modal.prevFile')), '', 'outline', at(i - 1)) : '') +
       (i < model.files.length - 1 ? btn('file', h(L('modal.nextFile')), '', 'outline', at(i + 1)) : '') +
@@ -2830,6 +2914,8 @@ function refreshAdvice() {
       lang: currentLang,
     });
   }
+  latestFlowGroups = buildFlowGroups(model, rows, review, result, latestOverview, { lang: currentLang });
+  renderFlowGroupsSection();
   if (!$('#export-advice')) {
     const prevOffset = $('#cases .ev-grid')?.scrollTop;
     $('#cases').innerHTML = dashboard(result, model, review, showAllCases, foldCases, currentLang);
@@ -3041,6 +3127,12 @@ function inspect(data) {
   }
 }
 function closeInspector() {
+  if (fgReturnAnchor) {
+    panel = null;
+    refresh();
+    restoreFlowGroupsReturnAnchor();
+    return;
+  }
   const anchor = returnAnchor;
   returnAnchor = null;
   panel = null;
@@ -3414,6 +3506,112 @@ document.addEventListener('click', async (e) => {
     case 'advice':
       showAdvice();
       break;
+    case 'fg-tab': {
+      flowGroupsTab = ['priority', 'risk', 'shared', 'unassigned'].includes(val) ? val : 'priority';
+      flowGroupsExpanded = false;
+      renderFlowGroupsSection();
+      break;
+    }
+    case 'fg-expand': {
+      flowGroupsExpanded = !flowGroupsExpanded;
+      renderFlowGroupsSection();
+      break;
+    }
+    case 'fg-collapse': {
+      flowGroupsCollapsed = !flowGroupsCollapsed;
+      renderFlowGroupsSection();
+      break;
+    }
+    case 'fg-scope': {
+      const scopeBar = $('#gh-scope-bar') || $('#lg-scope-bar') || $('#ghpriv-scope-bar');
+      if (scopeBar) scopeBar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      break;
+    }
+    case 'fg-ci-scope': {
+      const scopeBar = $('#gh-scope-bar') || $('#ghpriv-scope-bar') || $('#lg-scope-bar');
+      if (scopeBar) {
+        const details = scopeBar.querySelector('details') || (scopeBar.tagName === 'DETAILS' ? scopeBar : null);
+        if (details) details.open = true;
+        scopeBar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } else {
+        showAdvice('block');
+      }
+      break;
+    }
+    case 'fg-switch-side': {
+      const item = findFlowGroupsItemById(b.dataset.id);
+      if (!item) break;
+      const reqSide = b.dataset.side === 'old' ? 'old' : 'current';
+      const tg = reqSide === 'old' ? item.oldTarget : item.curTarget;
+      if (!tg || tg.type !== 'file' || !model.files[tg.fileIndex]) break;
+      const rangeStr = tg.endLine && tg.endLine > tg.line ? `${tg.line}-${tg.endLine}` : `${tg.line}`;
+      const oldMeta = tg.oldSnapshot
+        ? { oldSnapshot: true, oldHeadSha: tg.oldHeadSha || '', newHeadSha: tg.newHeadSha || '' }
+        : {};
+      const citeObj = {
+        evidence: true,
+        title: item.title || item.symbol || tg.path,
+        location: `${tg.path}:${rangeStr}${tg.side === 'old' ? ' (trước PR)' : ''}`,
+        quote: item.reason || '',
+        file: tg.path,
+        path: tg.path,
+        line: tg.line,
+        endLine: tg.endLine || tg.line,
+        side: tg.side,
+        fgSideSwitch: openFlowGroupsSideSwitch(item, tg.side),
+        ...oldMeta,
+      };
+      showFile(tg.fileIndex, citeObj);
+      break;
+    }
+    case 'fg-go': {
+      const item = findFlowGroupsItemById(b.dataset.id);
+      if (!item) break;
+      const reqSide = b.dataset.side === 'old' ? 'old' : b.dataset.side === 'current' ? 'current' : '';
+      const tg =
+        reqSide === 'old' && item.oldTarget
+          ? item.oldTarget
+          : reqSide === 'current' && item.curTarget
+            ? item.curTarget
+            : item.target || item.curTarget || item.oldTarget;
+      if (!tg || (tg.type !== 'node' && tg.type !== 'file')) break;
+      fgReturnAnchor = {
+        tab: flowGroupsTab,
+        expanded: flowGroupsExpanded,
+        collapsed: flowGroupsCollapsed,
+        scrollX: window.scrollX || 0,
+        scrollY: window.scrollY || 0,
+        triggerKey: b.dataset.fgTrigger || '',
+      };
+      const rangeStr = tg.endLine && tg.endLine > tg.line ? `${tg.line}-${tg.endLine}` : `${tg.line}`;
+      const oldMeta = tg.oldSnapshot
+        ? { oldSnapshot: true, oldHeadSha: tg.oldHeadSha || '', newHeadSha: tg.newHeadSha || '' }
+        : {};
+      const citeObj =
+        tg.line > 0
+          ? {
+              evidence: true,
+              title: item.title || item.symbol || tg.path,
+              location: `${tg.path}:${rangeStr}${tg.side === 'old' ? ' (trước PR)' : ''}`,
+              quote: item.membershipNote || item.reason || '',
+              file: tg.path,
+              path: tg.path,
+              line: tg.line,
+              endLine: tg.endLine || tg.line,
+              side: tg.side || 'current',
+              fgSideSwitch: tg.type === 'file' ? openFlowGroupsSideSwitch(item, tg.side || 'current') : '',
+              ...oldMeta,
+            }
+          : null;
+      if (tg.type === 'node' && nodes.has(tg.nodeId)) {
+        inspect({ node: tg.nodeId, citation: citeObj, view: 'diff', ...oldMeta });
+      } else if (tg.type === 'file' && Number.isInteger(tg.fileIndex) && model.files[tg.fileIndex]) {
+        showFile(tg.fileIndex, citeObj || (tg.oldSnapshot ? oldMeta : null));
+      } else {
+        fgReturnAnchor = null;
+      }
+      break;
+    }
     case 'bsum-tab': {
       summaryTab = ['behavior', 'flows', 'questions'].includes(val) ? val : 'behavior';
       summaryExpanded = false;
