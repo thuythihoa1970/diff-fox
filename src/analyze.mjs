@@ -399,7 +399,6 @@ export function indexSnapshot(files) {
       nodes.get(moduleId).statementSpans = statements.map((st) => ({
         line: position(file, st),
         endLine: endPosition(file, st),
-        text: st.getText(file),
       }));
     }
     function walk(node, parent = null) {

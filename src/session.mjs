@@ -1441,6 +1441,78 @@ function redactLinesInCode(code, startLine, spanStart, spanEnd) {
   return lines.join('\n');
 }
 
+function spanOverlaps(startLine, endLine, rs) {
+  return startLine <= rs.endLine && endLine >= rs.startLine;
+}
+
+function anySpanOverlaps(startLine, endLine, spans) {
+  return spans.some((rs) => spanOverlaps(startLine, endLine, rs));
+}
+
+function redactModuleCodeBySpans(code, statementSpans, spans) {
+  if (typeof code !== 'string') return { code: '', statementSpans: [], touched: spans.length > 0 };
+  const lines = code.replace(/\r\n/g, '\n').split('\n');
+  const survivingSpans = [];
+  let cursor = 0;
+  let touched = false;
+  for (const st of statementSpans) {
+    const s = Number.isSafeInteger(st?.line) && st.line > 0 ? st.line : 0;
+    const e = Number.isSafeInteger(st?.endLine) && st.endLine >= s ? st.endLine : s;
+    const spanLen = s > 0 ? e - s + 1 : 0;
+    if (spanLen <= 0 || cursor + spanLen > lines.length) {
+      // Unaligned statement metadata cannot be safely verified line-by-line; fail closed.
+      return { code: '', statementSpans: [], touched: true };
+    }
+    let stTouched = false;
+    let curRunStart = null;
+    for (let offset = 0; offset < spanLen; offset++) {
+      const realLn = s + offset;
+      if (anySpanOverlaps(realLn, realLn, spans)) {
+        lines[cursor + offset] = '';
+        touched = true;
+        stTouched = true;
+        if (curRunStart !== null) {
+          survivingSpans.push({ line: curRunStart, endLine: realLn - 1 });
+          curRunStart = null;
+        }
+      } else if (curRunStart === null) {
+        curRunStart = realLn;
+      }
+    }
+    if (curRunStart !== null) {
+      survivingSpans.push({ line: curRunStart, endLine: e });
+    } else if (!stTouched) {
+      survivingSpans.push({ line: s, endLine: e });
+    }
+    cursor += spanLen;
+  }
+  // Trailing unmapped lines (if any) cannot be verified against coordinates; clear when redaction is active.
+  if (cursor < lines.length && spans.length > 0) {
+    for (let i = cursor; i < lines.length; i++) lines[i] = '';
+    touched = true;
+  }
+  return { code: lines.join('\n'), statementSpans: survivingSpans, touched };
+}
+
+function getSafeSingleLineText(rawCode, startLine, targetLine, statementSpans = null) {
+  if (typeof rawCode !== 'string' || !Number.isSafeInteger(targetLine) || targetLine < 1) return null;
+  const lines = rawCode.replace(/\r\n/g, '\n').split('\n');
+  if (Array.isArray(statementSpans) && statementSpans.length > 0) {
+    let cursor = 0;
+    for (const st of statementSpans) {
+      const s = Number.isSafeInteger(st?.line) && st.line > 0 ? st.line : 0;
+      const e = Number.isSafeInteger(st?.endLine) && st.endLine >= s ? st.endLine : s;
+      const len = s > 0 ? e - s + 1 : 0;
+      if (len <= 0 || cursor + len > lines.length) return null;
+      if (targetLine >= s && targetLine <= e) return lines[cursor + (targetLine - s)] ?? null;
+      cursor += len;
+    }
+    return null;
+  }
+  const idx = targetLine - startLine;
+  return idx >= 0 && idx < lines.length ? lines[idx] : null;
+}
+
 export function describeExportPayload(model, review, advice, withNotes = false, opts = {}) {
   const effectiveScope = collectEffectiveRevokedScope(review, opts.revokedScope);
   const hasRevoked =
@@ -1594,27 +1666,97 @@ function sanitizeModelCore(
         v.code = '';
         v.steps = [];
         if (Array.isArray(v.examples)) v.examples = [];
+        if (Array.isArray(v.statementSpans)) v.statementSpans = [];
+        if (v.unresolved !== undefined) v.unresolved = 0;
         redactions.push({ kind: 'node', path: anonPath, nodeId: effectiveNodeId, side, reason: 'revoked_scope' });
       } else {
         if (includeSpans) {
           const startLine = Number.isSafeInteger(v.line) ? v.line : 1;
           const codeLines = typeof v.code === 'string' ? v.code.replace(/\r\n/g, '\n').split('\n') : [];
           const endLine = startLine + Math.max(codeLines.length - 1, 0);
+          // Match by path/nodeId/side WITHOUT pre-filtering on startLine + codeLines.length - 1
+          // (module nodes concatenate non-contiguous statements so their real lines can exceed that range).
           const matchingSpans = effectiveScope.revokedSpans.filter((rs) => {
             if (rs.path && rs.path !== normalizeRelativePath(node.path)) return false;
             if (rs.nodeId && rs.nodeId !== effectiveNodeId && !redactedNodeIds.has(rs.nodeId)) return false;
             if (rs.side && rs.side !== side) return false;
-            return rs.startLine <= endLine && rs.endLine >= startLine;
+            return true;
           });
           if (matchingSpans.length > 0) {
-            for (const rs of matchingSpans) {
-              v.code = redactLinesInCode(v.code, startLine, rs.startLine, rs.endLine);
-              if (Array.isArray(v.steps)) {
-                v.steps = v.steps.filter((st) => st.line < rs.startLine || st.line > rs.endLine);
+            let anyRedactedOnSide = false;
+            const isModule = node.kind === 'module';
+            const origStatementSpans = Array.isArray(v.statementSpans) ? v.statementSpans : null;
+            if (isModule) {
+              if (origStatementSpans && origStatementSpans.length > 0) {
+                const modRed = redactModuleCodeBySpans(v.code, origStatementSpans, matchingSpans);
+                v.code = modRed.code;
+                v.statementSpans = modRed.statementSpans;
+                anyRedactedOnSide = modRed.touched;
+              } else {
+                // Legacy module node without statementSpans cannot prove which lines belong to matchingSpans: fail closed.
+                v.code = '';
+                v.steps = [];
+                if (Array.isArray(v.examples)) v.examples = [];
+                if (v.unresolved !== undefined) v.unresolved = 0;
+                anyRedactedOnSide = true;
               }
-              if (Array.isArray(v.examples)) {
-                v.examples = v.examples.filter((ex) => ex.line < rs.startLine || ex.line > rs.endLine);
+            } else {
+              for (const rs of matchingSpans) {
+                if (spanOverlaps(startLine, endLine, rs)) {
+                  v.code = redactLinesInCode(v.code, startLine, rs.startLine, rs.endLine);
+                  anyRedactedOnSide = true;
+                }
               }
+            }
+
+            if (Array.isArray(v.steps)) {
+              v.steps = v.steps
+                .filter((st) => {
+                  if (!st || !Number.isSafeInteger(st.line)) return false;
+                  const hasEnd = Number.isSafeInteger(st.endLine) && st.endLine >= st.line;
+                  if (hasEnd) return !anySpanOverlaps(st.line, st.endLine, matchingSpans);
+                  if (anySpanOverlaps(st.line, st.line, matchingSpans)) return false;
+                  if (!anyRedactedOnSide) return true;
+                  // Legacy step without endLine: allow only if full normalized text verifies on the surviving single line.
+                  const normText = String(st.text || '').replace(/\s+/g, ' ').trim();
+                  if (!normText) return false;
+                  const single = getSafeSingleLineText(v.code, startLine, st.line, origStatementSpans);
+                  return typeof single === 'string' && single.replace(/\s+/g, ' ').includes(normText);
+                })
+                .map((st) => {
+                  if (!st.guard) return st;
+                  const hasGuardSpans = Array.isArray(st.guardSpans) && st.guardSpans.length > 0;
+                  if (hasGuardSpans) {
+                    const guardHit = st.guardSpans.some(
+                      (sp) => Array.isArray(sp) && sp.length >= 2 && anySpanOverlaps(sp[0], sp[1], matchingSpans),
+                    );
+                    if (guardHit) return { ...st, guard: '', guardSpans: [] };
+                    return st;
+                  }
+                  if (anyRedactedOnSide) return { ...st, guard: '' };
+                  return st;
+                });
+            }
+
+            if (Array.isArray(v.examples)) {
+              const prevCount = v.examples.length;
+              v.examples = v.examples.filter((ex) => {
+                if (!ex || !Number.isSafeInteger(ex.line)) return false;
+                const hasEnd = Number.isSafeInteger(ex.endLine) && ex.endLine >= ex.line;
+                if (hasEnd) return !anySpanOverlaps(ex.line, ex.endLine, matchingSpans);
+                if (anySpanOverlaps(ex.line, ex.line, matchingSpans)) return false;
+                if (!anyRedactedOnSide) return true;
+                // Legacy example without endLine: allow only if full name verifies on the surviving single line.
+                const normName = String(ex.name || '').replace(/\s+/g, ' ').trim();
+                if (!normName) return false;
+                const single = getSafeSingleLineText(v.code, startLine, ex.line, origStatementSpans);
+                return typeof single === 'string' && single.replace(/\s+/g, ' ').includes(normName);
+              });
+              if (v.unresolved !== undefined && (anyRedactedOnSide || v.examples.length < prevCount)) {
+                v.unresolved = v.examples.length;
+              }
+            } else if (v.unresolved !== undefined && anyRedactedOnSide) {
+              v.unresolved = 0;
             }
           }
         }
@@ -1656,20 +1798,51 @@ function sanitizeModelCore(
       (toNode && isPathInRevokedScope(toNode.path, effectiveScope));
     for (const side of ['old', 'current']) {
       if (!Array.isArray(edge[side])) continue;
+      const fromSideSpans =
+        includeSpans && fromNode
+          ? effectiveScope.revokedSpans.filter((rs) => {
+              if (rs.path && rs.path !== normalizeRelativePath(fromNode.path)) return false;
+              if (rs.nodeId && rs.nodeId !== fromNode.id && !redactedNodeIds.has(rs.nodeId)) return false;
+              if (rs.side && rs.side !== side) return false;
+              return true;
+            })
+          : [];
       for (const site of edge[side]) {
         if (!site || typeof site !== 'object') continue;
+        const siteStart = Number.isSafeInteger(site.line) && site.line > 0 ? site.line : 0;
+        const siteEnd = Number.isSafeInteger(site.endLine) && site.endLine >= siteStart ? site.endLine : siteStart;
         const siteRevoked =
           edgeRevoked ||
           (includeSpans &&
             fromNode &&
             isSpanInRevokedScope(
-              { path: fromNode.path, nodeId: fromNode.id, side, line: site.line },
+              {
+                path: fromNode.path,
+                nodeId: fromNode.id,
+                side,
+                line: siteStart || null,
+                ...(siteStart > 0 ? { span: { startLine: siteStart, endLine: siteEnd } } : {}),
+              },
               effectiveScope,
             ));
         if (siteRevoked) {
           site.invocation = '[REDACTED]';
           site.guard = '';
+          if (Array.isArray(site.guardSpans)) site.guardSpans = [];
           site.expr = '';
+        } else if (site.guard && includeSpans && fromSideSpans.length > 0) {
+          const hasGuardSpans = Array.isArray(site.guardSpans) && site.guardSpans.length > 0;
+          if (hasGuardSpans) {
+            const guardHit = site.guardSpans.some(
+              (sp) => Array.isArray(sp) && sp.length >= 2 && anySpanOverlaps(sp[0], sp[1], fromSideSpans),
+            );
+            if (guardHit) {
+              site.guard = '';
+              site.guardSpans = [];
+            }
+          } else {
+            site.guard = '';
+          }
         }
       }
     }

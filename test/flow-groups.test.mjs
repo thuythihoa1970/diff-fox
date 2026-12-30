@@ -25,6 +25,7 @@ import { createDefaultPrivateFixtureState } from '../fixtures/github-private.mjs
 import { t } from '../src/i18n.mjs';
 import { checklist } from '../src/review.mjs';
 import { buildRiskOverview } from '../src/risk-overview.mjs';
+import { importSession, portable, sanitizeReportForOutput } from '../src/session.mjs';
 import { renderFlowGroups } from '../web/flow-groups.js';
 import {
   REVOKED_LINE_SENTINEL,
@@ -1526,4 +1527,423 @@ test('PR #56 Round 3 #5 (AC2/AC4): module-level statements record real statement
   assert.equal(modItem.target.side, 'current');
   const dupHunkAt7 = fg.unassigned.filter((u) => u.kind === 'hunk' && u.path === 'src/boot.ts' && u.line === 7);
   assert.equal(dupHunkAt7.length, 0, 'L7 must not be duplicated as an uncovered hunk');
+});
+
+test('PR #56 Round 4 #1 (AC6): statementSpans drops .text; whole-file & per-side revocations redact JSON export, re-import, and HTML-embed model', () => {
+  const base = new Map([
+    [
+      'src/secret-mod.ts',
+      [
+        'initFirst();',
+        '',
+        'export function run(flag: boolean, obj: any) {',
+        '  if (',
+        '    flag && CANARY_GUARD_OLD',
+        '  ) {',
+        '    return obj',
+        '      .CANARY_EX_OLD();',
+        '  }',
+        '  return targetFn(',
+        '    1, // CANARY_CALL_OLD',
+        '  );',
+        '}',
+        '',
+        'initSecond("CANARY_MOD_OLD");',
+        '',
+        'declare function initFirst(): void;',
+        'declare function initSecond(v: string): void;',
+        'declare function targetFn(v: number): number;',
+      ].join('\n'),
+    ],
+  ]);
+  const head = new Map([
+    [
+      'src/secret-mod.ts',
+      [
+        'initFirst();',
+        '',
+        'export function run(flag: boolean, obj: any) {',
+        '  if (',
+        '    flag && CANARY_GUARD_CUR',
+        '  ) {',
+        '    return obj',
+        '      .CANARY_EX_CUR();',
+        '  }',
+        '  return targetFn(',
+        '    2, // CANARY_CALL_CUR',
+        '  );',
+        '}',
+        '',
+        'initSecond("CANARY_MOD_CUR");',
+        '',
+        'declare function initFirst(): void;',
+        'declare function initSecond(v: string): void;',
+        'declare function targetFn(v: number): number;',
+      ].join('\n'),
+    ],
+  ]);
+  const m = analyze(base, head, {
+    repo: 'acme/r4-export',
+    pr: '941',
+    base: 'main',
+    head: 'feat/r4',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  const modNode = m.nodes.find((n) => n.kind === 'module');
+  assert.ok(modNode?.current?.statementSpans?.length === 2);
+  for (const sp of [...modNode.old.statementSpans, ...modNode.current.statementSpans]) {
+    assert.equal('text' in sp, false, 'statementSpans must NOT duplicate source text');
+  }
+
+  // 1a. Whole-file exclusion: portable JSON, re-import, AND sanitizeReportForOutput (HTML embed) leak 0 canary
+  const wholeRev = {
+    results: {},
+    findings: {},
+    revokedScope: { excludedPaths: ['src/secret-mod.ts'], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
+  };
+  const exported = portable(m, wholeRev, { items: [], cases: [] }, true);
+  const reimported = importSession(exported);
+  const htmlModel = sanitizeReportForOutput(m, { revokedScope: { excludedPaths: ['src/secret-mod.ts'] } });
+  const canaryRe = /CANARY_MOD_OLD|CANARY_MOD_CUR|CANARY_GUARD_OLD|CANARY_GUARD_CUR|CANARY_EX_OLD|CANARY_EX_CUR|CANARY_CALL_OLD|CANARY_CALL_CUR|secret-mod\.ts/;
+  assert.doesNotMatch(JSON.stringify(exported), canaryRe, 'portable JSON must leak 0 canary on whole-file exclusion');
+  assert.doesNotMatch(JSON.stringify(reimported.model), canaryRe, 're-imported model must leak 0 canary');
+  assert.doesNotMatch(JSON.stringify(htmlModel), canaryRe, 'HTML-embed model must leak 0 canary');
+
+  // 1b. Per-side revocation in exported JSON: revoke L15 (module statement) + L5 (guard) + L8 (example) + L11 (call) on CURRENT only
+  const curOnlyRev = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: [],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [
+        { path: 'src/secret-mod.ts', side: 'current', startLine: 5, endLine: 5 },
+        { path: 'src/secret-mod.ts', side: 'current', startLine: 8, endLine: 8 },
+        { path: 'src/secret-mod.ts', side: 'current', startLine: 11, endLine: 11 },
+        { path: 'src/secret-mod.ts', side: 'current', startLine: 15, endLine: 15 },
+      ],
+    },
+  };
+  const exportedCurRev = portable(m, curOnlyRev, { items: [], cases: [] }, true);
+  const curStr = JSON.stringify(exportedCurRev);
+  assert.doesNotMatch(
+    curStr,
+    /CANARY_MOD_CUR|CANARY_GUARD_CUR|CANARY_EX_CUR|CANARY_CALL_CUR/,
+    'current-side revoked canaries must be absent from exported JSON',
+  );
+  assert.match(curStr, /CANARY_MOD_OLD/, 'permitted old-side module statement must survive');
+  assert.match(curStr, /initFirst\(\);/, 'permitted L1 module statement must survive');
+});
+
+test('PR #56 Round 4 #2 (AC2/4/5/6): revoked changed module statement creates no unit at unchanged L1 and drops revoked call edge', () => {
+  const makeFixture = (withSecondCallAtL1) => {
+    const l1Old = withSecondCallAtL1 ? 'targetC();' : 'initFirst();';
+    const l1Cur = withSecondCallAtL1 ? 'targetC();' : 'initFirst();';
+    const base = new Map([
+      ['src/target.ts', 'export function targetC() { return 1; }\n'],
+      [
+        'src/boot.ts',
+        [
+          l1Old,
+          '',
+          'export function helper() { return 42; }',
+          '',
+          'targetC();',
+          '',
+          "import { targetC } from './target';",
+          'declare function initFirst(): void;',
+        ].join('\n'),
+      ],
+    ]);
+    const head = new Map([
+      ['src/target.ts', 'export function targetC() { return 2; }\n'],
+      [
+        'src/boot.ts',
+        [
+          l1Cur,
+          '',
+          'export function helper() { return 42; }',
+          '',
+          'targetC(); // changed at L5',
+          '',
+          "import { targetC } from './target';",
+          'declare function initFirst(): void;',
+        ].join('\n'),
+      ],
+    ]);
+    return analyze(base, head, {
+      repo: 'acme/r4-mod-edge',
+      pr: '942',
+      base: 'main',
+      head: 'feat/r4-mod',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+    });
+  };
+
+  // Case 2a: ONLY L5 calls targetC and ONLY L5 changed -> revoke L5 on both sides
+  const mOnlyL5 = makeFixture(false);
+  const revL5 = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: [],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [
+        { path: 'src/boot.ts', side: 'old', startLine: 5, endLine: 5 },
+        { path: 'src/boot.ts', side: 'current', startLine: 5, endLine: 5 },
+      ],
+    },
+  };
+  const fgOnlyL5 = buildFlowGroups(mOnlyL5, checklist(mOnlyL5, '', {}), revL5, null, null, { lang: 'en' });
+  const modAtL1 = [...fgOnlyL5.flows.flatMap((f) => f.members), ...fgOnlyL5.unassigned].find(
+    (x) => x.path === 'src/boot.ts' && x.line === 1,
+  );
+  assert.equal(modAtL1, undefined, 'must NOT synthesize a changed unit or target at unchanged L1 when L5 is revoked');
+  const flowFromMod = fgOnlyL5.flows.find((f) => f.entryNodeId === 'src/boot.ts::<module>');
+  assert.equal(flowFromMod, undefined, 'edge <module> -> targetC must be dropped when L5 is the only call site and is revoked');
+
+  // Case 2b (control): second permitted call site to targetC at L1 -> edge IS retained!
+  const mWithL1 = makeFixture(true);
+  const fgWithL1 = buildFlowGroups(mWithL1, checklist(mWithL1, '', {}), revL5, null, null, { lang: 'en' });
+  const flowWithL1 = fgWithL1.flows.find((f) => f.entryNodeId === 'src/boot.ts::<module>');
+  assert.ok(flowWithL1, 'edge <module> -> targetC MUST be retained when a second permitted call site exists at L1');
+
+  // Case 2c (joint check): site 0 has revoked viaPaths, site 1 has revoked line -> edge MUST be dropped
+  const mJoint = structuredClone(mWithL1);
+  mJoint.contextMeta = {
+    edgeSiteViaPaths: {
+      old: [{ from: 'src/boot.ts::<module>', to: 'src/target.ts::targetC', kind: 'call', sites: [{ siteIndex: 0, viaPaths: ['src/secret-barrel.ts'], resolved: true }, { siteIndex: 1, viaPaths: [], resolved: true }] }],
+      current: [{ from: 'src/boot.ts::<module>', to: 'src/target.ts::targetC', kind: 'call', sites: [{ siteIndex: 0, viaPaths: ['src/secret-barrel.ts'], resolved: true }, { siteIndex: 1, viaPaths: [], resolved: true }] }],
+    },
+  };
+  const revJoint = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: ['src/secret-barrel.ts'],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [
+        { path: 'src/boot.ts', side: 'old', startLine: 5, endLine: 5 },
+        { path: 'src/boot.ts', side: 'current', startLine: 5, endLine: 5 },
+      ],
+    },
+  };
+  const fgJoint = buildFlowGroups(mJoint, checklist(mJoint, '', {}), revJoint, null, null, { lang: 'en' });
+  assert.equal(
+    fgJoint.flows.find((f) => f.entryNodeId === 'src/boot.ts::<module>'),
+    undefined,
+    'edge must be dropped when site 0 fails viaPaths and site 1 fails line permission',
+  );
+});
+
+test('PR #56 Round 4 #3 (AC2/AC6): unchanged callers A and B calling changed C — excluding A yields only B->C (Shared=0); excluding both yields C once in Unassigned', () => {
+  const base = new Map([
+    ['src/caller-a.ts', "import { sharedC } from './shared-c';\nexport function callerA(x: number) { return sharedC(x); }\n"],
+    ['src/caller-b.ts', "import { sharedC } from './shared-c';\nexport function callerB(x: number) { return sharedC(x); }\n"],
+    ['src/shared-c.ts', 'export function sharedC(x: number) { return x + 1; }\n'],
+  ]);
+  const head = new Map([
+    ['src/caller-a.ts', "import { sharedC } from './shared-c';\nexport function callerA(x: number) { return sharedC(x); }\n"],
+    ['src/caller-b.ts', "import { sharedC } from './shared-c';\nexport function callerB(x: number) { return sharedC(x); }\n"],
+    ['src/shared-c.ts', 'export function sharedC(x: number) { return x + 2; }\n'],
+  ]);
+  const m = analyze(base, head, {
+    repo: 'acme/r4-shared-unchanged',
+    pr: '943',
+    base: 'main',
+    head: 'feat/r4-shared',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+
+  // Sanity: both A->C and B->C present when unrevoked
+  const fgAll = buildFlowGroups(m, checklist(m, '', {}), { results: {}, findings: {} }, null, null, { lang: 'en' });
+  assert.equal(fgAll.counts.flows, 2);
+  assert.equal(fgAll.counts.shared, 1);
+
+  // Exclude only A: only B->C must remain, Shared=0
+  const fgNoA = buildFlowGroups(
+    m,
+    checklist(m, '', {}),
+    { results: {}, findings: {}, revokedScope: { excludedPaths: ['src/caller-a.ts'] } },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assertCountInvariants(fgNoA, 'no-A');
+  assert.equal(fgNoA.counts.flows, 1, 'only B->C should remain when unchanged caller A is excluded');
+  assert.equal(fgNoA.flows[0].entryNodeId, 'src/caller-b.ts::callerB');
+  assert.equal(fgNoA.counts.shared, 0, 'C must NOT be counted as shared when only B->C remains');
+  assert.equal(fgNoA.counts.assignedUnique, 1);
+  assert.equal(fgNoA.counts.unassigned, 0);
+
+  // Exclude both A and B: C must appear once in Unassigned with 0 flows and Shared=0
+  const fgNoAB = buildFlowGroups(
+    m,
+    checklist(m, '', {}),
+    { results: {}, findings: {}, revokedScope: { excludedPaths: ['src/caller-a.ts', 'src/caller-b.ts'] } },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assertCountInvariants(fgNoAB, 'no-AB');
+  assert.equal(fgNoAB.counts.flows, 0);
+  assert.equal(fgNoAB.counts.shared, 0);
+  assert.equal(fgNoAB.counts.unassigned, 1);
+  assert.equal(fgNoAB.unassigned[0].id, 'unassigned::src/shared-c.ts::sharedC');
+});
+
+test('PR #56 Round 4 #4 (AC1/AC3): unit signal matching enforces exact ID & side; no candidates[0] fallback; supports nodeId-only check', () => {
+  const model = {
+    metadata: {
+      title: 'r4-unit-match',
+      base: 'main',
+      head: 'feat',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      repo: 'acme/r4-unit',
+      task: '',
+      checks: [
+        // Current L5 belongs to unrelated otherFn (unchanged), NOT <module> (which moved L5->L20)
+        { name: 'lint-cur-L5', status: 'failed', path: 'src/mod.ts', line: 5, side: 'current' },
+        // Outside all functions -> must NOT fall back to candidates[0]
+        { name: 'lint-outside-L100', status: 'failed', path: 'src/mod.ts', line: 100, side: 'current' },
+        // Check with nodeId ONLY (no path, no symbol) -> must attach to changed helperFn
+        { name: 'unit-nodeid-only', status: 'failed', nodeId: 'src/mod.ts::helperFn' },
+      ],
+    },
+    stats: { baseFiles: 1, headFiles: 1, total: 1, diagnostics: [] },
+    files: [
+      {
+        path: 'src/mod.ts',
+        added: 1,
+        removed: 1,
+        old: '\n'.repeat(4) + 'run(1);\n' + '\n'.repeat(4) + 'export function helperFn() { return 1; }\n',
+        current:
+          '\n'.repeat(4) +
+          'export function otherFn() { return 0; }\n' +
+          '\n'.repeat(4) +
+          'export function helperFn() { return 2; }\n' +
+          '\n'.repeat(9) +
+          'run(2);\n',
+        test: false,
+        source: true,
+      },
+    ],
+    nodes: [
+      {
+        id: 'src/mod.ts::<module>',
+        name: '<module>',
+        path: 'src/mod.ts',
+        kind: 'module',
+        state: 'modified',
+        test: false,
+        old: { line: 5, code: 'run(1);', statementSpans: [{ line: 5, endLine: 5 }], steps: [], examples: [] },
+        current: { line: 20, code: 'run(2);', statementSpans: [{ line: 20, endLine: 20 }], steps: [], examples: [] },
+      },
+      {
+        id: 'src/mod.ts::otherFn',
+        name: 'otherFn',
+        path: 'src/mod.ts',
+        kind: 'function',
+        state: 'same',
+        test: false,
+        old: { line: 5, code: 'export function otherFn() { return 0; }', steps: [], examples: [] },
+        current: { line: 5, code: 'export function otherFn() { return 0; }', steps: [], examples: [] },
+      },
+      {
+        id: 'src/mod.ts::helperFn',
+        name: 'helperFn',
+        path: 'src/mod.ts',
+        kind: 'function',
+        state: 'modified',
+        test: false,
+        old: { line: 10, code: 'export function helperFn() { return 1; }', steps: [], examples: [] },
+        current: { line: 10, code: 'export function helperFn() { return 2; }', steps: [], examples: [] },
+      },
+    ],
+    edges: [
+      {
+        from: 'src/mod.ts::<module>',
+        to: 'src/mod.ts::helperFn',
+        kind: 'call',
+        state: 'same',
+        old: [{ line: 5, endLine: 5, expr: 'run', invocation: 'run(1)', awaited: false }],
+        current: [{ line: 20, endLine: 20, expr: 'run', invocation: 'run(2)', awaited: false }],
+      },
+    ],
+    impacts: [],
+  };
+  const fg = buildFlowGroups(model, checklist(model, '', {}), { results: {}, findings: {} }, null, null, { lang: 'en' });
+  const modMember = fg.flows.flatMap((f) => f.members).find((mem) => mem.unitId === 'src/mod.ts::<module>');
+  const helperMember = fg.flows.flatMap((f) => f.members).find((mem) => mem.unitId === 'src/mod.ts::helperFn');
+  assert.ok(modMember && helperMember);
+  assert.equal(modMember.unitSignal, null, 'current L5 and outside L100 must NOT mis-assign to <module>');
+  assert.equal(helperMember.unitSignal?.label, 'unit-nodeid-only', 'nodeId-only check must attach to exact AST unit');
+});
+
+test('PR #56 Round 4 #5 (AC1): inference-only member signal stays INFERENCE/SUY LUAN on flow header & member; evidenced control shows EVIDENCED', () => {
+  const base = new Map([
+    ['src/entry.ts', "import { leaf } from './leaf';\nexport function runApp(x: number) { return leaf(x); }\n"],
+    ['src/leaf.ts', 'export function leaf(x: number) { return x > 10 ? x : 0; }\n'],
+  ]);
+  const head = new Map([
+    ['src/entry.ts', "import { leaf } from './leaf';\nexport function runApp(x: number) { return leaf(x); }\n"],
+    ['src/leaf.ts', 'export function leaf(x: number) { return x > 20 ? x : 0; }\n'],
+  ]);
+  const m = analyze(base, head, {
+    repo: 'acme/r4-epistemic',
+    pr: '945',
+    base: 'main',
+    head: 'feat/r4-ep',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  const advInference = {
+    items: [
+      {
+        id: 'ai:leaf-guess',
+        rule: 'ai',
+        kind: 'check',
+        tier: 'check',
+        title: 'AI thinks threshold might regress',
+        location: 'src/leaf.ts:1',
+        node: 'src/leaf.ts::leaf',
+      },
+    ],
+    cases: [],
+  };
+  for (const lang of ['en', 'vi']) {
+    const fgInf = buildFlowGroups(m, checklist(m, '', {}), { results: {}, findings: {} }, advInference, null, { lang });
+    assert.equal(fgInf.flows.length, 1);
+    assert.equal(fgInf.flows[0].signalEpistemic, 'inference', `[${lang}] inference-only unit risk must NOT promote flow header to evidenced`);
+    const leafMem = fgInf.flows[0].members.find((mem) => mem.unitId === 'src/leaf.ts::leaf');
+    assert.equal(leafMem?.unitSignal?.epistemic, 'inference');
+    const html = renderFlowGroups(fgInf, { tab: 'priority', lang });
+    assert.match(html, lang === 'en' ? /INFERENCE/ : /SUY LUẬN/);
+    assert.doesNotMatch(html, lang === 'en' ? /■\s*EVIDENCED/ : /■\s*BẰNG CHỨNG/);
+  }
+
+  // Control: reviewer-confirmed fail finding -> EVIDENCED / BẰNG CHỨNG
+  for (const lang of ['en', 'vi']) {
+    const fgEv = buildFlowGroups(
+      m,
+      checklist(m, '', {}),
+      { results: {}, findings: { 'ai:leaf-guess': { status: 'fail', note: 'confirmed' } } },
+      {
+        items: [{ ...advInference.items[0], rule: 'branch', tier: 'block' }],
+        cases: [],
+      },
+      null,
+      { lang },
+    );
+    assert.equal(fgEv.flows[0].signalEpistemic, 'evidenced', `[${lang}] confirmed fail must render evidenced`);
+    const htmlEv = renderFlowGroups(fgEv, { tab: 'priority', lang });
+    assert.match(htmlEv, lang === 'en' ? /EVIDENCED/ : /BẰNG CHỨNG/);
+  }
 });

@@ -290,32 +290,79 @@ function hasActiveRevocation(scopeCtx, model) {
   return false;
 }
 
-function isEdgeViaPermitted(model, snapshot, fromId, toId, kind, scopeCtx) {
+// Jointly verify that AT LEAST ONE single call site passes BOTH:
+// (1) full call-site line span permission in `snapshot`, and
+// (2) all `viaPaths` on that exact same call site (when edgeSiteViaPaths is present).
+function hasPermittedEdgeCallSite(model, snapshot, edge, fromMeta, scopeCtx) {
+  const sites = Array.isArray(edge?.[snapshot]) ? edge[snapshot] : [];
+  if (sites.length === 0) return false;
+  const fromPath = fromMeta?.path || '';
   const entries = model?.contextMeta?.edgeSiteViaPaths?.[snapshot];
-  if (!Array.isArray(entries)) return true;
-  const match = entries.find(
-    (e) => e && e.from === fromId && e.to === toId && (kind ? e.kind === kind : e.kind !== 'ref'),
-  );
-  if (!match || !Array.isArray(match.sites)) return true;
-  if (match.sites.length === 0) return true;
-  let anyPermittedSite = false;
-  for (const site of match.sites) {
-    let siteOk = true;
-    if (Array.isArray(site?.viaPaths)) {
-      for (const vp of site.viaPaths) {
-        const norm = normalizeRelativePath(vp || '');
-        if (norm && (ignored(norm) || isPathInRevokedScope(norm, scopeCtx.revokedScope))) {
-          siteOk = false;
-          break;
+  const match = Array.isArray(entries)
+    ? entries.find(
+        (e) =>
+          e &&
+          e.from === edge.from &&
+          e.to === edge.to &&
+          (edge.kind ? e.kind === edge.kind : e.kind !== 'ref'),
+      )
+    : null;
+  const viaSites = Array.isArray(match?.sites) ? match.sites : null;
+
+  for (let idx = 0; idx < sites.length; idx++) {
+    const site = sites[idx];
+    if (!site || typeof site !== 'object') continue;
+    const siteStart = Number.isSafeInteger(site.line) && site.line > 0 ? site.line : 0;
+    const siteEnd =
+      Number.isSafeInteger(site.endLine) && site.endLine >= siteStart ? site.endLine : siteStart;
+    if (siteStart > 0) {
+      const lineOk = isSourcePermitted(
+        {
+          kind: 'ast',
+          nodeId: edge.from,
+          path: fromPath,
+          side: snapshot,
+          line: siteStart,
+          span: { startLine: siteStart, endLine: siteEnd },
+        },
+        scopeCtx,
+      );
+      if (!lineOk) continue;
+    } else if (
+      scopeCtx.contentsRevoked ||
+      isPathInRevokedScope(fromPath, scopeCtx.revokedScope) ||
+      (Array.isArray(scopeCtx.revokedScope?.revokedSpans) &&
+        scopeCtx.revokedScope.revokedSpans.some(
+          (rs) =>
+            (!rs.path || normalizeRelativePath(rs.path) === fromPath) &&
+            (!rs.side || rs.side === snapshot),
+        ))
+    ) {
+      // Missing site line under active revocation on caller side: fail closed.
+      continue;
+    }
+
+    if (viaSites && viaSites.length > 0) {
+      const vs =
+        viaSites.find((v) => v && v.siteIndex === idx) ||
+        (siteStart > 0 ? viaSites.find((v) => v && v.line === siteStart) : null) ||
+        viaSites[idx] ||
+        null;
+      let viaOk = true;
+      if (vs && Array.isArray(vs.viaPaths)) {
+        for (const vp of vs.viaPaths) {
+          const norm = normalizeRelativePath(vp || '');
+          if (norm && (ignored(norm) || isPathInRevokedScope(norm, scopeCtx.revokedScope))) {
+            viaOk = false;
+            break;
+          }
         }
       }
+      if (!viaOk) continue;
     }
-    if (siteOk) {
-      anyPermittedSite = true;
-      break;
-    }
+    return true;
   }
-  return anyPermittedSite;
+  return false;
 }
 
 function parseLocationParts(rawLoc) {
@@ -363,7 +410,7 @@ function getPermittedModuleStatementSpans(node, side, scopeCtx) {
     const endLine = Number.isSafeInteger(st.endLine) && st.endLine >= st.line ? st.endLine : st.line;
     const surviving = subtractRevokedLinesFromSpan(path, side, [st.line, endLine], scopeCtx);
     for (const [s, e] of surviving) {
-      out.push({ line: s, endLine: e, text: typeof st.text === 'string' ? st.text : '' });
+      out.push({ line: s, endLine: e });
     }
   }
   return out;
@@ -667,36 +714,64 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
           if (matched) break;
         }
       }
-      // 3. Fallback when file diff text is unavailable or module is rewired: compare statement texts.
-      if (!matched) {
-        const oldTexts = new Set(oldSpans.map((sp) => sp.text));
-        const curTexts = new Set(curSpans.map((sp) => sp.text));
-        const diffCur = curSpans.find((sp) => !oldTexts.has(sp.text));
-        const diffOld = oldSpans.find((sp) => !curTexts.has(sp.text));
-        if (diffCur) matched = { side: 'current', line: diffCur.line, endLine: diffCur.endLine };
-        else if (diffOld) matched = { side: 'old', line: diffOld.line, endLine: diffOld.endLine };
-        else if (curSpans.length > 0) matched = { side: 'current', line: curSpans[0].line, endLine: curSpans[0].endLine };
+      // 3. If no hunk matched and module is rewired, check if a permitted outgoing call site changed inside a statement span.
+      if (!matched && node.rewired) {
+        const modEdges = (model?.edges || []).filter((e) => e && e.kind !== 'ref' && e.from === node.id);
+        for (const snap of ['current', 'old']) {
+          const spans = snap === 'current' ? curSpans : oldSpans;
+          if (spans.length === 0) continue;
+          for (const e of modEdges) {
+            const sites = Array.isArray(e[snap]) ? e[snap] : [];
+            for (const stSite of sites) {
+              const sLine = Number.isSafeInteger(stSite?.line) && stSite.line > 0 ? stSite.line : 0;
+              const sEnd = Number.isSafeInteger(stSite?.endLine) && stSite.endLine >= sLine ? stSite.endLine : sLine;
+              if (!sLine) continue;
+              const hitSpan = spans.find((sp) => intersectSpanPair([sLine, sEnd], [sp.line, sp.endLine]));
+              if (
+                hitSpan &&
+                hasPermittedEdgeCallSite(
+                  model,
+                  snap,
+                  { ...e, [snap]: [stSite] },
+                  permittedNodesById.get(node.id),
+                  scopeCtx,
+                )
+              ) {
+                matched = { side: snap, line: hitSpan.line, endLine: hitSpan.endLine };
+                break;
+              }
+            }
+            if (matched) break;
+          }
+          if (matched) break;
+        }
+      }
+      // 4. Only fall back to first permitted statement span when file diff text is completely absent AND no revocation is active.
+      const hasFileDiffText =
+        typeof fileObj?.old === 'string' || typeof fileObj?.current === 'string' || Array.isArray(fileObj?.hunks);
+      if (!matched && !hasFileDiffText && !activeRevocation) {
+        if (curSpans.length > 0) matched = { side: 'current', line: curSpans[0].line, endLine: curSpans[0].endLine };
         else if (oldSpans.length > 0) matched = { side: 'old', line: oldSpans[0].line, endLine: oldSpans[0].endLine };
       }
+      // Do NOT synthesize a changed unit or jump target on an unchanged statement (e.g. L1) when all changed lines (e.g. L7) are revoked.
+      if (!matched) continue;
 
-      if (matched) {
-        chosenSide = matched.side;
-        startLine = matched.line;
-        endLine = matched.endLine;
-        if (fileObj && hasUsableExcerpt(fileObj, chosenSide, [startLine, endLine])) {
-          moduleTarget = {
-            type: 'file',
-            fileIndex,
-            path,
-            line: startLine,
-            endLine,
-            side: chosenSide,
-            nodeId: node.id,
-            oldSnapshot: stale,
-            oldHeadSha: stale ? headInfo.oldSha : '',
-            newHeadSha: stale ? headInfo.newSha : '',
-          };
-        }
+      chosenSide = matched.side;
+      startLine = matched.line;
+      endLine = matched.endLine;
+      if (fileObj && hasUsableExcerpt(fileObj, chosenSide, [startLine, endLine])) {
+        moduleTarget = {
+          type: 'file',
+          fileIndex,
+          path,
+          line: startLine,
+          endLine,
+          side: chosenSide,
+          nodeId: node.id,
+          oldSnapshot: stale,
+          oldHeadSha: stale ? headInfo.oldSha : '',
+          newHeadSha: stale ? headInfo.newSha : '',
+        };
       }
     }
 
@@ -975,7 +1050,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       if (!Array.isArray(sites) || sites.length === 0) continue;
       if (snap === 'current' && (!fromMeta.curOk || !toMeta.curOk)) continue;
       if (snap === 'old' && (!fromMeta.oldOk || !toMeta.oldOk)) continue;
-      if (!isEdgeViaPermitted(model, snap, edge.from, edge.to, edge.kind, scopeCtx)) continue;
+      if (!hasPermittedEdgeCallSite(model, snap, edge, fromMeta, scopeCtx)) continue;
 
       const eKey = `${edge.from}->${edge.to}`;
       edgeSet[snap].add(eKey);
@@ -1000,30 +1075,49 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     map.get(key).push(sig);
   };
 
-  // Helper to resolve an AST unit matching a check/finding location.
-  const findAstUnitForLocation = (path, line, symbol) => {
-    if (symbol && astUnitsById.has(symbol)) return astUnitsById.get(symbol);
+  // Helper to resolve an AST unit strictly by exact ID or matching span inside the SAME snapshot side.
+  // Never falls back to candidates[0] when line is outside all units or when target is ambiguous.
+  const findAstUnitForLocation = (path, line, symbolOrNodeId, side = 'current') => {
+    const snap = side === 'old' ? 'old' : 'current';
     const norm = normalizeRelativePath(path || '');
+    if (symbolOrNodeId && astUnitsById.has(symbolOrNodeId)) {
+      const exactUnit = astUnitsById.get(symbolOrNodeId);
+      if (norm && exactUnit.path !== norm) return null;
+      return exactUnit;
+    }
     if (!norm) return null;
     const candidates = astUnits.filter((u) => u.path === norm);
     if (candidates.length === 0) return null;
     if (line > 0) {
-      const exact = candidates.find((u) => {
-        if (line >= u.line && line <= u.endLine) return true;
+      const exactMatches = candidates.filter((u) => {
         const meta = permittedNodesById.get(u.id);
-        if (meta?.node?.kind === 'module') {
-          const spans = [...(meta.curSpans || []), ...(meta.oldSpans || [])];
-          return spans.some((sp) => line >= sp.line && line <= sp.endLine);
+        if (!meta) return false;
+        const sideOk = snap === 'current' ? meta.curOk : meta.oldOk;
+        if (!sideOk) return false;
+        if (meta.node?.kind === 'module') {
+          const spans = snap === 'current' ? meta.curSpans : meta.oldSpans;
+          if (Array.isArray(spans) && spans.length > 0) {
+            return spans.some((sp) => line >= sp.line && line <= sp.endLine);
+          }
+          return false;
         }
-        return false;
+        const ext = snap === 'current' ? meta.curExt : meta.oldExt;
+        if (ext) return line >= ext.line && line <= ext.endLine;
+        const sideObj = meta.node?.[snap];
+        return Boolean(Number.isSafeInteger(sideObj?.line) && sideObj.line > 0 && sideObj.line === line);
       });
-      if (exact) return exact;
+      if (exactMatches.length === 1) return exactMatches[0];
+      if (exactMatches.length > 1 && symbolOrNodeId) {
+        const narrowed = exactMatches.filter((u) => u.id === symbolOrNodeId || u.symbol === symbolOrNodeId);
+        return narrowed.length === 1 ? narrowed[0] : null;
+      }
+      return null;
     }
-    if (symbol) {
-      const byName = candidates.find((u) => u.symbol === symbol);
-      if (byName) return byName;
+    if (symbolOrNodeId) {
+      const byName = candidates.filter((u) => u.symbol === symbolOrNodeId);
+      return byName.length === 1 ? byName[0] : null;
     }
-    return candidates[0];
+    return null;
   };
 
   // Build candidate name -> entry node ID map for matching flow-scoped cases.
@@ -1092,12 +1186,14 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     const c = checks[i];
     if (!c || c.status === 'passed') continue;
     const failed = c.status === 'failed';
+    const cPath = c.path || (typeof c.nodeId === 'string' && c.nodeId.includes('::') ? c.nodeId.split('::')[0] : '');
+    const cSide = c.side === 'old' ? 'old' : 'current';
     const checkSource = {
-      kind: c.path ? 'code' : 'ci_check',
-      path: c.path || '',
+      kind: cPath ? 'code' : 'ci_check',
+      path: cPath,
       line: Number.isSafeInteger(c.line) && c.line > 0 ? c.line : 0,
-      side: 'current',
-      nodeId: c.entryNodeId || c.symbol || '',
+      side: cSide,
+      nodeId: c.entryNodeId || c.nodeId || c.symbol || '',
       checkName: c.name || '',
       sha: String(model?.metadata?.headSha || '').slice(0, 8),
     };
@@ -1157,8 +1253,8 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       continue;
     }
 
-    // Otherwise unit-scoped (e.g., check bound to a specific changed function like pricing.ts::calculateTotal).
-    const unit = findAstUnitForLocation(c.path, c.line, c.symbol);
+    // Otherwise unit-scoped (e.g., check bound to a specific changed function or exact nodeId).
+    const unit = findAstUnitForLocation(cPath, c.line, c.nodeId || c.symbol, cSide);
     if (unit) {
       unit.unitSignals.push({
         id: `unit-check:${i}`,
@@ -1346,27 +1442,35 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
   }
 
   // 4f. AST / syntax / contract / AI advice items -> unit-scoped signals only.
-  const unitRules = new Set(['syntax', 'contract', 'guard', 'await', 'removed', 'frequency', 'branch', 'return', 'ai']);
+  const unitRules = new Set(['syntax', 'contract', 'guard', 'await', 'removed', 'frequency', 'branch', 'return', 'returns', 'ai']);
   for (const item of computedAdvice?.items || []) {
     if (!item || !unitRules.has(item.rule)) continue;
     const loc = parseLocationParts(item.location);
     const targetNodeId = item.node || loc.nodeId || '';
     const targetPath = loc.path || (targetNodeId.includes('::') ? normalizeRelativePath(targetNodeId.split('::')[0]) : '');
+    const targetSide = loc.side || 'current';
     if (
       targetPath &&
       !isSourcePermitted(
-        { kind: item.rule === 'ai' ? 'ai' : 'ast', path: targetPath, nodeId: targetNodeId, line: loc.line || null },
+        { kind: item.rule === 'ai' ? 'ai' : 'ast', path: targetPath, nodeId: targetNodeId, line: loc.line || null, side: targetSide },
         scopeCtx,
       )
     ) {
       continue;
     }
-    const unit = findAstUnitForLocation(targetPath, loc.line, targetNodeId);
+    const unit = findAstUnitForLocation(targetPath, loc.line, targetNodeId, targetSide);
     if (!unit) continue;
-    const isHigh = item.tier === 'block' || item.kind === 'block';
+    const reviewerConfirmedFail = safeReview.findings?.[item.id]?.status === 'fail';
+    // Keep AI findings and unconfirmed static checks as inference; only syntax errors or reviewer-confirmed fails are evidenced.
+    const unitEp =
+      item.rule === 'ai'
+        ? 'inference'
+        : item.rule === 'syntax' || reviewerConfirmedFail
+          ? 'evidenced'
+          : 'inference';
     unit.unitSignals.push({
       id: `unit-adv:${sha256Hex16(String(item.id || `${item.rule}:${unit.id}`))}`,
-      epistemic: item.rule === 'ai' ? 'inference' : isHigh ? 'evidenced' : 'inference',
+      epistemic: unitEp,
       label: activeRevocation
         ? t(lang, 'fg.signal.unitFiltered', { rule: item.rule })
         : item.title || t(lang, 'fg.signal.unitFiltered', { rule: item.rule }),
@@ -1378,6 +1482,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
   // --- 5. Construct flows from model.impacts (Source A) & unrooted changed prod entries (Source B) ---
   const rawFlowSpecs = [];
   const usedImpactRoots = new Set();
+  const seenFlowSpecKeys = new Set();
 
   for (const imp of model?.impacts || []) {
     if (!imp || imp.test) continue;
@@ -1407,6 +1512,35 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     const chainInterrupted = segments.length > 1;
     const directEdgeControl = Boolean(removedAny && !chainInterrupted && permittedChainIds.length >= 2);
     const entryId = permittedChainIds[0];
+
+    // If revocation dropped an edge's only call site (leaving no removed node in rawIds)
+    // and the entry segment itself has no changed AST unit, do NOT frame the disconnected
+    // callee as a flow rooted at the unchanged entry node.
+    if (chainInterrupted && !removedAny && !segments[0].some((id) => astUnitsById.has(id))) {
+      continue;
+    }
+
+    // If revocation dropped callers and left only 1 node, do NOT promote it into a spurious standalone flow
+    // unless it is an independent root (no remaining production caller) with downstream changed callees or direct proof.
+    if (removedAny && permittedChainIds.length === 1) {
+      const onlyId = permittedChainIds[0];
+      const hasRemainingProdCaller = (inDegreeProd[snapshot].get(onlyId) || 0) > 0;
+      const hasChangedDownstream = (adj[snapshot].get(onlyId) || []).some((cid) => astUnitsById.has(cid));
+      const hasDirectProof =
+        directEntryProofIds.has(onlyId) ||
+        flowSignalsByEntryId.has(onlyId) ||
+        Boolean(imp.flowId && flowSignalsByFlowId.has(imp.flowId));
+      if (hasRemainingProdCaller || (!hasChangedDownstream && !hasDirectProof)) {
+        continue;
+      }
+    }
+
+    const specKey =
+      imp.flowId ||
+      `flow:${sha256Hex16(`${snapshot}:${permittedChainIds.join('|')}`)}`;
+    if (seenFlowSpecKeys.has(specKey)) continue;
+    seenFlowSpecKeys.add(specKey);
+
     usedImpactRoots.add(entryId);
 
     // Collect reachable changed AST members strictly from contiguous permitted edges.
@@ -1644,6 +1778,10 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     const totalRiskCount = flowStale ? 0 : flowSignalRisk + unitRiskCount;
 
     // Axis 2 (signalEpistemic): independent from membershipEpistemic.
+    // Never promote inference-only member signals (e.g. AI or unconfirmed static checks) to evidenced.
+    const flowUnitSigs = members
+      .map((m) => m.unitSignal)
+      .filter(Boolean);
     let signalEp = 'none';
     let signalLabel = t(lang, 'fg.signal.none');
     if (flowStale) {
@@ -1653,8 +1791,14 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       const topSig = flowSigList.find((s) => s.blockerCount > 0) || flowSigList[0];
       signalEp = topSig.epistemic;
       signalLabel = topSig.label;
-    } else if (unitRiskCount > 0) {
-      signalEp = 'evidenced';
+    } else if (unitRiskCount > 0 && flowUnitSigs.length > 0) {
+      if (flowUnitSigs.some((s) => s.epistemic === 'evidenced')) {
+        signalEp = 'evidenced';
+      } else if (flowUnitSigs.some((s) => s.epistemic === 'missing_data')) {
+        signalEp = 'missing_data';
+      } else {
+        signalEp = 'inference';
+      }
       signalLabel = t(lang, 'fg.signal.unitOnly');
     }
 
