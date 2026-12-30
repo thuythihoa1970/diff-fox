@@ -29,6 +29,7 @@ const EXPECTED_SHOTS = [
   '17-mobile-375x812-open-blocker.png',
   '18-mobile-375x812-open-ast-member.png',
   '19-mobile-375x812-open-hunk.png',
+  '20-main-large-blockers-pr-ci-no-code.png',
 ];
 
 function loadPrototypeRuntime() {
@@ -43,7 +44,7 @@ function loadPrototypeRuntime() {
   return { data: sandbox.DIFFFOX_V07_DF703_DATA, app: sandbox.DIFFFOX_V07_DF703_APP };
 }
 
-test('deliverables exist: prototype, UX scenarios doc, README, and all 19 screenshots', () => {
+test('deliverables exist: prototype, UX scenarios doc, README, and all 20 screenshots', () => {
   for (const rel of [
     path.join(PROTO_DIR, 'index.html'),
     path.join(PROTO_DIR, 'styles.css'),
@@ -337,18 +338,136 @@ test('DOM order, pinned blocker bar, Top 3 + Show all, 1-click code jump (AST & 
   assert.equal(state.returnAnchor.scrollY, 420);
 });
 
-test('missing-unassigned-incomplete: 0 mapped flows is NOT verified safe and keeps Approve locked', () => {
+test('missing-unassigned-incomplete: 0 mapped flows is NOT verified safe, keeps Approve locked, surfaces missing Old side, supports reverse missing Current side & hides revoked side', () => {
   const { data, app } = loadPrototypeRuntime();
-  const st = app.reduce(app.createInitialState(), { type: 'SET_SCENARIO', value: 'missing-unassigned-incomplete' }, data);
-  const fg = app.computeFlowGroups(st, data);
-  const ov = app.computeOverview(st, data);
-  assert.equal(fg.flows.length, 0);
-  assert.equal(fg.zeroFlowsIncomplete, true);
-  assert.equal(ov.approveLocked, true);
-  const html = app.renderApp(st, data);
-  assert.match(html, /PR is NOT verified safe/);
-  assert.doesNotMatch(html, /All clear|Safe to merge|Ready to approve/i);
-  assert.match(html, /id="approve-btn"[^>]*disabled/);
+
+  for (const lang of ['en', 'vi']) {
+    const st = app.applyQueryParams(app.createInitialState(), `?scenario=missing-unassigned-incomplete&lang=${lang}&flowTab=unassigned`, data);
+    const fg = app.computeFlowGroups(st, data);
+    const ov = app.computeOverview(st, data);
+    assert.equal(fg.flows.length, 0);
+    assert.equal(fg.zeroFlowsIncomplete, true);
+    assert.equal(ov.approveLocked, true);
+    assert.equal(fg.counts.uncoveredHunks, 1);
+    assert.equal(fg.counts.unique, 2);
+
+    const taxHunk = fg.unassigned.find((x) => x.kind === 'hunk' && x.path === 'src/invoice/tax.ts');
+    assert.ok(taxHunk);
+    assert.ok(taxHunk.curTarget);
+    assert.equal(taxHunk.oldTarget, null);
+    assert.equal(taxHunk.missingSides.length, 1);
+    assert.equal(taxHunk.missingSides[0].side, 'old');
+
+    const html = app.renderApp(st, data);
+    if (lang === 'en') {
+      assert.match(html, /PR is NOT verified safe/);
+      assert.doesNotMatch(html, /All clear|Safe to merge|Ready to approve/i);
+      assert.match(html, /Missing Old snippet \(L4–L5\)/);
+      assert.match(html, /Base snapshot text unavailable/);
+    } else {
+      assert.match(html, /Thiếu đoạn trích Vế cũ \(L4–L5\)/);
+      assert.match(html, /Thiếu nội dung bản base/);
+    }
+    assert.match(html, /id="approve-btn"[^>]*disabled/);
+
+    // Current side still opens cleanly (3 lines L4..L6)
+    const stOpen = app.reduce(st, { type: 'OPEN_CODE', itemId: taxHunk.id, side: 'current', source: 'unassigned' }, data);
+    assert.equal((app.renderApp(stOpen, data).match(/code-line cited line/g) || []).length, 3);
+  }
+
+  // Reverse case: Current snippet missing, Old snippet available -> still 1 unit & Old side opens cleanly
+  const revData = JSON.parse(JSON.stringify(data));
+  revData.snippets['src/invoice/tax.ts:old:4-5'] = {
+    path: 'src/invoice/tax.ts',
+    side: 'old',
+    startLine: 1,
+    citedLine: 4,
+    citedStart: 4,
+    citedEnd: 5,
+    lines: [
+      'import { CurrencyCode } from "../types";',
+      '// Old base snapshot',
+      'export const TAX_MODE = "legacy";',
+      '- export const TAX_ROUNDING_MODE = "floor";',
+      '- export const FALLBACK_RATE = 0.08;',
+    ],
+  };
+  const revHunkCfg = revData.scenarios['missing-unassigned-incomplete'].files[0].hunks[0];
+  revHunkCfg.snippetKey = null;
+  revHunkCfg.oldSnippetKey = 'src/invoice/tax.ts:old:4-5';
+  const stRev = app.applyQueryParams(app.createInitialState(), '?scenario=missing-unassigned-incomplete&lang=en&flowTab=unassigned', revData);
+  const fgRev = app.computeFlowGroups(stRev, revData);
+  assert.equal(fgRev.counts.uncoveredHunks, 1, 'Reverse missing side must still count as 1 unit');
+  const revTax = fgRev.unassigned.find((x) => x.kind === 'hunk');
+  assert.equal(revTax.curTarget, null);
+  assert.ok(revTax.oldTarget);
+  assert.equal(revTax.missingSides.length, 1);
+  assert.equal(revTax.missingSides[0].side, 'current');
+  const htmlRev = app.renderApp(stRev, revData);
+  assert.match(htmlRev, /Missing Current snippet \(L4–L6\)/);
+  assert.match(htmlRev, /Old \(L4–L5\)/);
+  const stOpenOld = app.reduce(stRev, { type: 'OPEN_CODE', itemId: revTax.id, side: 'old', source: 'unassigned' }, revData);
+  assert.equal((app.renderApp(stOpenOld, revData).match(/code-line cited line/g) || []).length, 2);
+
+  // One-sided revoked hunk side: revoked Old side is hidden completely (0 mention in missingSides/HTML/JSON)
+  const privData = JSON.parse(JSON.stringify(data));
+  const privHk = privData.scenarios['edge-partial-revoke'].files[0].hunks[0];
+  privHk.oldScopeKey = 'span:revoked-hunk';
+  privHk.oldSnippetKey = null;
+  privHk.missingOldReason = { en: 'CANARY_REVOKED_OLD_SIDE_909', vi: 'CANARY_REVOKED_OLD_SIDE_909' };
+  const stPriv = app.applyQueryParams(
+    app.createInitialState(),
+    '?scenario=edge-partial-revoke&lang=en&revokeVault=1&revokeFlowA=1&flowTab=unassigned',
+    privData,
+  );
+  const fgPriv = app.computeFlowGroups(stPriv, privData);
+  const okHunk = fgPriv.unassigned.find((x) => x.kind === 'hunk' && x.path === 'src/pricing/discount.ts');
+  assert.ok(okHunk);
+  assert.equal(okHunk.missingSides.length, 0, 'Revoked old side must NOT be listed as missing side');
+  assert.equal(okHunk.oldTarget, null);
+  assert.ok(!JSON.stringify(fgPriv).includes('CANARY_REVOKED_OLD_SIDE_909'));
+  assert.ok(!app.renderApp(stPriv, privData).includes('CANARY_REVOKED_OLD_SIDE_909'));
+});
+
+test('PR-level CI blocker (blk-05-pr-ci) has NO code target, renders Inspect CI scope, yields 0 cited lines, and adds 0 to flow counts (EN & VI)', () => {
+  const { data, app } = loadPrototypeRuntime();
+
+  for (const lang of ['en', 'vi']) {
+    const st = app.applyQueryParams(app.createInitialState(), `?scenario=main-large-flows&lang=${lang}&riskTab=blockers`, data);
+    const ov = app.computeOverview(st, data);
+    const fg = app.computeFlowGroups(st, data);
+
+    const prBlk = ov.blockers.find((x) => x.id === 'blk-05-pr-ci');
+    assert.ok(prBlk);
+    assert.equal(prBlk.signalScope, 'pr_level');
+    assert.equal(prBlk.target.kind, 'scope');
+    assert.equal(ov.totalBlockers, 7);
+
+    // Control: unit/flow-mapped blocker keeps real code target
+    const unitBlk = ov.blockers.find((x) => x.id === 'blk-01-ci-unit');
+    assert.ok(unitBlk);
+    assert.equal(unitBlk.target.kind, 'code');
+    assert.equal(unitBlk.target.path, 'src/billing/unit.ts');
+    assert.equal(unitBlk.target.line, 41);
+
+    // Same PR-level CI signal does NOT add to any flow's blockerCount
+    assert.equal(fg.flows.find((f) => f.id === 'flow-a').blockerCount, 1);
+    assert.equal(fg.flows.find((f) => f.id === 'flow-b').blockerCount, 0);
+    assert.equal(fg.flows.find((f) => f.id === 'flow-c').blockerCount, 0);
+    assert.equal(fg.flows.find((f) => f.id === 'flow-d').blockerCount, 0);
+    assert.equal(fg.prLevelSignals.length, 1);
+
+    const html = app.renderApp(st, data);
+    assert.doesNotMatch(html, /data-action="open-code"[^>]*data-id="blk-05-pr-ci"/);
+    assert.match(html, lang === 'en' ? /Inspect CI scope/ : /Xem phạm vi CI/);
+    assert.match(html, lang === 'en' ? /View code/ : /Xem mã/);
+
+    // Even forcing OPEN_CODE on blk-05-pr-ci renders 0 inspector and 0 cited lines
+    const stForce = app.reduce(st, { type: 'OPEN_CODE', itemId: 'blk-05-pr-ci', source: 'risk-overview' }, data);
+    const htmlForce = app.renderApp(stForce, data);
+    assert.ok(!htmlForce.includes('id="code-inspector"'));
+    assert.equal((htmlForce.match(/code-line cited line/g) || []).length, 0);
+  }
 });
 
 test('edge-head-changed: stale badges, separate Stale: N, View old snapshot, fail-closed old path revoke', () => {

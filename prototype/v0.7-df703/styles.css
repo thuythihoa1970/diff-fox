@@ -1091,6 +1091,16 @@ pre {
   overflow-wrap: anywhere;
 }
 
+.fg-missing-side-note {
+  border-left: 3px dotted #b42334;
+  background: #fffcf8;
+  padding: 3px 7px;
+  font-size: 0.74rem;
+  color: #4a1f24;
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+
 .fg-shared-note {
   font-size: 0.73rem;
   padding: 3px 6px;

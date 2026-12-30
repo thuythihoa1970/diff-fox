@@ -5,7 +5,7 @@
 - **Nền đối chiếu:** [`main` `c0ff030c`](https://github.com/thuythihoa1970/diff-fox/commit/c0ff030c603f5b0dde8ee204e835f53bceb4ee4a) (tiếp nối [DF-702 / PR #53](https://github.com/thuythihoa1970/diff-fox/pull/53))
 - **Prototype tương tác ngoại tuyến:** `prototype/v0.7-df703/index.html` (hướng dẫn mở tại `prototype/v0.7-df703/README.vi.md`)
 - **Kiểm thử tự động prototype:** `test/prototype-v07-df703.test.mjs`
-- **Phạm vi lượt này (AC8 — Chặng A):** **Chỉ bàn giao kịch bản, prototype, 19 ảnh chụp Chrome CDP và test prototype.** Tuyệt đối **chưa sửa** bất kỳ tệp mã sản phẩm nào (`src/`, `web/`, `bin/`, `dist/`, `scripts/`, `package.json`, `package-lock.json`) và giữ nguyên toàn bộ bàn giao DF-701/DF-702.
+- **Phạm vi lượt này (AC8 — Chặng A):** **Chỉ bàn giao kịch bản, prototype, 20 ảnh chụp Chrome CDP và test prototype.** Tuyệt đối **chưa sửa** bất kỳ tệp mã sản phẩm nào (`src/`, `web/`, `bin/`, `dist/`, `scripts/`, `package.json`, `package-lock.json`) và giữ nguyên toàn bộ bàn giao DF-701/DF-702.
 
 > **Tuyên bố trung thực dữ liệu & đo lường:** Toàn bộ PR mẫu (`#812`, `#818`, `#821`, `#830`, `#840`, `#845`), luồng, hunk, tệp nhị phân/bị cắt, đoạn mã và canary trong tài liệu/prototype là **dữ liệu mô phỏng ngoại tuyến 100%** (`0` mạng ngoài, `0` token, `0` AI/GitHub thật, không tự sửa mã, không tự approve). Hai mục tiêu dài hạn với reviewer người thật (**hiểu tổng quan 1–3 phút**, **giảm 50–70% thời gian mà không tăng bỏ sót nghiêm trọng**) hiện vẫn là **`n = 0` (chưa đo)**.
 
@@ -55,6 +55,8 @@
 ![Sau 1 chạm Open diff trên hunk Unassigned — #code-inspector sticky tô sáng đúng dải L1–L4](screenshots-df703/05-main-large-jump-hunk-diff.png)
 
 ![Chuyển sang Tiếng Việt — giữ nguyên 100% thứ tự luồng và mục so với EN](screenshots-df703/06-main-large-vi-locale-stable.png)
+
+![Tab Blockers của PR #812 — cảnh báo CI cấp PR e2e-smoke chỉ có nút Inspect CI scope (không dẫn sai tới dòng 41), cạnh đối chứng View code của lỗi đã ánh xạ](screenshots-df703/20-main-large-blockers-pr-ci-no-code.png)
 
 ---
 
@@ -136,6 +138,8 @@
 | Review PR #55 (1): Ràng buộc tệp/vế/dải dòng & ca dòng xóa riêng | `resolveValidatedSnippet()` kiểm khớp `path`, `side`, `[startLine..endLine]`, báo `▲ [MISSING DATA]` (`0` dòng tô sáng) khi lệch; sửa `hunk-revoked-l45-49` trỏ đúng `src/pricing/discount.ts:45-49` và đủ dòng `src/canary-vault.ts:44` / `src/checkout.ts:34` / `src/secret-billing.ts:52`; hunk 2 vế giữ `1` đơn vị & xem cả 2 vế; thêm hunk xóa riêng `old L52–L54` ở `PR #818` (ảnh `08`) | Đạt |
 | Review PR #55 (2): Nhãn đầu thẻ `Flow A` không khẳng định quá mức | Thêm `membershipMixed`: khi luồng có cả entry trực tiếp và cạnh tĩnh, đầu thẻ hiện `◆ [INFERENCE · Mixed: entry proved, static edge]` (VI: `Hỗn hợp: entry có bằng chứng, cạnh tĩnh`), giữ thành viên `checkoutSubmit` là `■` và `applyDiscount` là `◆`, `Flow A blocker=1`, `Flow B blocker=0` (ảnh `02`, `07`) | Đạt |
 | Review PR #55 (3): Mobile `375×812` hiện dòng đích ngay & trả focus/tab/scroll | Drawer `#code-inspector` ghim cố định ở `<=960px` kèm `.inspector-backdrop`, `scrollIntoView` trên `.code-line.cited`, focus vào `Back (Esc)`, nhấn `Esc` trả đúng `tab`, `scrollY` và `focus` về nút mở (ảnh `17`–`19`) | Đạt |
+| Review PR #55 `16f897bb` (1): CI cấp PR chưa ánh xạ không dẫn sai tới mã | Gỡ `path`/`line`/`snippetKey` khỏi `blk-05-pr-ci` (`signalScope: 'pr_level'`, `target.kind: 'scope'`), đổi nút sang `Inspect CI scope` / `Xem phạm vi CI`, chặn `OPEN_CODE` (`0` dòng tô sáng), giữ đối chứng `blk-01-ci-unit` (ảnh `20`) | Đạt |
+| Review PR #55 `16f897bb` (2): Vế hunk thiếu trích đoạn & ẩn vế bị thu hồi | Thêm `missingSides` cho các vế còn quyền thiếu trích đoạn (`PR #821` hiện rõ thiếu `Old L4–L5` + lý do, vẫn mở được `Current L4–L6`, `Unique` đếm `1`); hỗ trợ trường hợp ngược lại (`Current` thiếu, `Old` còn mở được); vế bị thu hồi bị loại từ bước lọc quyền (`0` nhắc trong `missingSides`/HTML/JSON) (ảnh `09`) | Đạt |
 | Thay đổi chung 2 luồng + test fail 1 luồng + CI cấp PR | Tách 2 trục `membershipEpistemic` / `signalEpistemic`; `Flow A: blocker=1, ■/◆`, `Flow B: blocker=0, ◆`, PR-level strip riêng (ảnh `02`, `07`) | Đạt |
 | Tệp nhị phân / diff bị cắt trong tổng `Unique` | Đếm đúng `1` đơn vị cấp tệp (`kind: 'file'`) trong `Unique`, ghi rõ chưa thể kiểm chứng từng dòng (ảnh `04`, `08`) | Đạt |
 | Mất quyền một phần (hunk span, tệp nhị phân, luồng chia sẻ, `A → B → C`) | Lọc fail-closed trước khi dựng tên/nhãn/hash/đếm/đích; đổi tên trung lập `endpoints A, C`; `0` rò canary EN/VI (ảnh `11`, `12`) | Đạt |

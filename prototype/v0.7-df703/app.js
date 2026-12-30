@@ -473,8 +473,24 @@
                 }
               : null;
 
-          var primaryTarget = curSp ? curTarget : oldTarget;
-          var altTarget = curSp && oldSp ? oldTarget : null;
+          var missingSides = [];
+          if (curSp && !curTarget) {
+            missingSides.push({
+              side: 'current',
+              span: curSpanText,
+              reason: localeText(hk.missingCurrentReason, lang) || tr.fgMissingSideDefault,
+            });
+          }
+          if (oldSp && !oldTarget) {
+            missingSides.push({
+              side: 'old',
+              span: oldSpanText,
+              reason: localeText(hk.missingOldReason, lang) || tr.fgMissingSideDefault,
+            });
+          }
+
+          var primaryTarget = curTarget || oldTarget || null;
+          var altTarget = curTarget && oldTarget ? oldTarget : null;
           var titleRange = curSp && oldSp ? curSpanText + ' / ' + tr.inspector.sideOld + ' ' + oldSpanText : chosenSide === 'old' ? tr.inspector.sideOld + ' ' + oldSpanText : curSpanText;
 
           uncoveredHunks.push({
@@ -488,6 +504,7 @@
             oldLine: oldSp ? oldSp[0] : null,
             oldEndLine: oldSp ? oldSp[1] : null,
             spanText: spanText,
+            curSpanText: curSpanText,
             oldSpanText: oldSpanText,
             sideSummary: sideSummary,
             title: file.path + ' (' + titleRange + ')',
@@ -500,6 +517,9 @@
             canonicalKey: file.path + '\u0000' + String(primarySp[0]) + '\u0000' + hId,
             target: primaryTarget,
             altTarget: altTarget,
+            curTarget: curTarget,
+            oldTarget: oldTarget,
+            missingSides: missingSides,
           });
         }
       }
@@ -931,19 +951,23 @@
         kindRank: raw.categoryRank || 0,
         canonicalKey: (raw.path || '') + '\u0000' + String(raw.line || 0) + '\u0000' + raw.id,
         stale: stale,
-        target: raw.snippetKey
-          ? {
-              kind: 'code',
-              path: raw.path,
-              line: raw.line || 1,
-              endLine: raw.line || 1,
-              side: 'current',
-              snippetKey: raw.snippetKey,
-              isOldSnapshot: stale,
-              oldHeadSha: scenario.oldHeadSha || null,
-              newHeadSha: scenario.headSha || null,
-            }
-          : null,
+        signalScope: raw.signalScope || 'unit',
+        target:
+          raw.signalScope === 'pr_level' || !raw.snippetKey
+            ? raw.actionKind === 'scope' || raw.signalScope === 'pr_level'
+              ? { kind: 'scope', signalScope: raw.signalScope || 'pr_level' }
+              : null
+            : {
+                kind: 'code',
+                path: raw.path,
+                line: raw.line || 1,
+                endLine: raw.line || 1,
+                side: 'current',
+                snippetKey: raw.snippetKey,
+                isOldSnapshot: stale,
+                oldHeadSha: scenario.oldHeadSha || null,
+                newHeadSha: scenario.headSha || null,
+              },
       });
     }
     built.sort(compareFlatItems);
@@ -1007,29 +1031,32 @@
     var i;
     var m;
     for (i = 0; i < (overview.items || []).length; i++) {
-      if (overview.items[i].id === itemId && overview.items[i].target) {
-        return { title: overview.items[i].title, target: overview.items[i].target, altTarget: null };
+      if (overview.items[i].id === itemId && overview.items[i].target && overview.items[i].target.kind === 'code') {
+        return { title: overview.items[i].title, target: overview.items[i].target, altTarget: null, curTarget: overview.items[i].target, oldTarget: null };
       }
     }
     for (i = 0; i < (flowGroups.flows || []).length; i++) {
       var fl = flowGroups.flows[i];
       for (m = 0; m < (fl.members || []).length; m++) {
-        if ((fl.members[m].id === itemId || fl.members[m].unitId === itemId) && fl.members[m].target) {
-          return { title: fl.members[m].symbol + ' · ' + fl.name, target: fl.members[m].target, altTarget: null };
+        if ((fl.members[m].id === itemId || fl.members[m].unitId === itemId) && fl.members[m].target && fl.members[m].target.kind === 'code') {
+          return { title: fl.members[m].symbol + ' · ' + fl.name, target: fl.members[m].target, altTarget: null, curTarget: fl.members[m].target, oldTarget: null };
         }
       }
     }
     for (i = 0; i < (flowGroups.sharedChanges || []).length; i++) {
-      if (flowGroups.sharedChanges[i].id === itemId && flowGroups.sharedChanges[i].target) {
-        return { title: flowGroups.sharedChanges[i].title, target: flowGroups.sharedChanges[i].target, altTarget: null };
+      if (flowGroups.sharedChanges[i].id === itemId && flowGroups.sharedChanges[i].target && flowGroups.sharedChanges[i].target.kind === 'code') {
+        return { title: flowGroups.sharedChanges[i].title, target: flowGroups.sharedChanges[i].target, altTarget: null, curTarget: flowGroups.sharedChanges[i].target, oldTarget: null };
       }
     }
     for (i = 0; i < (flowGroups.unassigned || []).length; i++) {
-      if (flowGroups.unassigned[i].id === itemId && (flowGroups.unassigned[i].target || flowGroups.unassigned[i].altTarget)) {
+      var uaItem = flowGroups.unassigned[i];
+      if (uaItem.id === itemId && (uaItem.curTarget || uaItem.oldTarget || (uaItem.target && uaItem.target.kind === 'code'))) {
         return {
-          title: flowGroups.unassigned[i].title,
-          target: flowGroups.unassigned[i].target,
-          altTarget: flowGroups.unassigned[i].altTarget || null,
+          title: uaItem.title,
+          target: uaItem.target,
+          altTarget: uaItem.altTarget || null,
+          curTarget: uaItem.curTarget || (uaItem.target && (uaItem.target.side || 'current') === 'current' ? uaItem.target : null),
+          oldTarget: uaItem.oldTarget || (uaItem.altTarget && uaItem.altTarget.side === 'old' ? uaItem.altTarget : uaItem.target && uaItem.target.side === 'old' ? uaItem.target : null),
         };
       }
     }
@@ -1111,21 +1138,15 @@
     if (!found) return '';
 
     var requestedSide = state.activeCodeRef.side || '';
+    var curTarget = found.curTarget || (found.target && (found.target.side || 'current') === 'current' ? found.target : null);
+    var oldTarget = found.oldTarget || (found.altTarget && found.altTarget.side === 'old' ? found.altTarget : found.target && found.target.side === 'old' ? found.target : null);
     var activeTarget =
-      requestedSide === 'old' && found.altTarget
-        ? found.altTarget
-        : requestedSide === 'current' && found.target
-          ? found.target
+      requestedSide === 'old'
+        ? oldTarget || curTarget
+        : requestedSide === 'current'
+          ? curTarget || oldTarget
           : found.target || found.altTarget;
     if (!activeTarget) return '';
-
-    var curTarget = found.target && (found.target.side || 'current') === 'current' ? found.target : null;
-    var oldTarget =
-      found.altTarget && found.altTarget.side === 'old'
-        ? found.altTarget
-        : found.target && found.target.side === 'old'
-          ? found.target
-          : null;
 
     var sideTabsHtml = '';
     if (curTarget && oldTarget) {
@@ -1363,7 +1384,13 @@
           '</div><div class="item-reason">' +
           esc(it.reason) +
           '</div></div><div class="item-actions">' +
-          renderOpenBtn(it.id, it.target, tr, tr.actions.viewCode, 'risk-overview') +
+          (it.target && it.target.kind === 'code'
+            ? renderOpenBtn(it.id, it.target, tr, tr.actions.viewCode, 'risk-overview')
+            : it.target && it.target.kind === 'scope'
+              ? '<button type="button" class="btn btn-tiny" data-action="open-scope">' +
+                esc(it.target.signalScope === 'pr_level' ? tr.actions.viewCiScope : tr.actions.viewScope) +
+                '</button>'
+              : '') +
           '</div></div>'
         );
       })
@@ -1672,6 +1699,32 @@
                 : ua.kind === 'hunk'
                   ? '<span class="badge fg-hunk-badge">' + esc(tr.fgHunkBadge) + '</span>'
                   : '<span class="badge fg-ast-badge">' + esc(tr.fgAstBadge) + '</span>';
+              var missingSideHtml =
+                (ua.missingSides || [])
+                  .map(function (ms) {
+                    var sideTxt = ms.side === 'old' ? tr.inspector.sideOld : tr.inspector.sideCurrent;
+                    return (
+                      '<div class="fg-missing-side-note">▲ ' +
+                      esc(fmt(tr.fgMissingSideLabel, { side: sideTxt, span: ms.span, reason: ms.reason })) +
+                      '</div>'
+                    );
+                  })
+                  .join('');
+              var actionBtns = '';
+              if (ua.curTarget || ua.oldTarget) {
+                if (ua.curTarget) {
+                  var curLabel = ua.oldTarget || (ua.missingSides || []).length > 0 ? fmt(tr.actions.openCurrentSide, { span: ua.curSpanText || ua.spanText }) : tr.actions.openDiff;
+                  actionBtns += renderOpenBtn(ua.id, ua.curTarget, tr, curLabel, 'unassigned', 'current');
+                }
+                if (ua.oldTarget) {
+                  var oldLabel = fmt(tr.actions.openOldSide, { span: ua.oldSpanText || ua.spanText });
+                  actionBtns += renderOpenBtn(ua.id, ua.oldTarget, tr, oldLabel, 'unassigned', 'old');
+                }
+              } else if (ua.target) {
+                actionBtns = renderOpenBtn(ua.id, ua.target, tr, tr.actions.openDiff, 'unassigned', ua.side);
+              } else {
+                actionBtns = '<button type="button" class="btn btn-tiny" data-action="open-scope">' + esc(tr.actions.viewScope) + '</button>';
+              }
               var activeCls = state.activeCodeRef && state.activeCodeRef.itemId === ua.id ? ' is-active-code' : '';
               return (
                 '<div class="risk-item ' +
@@ -1684,20 +1737,10 @@
                 esc(ua.title) +
                 '</div><div class="item-reason">' +
                 esc(ua.reason) +
-                '</div></div><div class="item-actions">' +
-                (ua.target
-                  ? renderOpenBtn(
-                      ua.id,
-                      ua.target,
-                      tr,
-                      ua.altTarget ? fmt(tr.actions.openCurrentSide, { span: ua.spanText }) : ua.side === 'old' ? fmt(tr.actions.openOldSide, { span: ua.spanText }) : tr.actions.openDiff,
-                      'unassigned',
-                      ua.side,
-                    ) +
-                    (ua.altTarget
-                      ? renderOpenBtn(ua.id, ua.altTarget, tr, fmt(tr.actions.openOldSide, { span: ua.oldSpanText }), 'unassigned', 'old')
-                      : '')
-                  : '<button type="button" class="btn btn-tiny" data-action="open-scope">' + esc(tr.actions.viewScope) + '</button>') +
+                '</div>' +
+                missingSideHtml +
+                '</div><div class="item-actions">' +
+                actionBtns +
                 '</div></div>'
               );
             })
