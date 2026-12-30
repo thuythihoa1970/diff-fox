@@ -358,17 +358,31 @@ test('missing-unassigned-incomplete: 0 mapped flows is NOT verified safe, keeps 
     assert.equal(taxHunk.missingSides.length, 1);
     assert.equal(taxHunk.missingSides[0].side, 'old');
 
+    const globalMis = ov.items.find((x) => x.id === 'mis-incomplete-ci');
+    assert.ok(globalMis);
+    assert.equal(globalMis.signalScope, 'pr_level');
+    assert.equal(globalMis.target.kind, 'scope');
+
     const html = app.renderApp(st, data);
+    assert.doesNotMatch(html, /data-action="open-code"[^>]*data-id="mis-incomplete-ci"/);
     if (lang === 'en') {
       assert.match(html, /PR is NOT verified safe/);
       assert.doesNotMatch(html, /All clear|Safe to merge|Ready to approve/i);
+      assert.match(html, /Inspect CI scope/);
       assert.match(html, /Missing Old snippet \(L4–L5\)/);
       assert.match(html, /Base snapshot text unavailable/);
     } else {
+      assert.match(html, /Xem phạm vi CI/);
       assert.match(html, /Thiếu đoạn trích Vế cũ \(L4–L5\)/);
       assert.match(html, /Thiếu nội dung bản base/);
     }
     assert.match(html, /id="approve-btn"[^>]*disabled/);
+
+    // Forcing OPEN_CODE on global missing-CI alert renders 0 inspector and 0 cited lines
+    const stForceMis = app.reduce(st, { type: 'OPEN_CODE', itemId: 'mis-incomplete-ci', source: 'risk-overview' }, data);
+    const htmlForceMis = app.renderApp(stForceMis, data);
+    assert.ok(!htmlForceMis.includes('id="code-inspector"'));
+    assert.equal((htmlForceMis.match(/code-line cited line/g) || []).length, 0);
 
     // Current side still opens cleanly (3 lines L4..L6)
     const stOpen = app.reduce(st, { type: 'OPEN_CODE', itemId: taxHunk.id, side: 'current', source: 'unassigned' }, data);
