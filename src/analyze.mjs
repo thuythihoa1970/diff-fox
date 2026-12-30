@@ -395,6 +395,13 @@ export function indexSnapshot(files) {
     const moduleId = statements.length
       ? register(statements[0], '<module>', null, 'module', statements.map((n) => n.getText(file)).join('\n'))
       : null;
+    if (moduleId) {
+      nodes.get(moduleId).statementSpans = statements.map((st) => ({
+        line: position(file, st),
+        endLine: endPosition(file, st),
+        text: st.getText(file),
+      }));
+    }
     function walk(node, parent = null) {
       let owner = parent;
       if (ts.isFunctionDeclaration(node) && node.body) {
@@ -489,8 +496,14 @@ export function indexSnapshot(files) {
           if (!to) {
             const source = nodes.get(from);
             source.unresolved++;
-            if (source.examples.length < 6)
-              source.examples.push({ line: position(file, node), name: short(expr.getText(file)) });
+            if (source.examples.length < 6) {
+              const line = position(file, node);
+              source.examples.push({
+                line,
+                endLine: Math.max(line, endPosition(file, expr)),
+                name: short(expr.getText(file)),
+              });
+            }
           }
         } else if (ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node)) {
           expr = node.tagName;

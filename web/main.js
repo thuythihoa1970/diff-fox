@@ -187,8 +187,36 @@ function renderLangSwitch() {
 const flowIndex = () => buildFlowContextIndex(model, review);
 const safeNodeName = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? L('common.masked') : n.name);
 const safeNodePath = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? L('common.maskedPath') : n.path);
-const safeLocation = (n, idx = flowIndex()) =>
-  !n ? '' : idx.isNodeExcluded(n) ? L('common.maskedPath') : formatLocationLabel(locationOf(n), currentLang);
+const safeLocation = (n, idx = flowIndex()) => {
+  if (!n) return '';
+  if (idx.isNodeExcluded(n)) return L('common.maskedPath');
+  const sideEnd = (v) => {
+    const start = Number.isSafeInteger(v?.line) && v.line > 0 ? v.line : 1;
+    if (typeof v?.code === 'string' && v.code.length > 0) {
+      return start + v.code.replace(/\r\n/g, '\n').split('\n').length - 1;
+    }
+    return start;
+  };
+  const curRevoked =
+    !n.current ||
+    idx.isSideFullyRevoked(n.path, 'current', {
+      startLine: Number.isSafeInteger(n.current.line) && n.current.line > 0 ? n.current.line : 1,
+      endLine: sideEnd(n.current),
+      nodeId: n.id,
+    });
+  const oldRevoked =
+    !n.old ||
+    idx.isSideFullyRevoked(n.path, 'old', {
+      startLine: Number.isSafeInteger(n.old.line) && n.old.line > 0 ? n.old.line : 1,
+      endLine: sideEnd(n.old),
+      nodeId: n.id,
+    });
+  if (curRevoked && oldRevoked) return L('common.maskedPath');
+  if (curRevoked && n.old) {
+    return formatLocationLabel(`${n.path}:${n.old.line || 1} (trước PR)`, currentLang);
+  }
+  return formatLocationLabel(locationOf(n), currentLang);
+};
 const safeRowText = (r, idx = flowIndex()) =>
   r?.kind === 'impact' && idx.isNodeExcluded(r.impact?.id) ? L('common.masked') : r?.text || '';
 const redactedBox = (msg = L('review.redactedDefault')) =>
@@ -2167,7 +2195,17 @@ function diff(n) {
   if (idx.isNodeExcluded(n)) return redactedBox();
   const a = n.old,
     b = n.current;
-  if (n.kind === 'module') return `<p>${h(L('ins.moduleHint'))}</p>`;
+  if (n.kind === 'module') {
+    const fileIdx = model.files.findIndex((f) => f.path === n.path);
+    const f = fileIdx >= 0 ? model.files[fileIdx] : null;
+    if (f && panel.citation?.line > 0) {
+      const sanOld = idx.sanitizeSideCode(idx.maskCode(f.old, f.path), f.path, 'old', 1, n.id);
+      const sanCur = idx.sanitizeSideCode(idx.maskCode(f.current, f.path), f.path, 'current', 1, n.id);
+      if (!sanOld.hasSide && !sanCur.hasSide) return redactedBox();
+      return `<div class="codebox">${sourceLines(sanOld.code, sanCur.code, 1, 1, f.path, false, panel.citation, { hasOld: sanOld.hasSide, hasCurrent: sanCur.hasSide }, { revokedOldLines: sanOld.revokedLines, revokedCurLines: sanCur.revokedLines })}</div>`;
+    }
+    return `<p>${h(L('ins.moduleHint'))}</p>${fileIdx >= 0 ? btn('file', h(L('ins.fullFileDiff')), 'FileDiff', 'link tiny', at(fileIdx)) : ''}`;
+  }
   const sanOld = idx.sanitizeSideCode(idx.maskCode(a?.code, n.path), n.path, 'old', a?.line || 1, n.id);
   const sanCur = idx.sanitizeSideCode(idx.maskCode(b?.code, n.path), n.path, 'current', b?.line || 1, n.id);
   if (!sanOld.hasSide && !sanCur.hasSide) return redactedBox();
@@ -2252,48 +2290,51 @@ function connections(n) {
         fromExcluded = Boolean(fromNode && idx.isNodeExcluded(fromNode)),
         targetExcluded = idx.isNodeExcluded(targetNode || target);
       if (fromExcluded) return '';
-      const sideRows = ['old', 'current']
-        .filter((side) => e[side] && (side === 'current' || e.state !== 'same'))
-        .map((side) => {
-          const fromSideObj = fromNode?.[side];
-          const fromStart = Number.isSafeInteger(fromSideObj?.line) && fromSideObj.line > 0 ? fromSideObj.line : 1;
-          const fromSan = fromSideObj
-            ? idx.sanitizeSideCode(fromSideObj.code, fromNode.path, side, fromStart, fromNode.id)
-            : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '' };
-          fromSan.startLine = fromStart;
-          const targetSideObj = targetNode?.[side];
-          const targetSideRevoked = Boolean(
-            targetExcluded ||
-              (targetSideObj &&
+      const renderSideRows = (side) => {
+        if (!Array.isArray(e[side]) || e[side].length === 0) return '';
+        const fromSideObj = fromNode?.[side];
+        const fromStart = Number.isSafeInteger(fromSideObj?.line) && fromSideObj.line > 0 ? fromSideObj.line : 1;
+        const fromSan = fromSideObj
+          ? idx.sanitizeSideCode(fromSideObj.code, fromNode.path, side, fromStart, fromNode.id)
+          : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '' };
+        fromSan.startLine = fromStart;
+        const targetSideObj = targetNode?.[side];
+        const targetStart = Number.isSafeInteger(targetSideObj?.line) && targetSideObj.line > 0 ? targetSideObj.line : 1;
+        const targetEnd =
+          typeof targetSideObj?.code === 'string' && targetSideObj.code.length > 0
+            ? targetStart + targetSideObj.code.replace(/\r\n/g, '\n').split('\n').length - 1
+            : targetStart;
+        const targetSideRevoked = Boolean(
+          targetExcluded ||
+            (targetNode &&
+              (!targetSideObj ||
                 idx.isSideFullyRevoked(targetNode.path, side, {
-                  startLine: Number.isSafeInteger(targetSideObj.line) && targetSideObj.line > 0 ? targetSideObj.line : 1,
-                  endLine:
-                    typeof targetSideObj.code === 'string' && targetSideObj.code.length > 0
-                      ? (Number.isSafeInteger(targetSideObj.line) && targetSideObj.line > 0 ? targetSideObj.line : 1) +
-                        targetSideObj.code.replace(/\r\n/g, '\n').split('\n').length -
-                        1
-                      : null,
+                  startLine: targetStart,
+                  endLine: targetEnd,
                   nodeId: targetNode.id,
-                })),
-          );
-          if (!fromSan.hasSide) return '';
-          return e[side]
-            .filter(
-              (s) => !isEntryRevoked(idx, fromNode?.path || '', side, s, fromNode?.id || null, fromSan, s.invocation),
-            )
-            .map((s) => {
-              const sideName = L(side === 'old' ? 'common.before' : 'common.after');
-              if (targetSideRevoked) {
-                return `<code>${h(sideName)} · ${h(L('common.maskedLink'))}</code>`;
-              }
-              const showGuard =
-                s.guard && !isGuardRevoked(idx, fromNode?.path || '', side, s, fromNode?.id || null, fromSan);
-              const guard = showGuard ? L('ins.if', { guard: idx.maskLine(s.guard, fromNode?.path) }) : '';
-              return `<code>${h(sideName)} L${h(s.line)} · ${h(guard)}${h(idx.maskLine(s.invocation, fromNode?.path))}</code>`;
-            })
-            .join('');
-        })
-        .join('');
+                }))),
+        );
+        // Never emit masked rows or keep a target card alive for a revoked target side.
+        if (!fromSan.hasSide || targetSideRevoked) return '';
+        return e[side]
+          .filter(
+            (s) => !isEntryRevoked(idx, fromNode?.path || '', side, s, fromNode?.id || null, fromSan, s.invocation),
+          )
+          .map((s) => {
+            const sideName = L(side === 'old' ? 'common.before' : 'common.after');
+            const showGuard =
+              s.guard && !isGuardRevoked(idx, fromNode?.path || '', side, s, fromNode?.id || null, fromSan);
+            const guard = showGuard ? L('ins.if', { guard: idx.maskLine(s.guard, fromNode?.path) }) : '';
+            return `<code>${h(sideName)} L${h(s.line)} · ${h(guard)}${h(idx.maskLine(s.invocation, fromNode?.path))}</code>`;
+          })
+          .join('');
+      };
+      let sideRows = '';
+      if (e.state !== 'same') {
+        sideRows = ['old', 'current'].map(renderSideRows).join('');
+      } else {
+        sideRows = renderSideRows('current') || renderSideRows('old');
+      }
       // Omit the entire connection card when no call site remains permitted.
       if (!sideRows) return '';
       const label = L(
@@ -2352,13 +2393,33 @@ function inspector() {
     )}
     ${panel.view === 'diff' ? diff(n) : panel.view === 'logic' ? logic(n) : connections(n)}
     ${(() => {
-      if (nodeExcluded || !current?.unresolved) return '';
-      const currentSide = n.current ? 'current' : 'old';
-      const safeExamples = (current.examples || []).filter(
-        (e) => !idx.isLineRevoked(n.path, currentSide, e.line, n.id),
+      if (nodeExcluded) return '';
+      const curStart = Number.isSafeInteger(n.current?.line) && n.current.line > 0 ? n.current.line : 1;
+      const oldStart = Number.isSafeInteger(n.old?.line) && n.old.line > 0 ? n.old.line : 1;
+      const sanCur = n.current
+        ? idx.sanitizeSideCode(n.current.code, n.path, 'current', curStart, n.id)
+        : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '' };
+      sanCur.startLine = curStart;
+      const sanOld = n.old
+        ? idx.sanitizeSideCode(n.old.code, n.path, 'old', oldStart, n.id)
+        : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '' };
+      sanOld.startLine = oldStart;
+      const activeSide = sanCur.hasSide ? 'current' : sanOld.hasSide ? 'old' : null;
+      if (!activeSide) return '';
+      const activeData = activeSide === 'current' ? n.current : n.old;
+      const san = activeSide === 'current' ? sanCur : sanOld;
+      if (!activeData?.unresolved) return '';
+      const rawExamples = Array.isArray(activeData.examples) ? activeData.examples : [];
+      const safeExamples = rawExamples.filter(
+        (e) => !isEntryRevoked(idx, n.path, activeSide, e, n.id, san, e.name),
       );
       if (safeExamples.length === 0) return '';
-      return `<p>${h(L('ins.unresolved', { count: safeExamples.length, examples: safeExamples.map((e) => idx.maskLine(e.name, n.path) + ' L' + e.line).join(', ') }))}</p>`;
+      // Report exact unresolved total when no revocation affected the side; never leak revoked counts.
+      const displayCount =
+        !san.anyRevoked && safeExamples.length === rawExamples.length
+          ? activeData.unresolved
+          : safeExamples.length;
+      return `<p>${h(L('ins.unresolved', { count: displayCount, examples: safeExamples.map((e) => idx.maskLine(e.name, n.path) + ' L' + e.line).join(', ') }))}</p>`;
     })()}
     ${
       !r

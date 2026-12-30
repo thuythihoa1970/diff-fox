@@ -353,12 +353,39 @@ function parseLocationParts(rawLoc) {
   return { path: normalizeRelativePath(cleaned), nodeId: '', line: 0, side: isOld ? 'old' : null };
 }
 
+function getPermittedModuleStatementSpans(node, side, scopeCtx) {
+  const path = normalizeRelativePath(node?.path || '');
+  const rawSpans = node?.[side]?.statementSpans;
+  if (!path || !Array.isArray(rawSpans) || rawSpans.length === 0) return [];
+  const out = [];
+  for (const st of rawSpans) {
+    if (!st || !Number.isSafeInteger(st.line) || st.line < 1) continue;
+    const endLine = Number.isSafeInteger(st.endLine) && st.endLine >= st.line ? st.endLine : st.line;
+    const surviving = subtractRevokedLinesFromSpan(path, side, [st.line, endLine], scopeCtx);
+    for (const [s, e] of surviving) {
+      out.push({ line: s, endLine: e, text: typeof st.text === 'string' ? st.text : '' });
+    }
+  }
+  return out;
+}
+
+function intersectSpanPair(a, b) {
+  const s = Math.max(a[0], b[0]);
+  const e = Math.min(a[1], b[1]);
+  return s <= e ? [s, e] : null;
+}
+
 function isAstNodeSpanPermitted(node, side, scopeCtx) {
   const path = normalizeRelativePath(node?.path || '');
-  if (!path || ignored(path) || scopeCtx.contentsRevoked) return { ok: false, ext: null };
-  if (isPathInRevokedScope(path, scopeCtx.revokedScope)) return { ok: false, ext: null };
+  if (!path || ignored(path) || scopeCtx.contentsRevoked) return { ok: false, ext: null, statementSpans: null };
+  if (isPathInRevokedScope(path, scopeCtx.revokedScope)) return { ok: false, ext: null, statementSpans: null };
 
   const ext = extractSideSource(node, side);
+  if (node?.kind === 'module' && Array.isArray(node?.[side]?.statementSpans)) {
+    const statementSpans = getPermittedModuleStatementSpans(node, side, scopeCtx);
+    if (statementSpans.length === 0) return { ok: false, ext: null, statementSpans: [] };
+    return { ok: true, ext: ext.ok ? ext : null, statementSpans };
+  }
   if (ext.ok) {
     const ok = isSourcePermitted(
       {
@@ -371,11 +398,11 @@ function isAstNodeSpanPermitted(node, side, scopeCtx) {
       },
       scopeCtx,
     );
-    return ok ? { ok: true, ext } : { ok: false, ext: null };
+    return ok ? { ok: true, ext, statementSpans: null } : { ok: false, ext: null, statementSpans: null };
   }
   // Fallback when AST side exists in model.nodes without full code snippet.
   const sideObj = node?.[side];
-  if (!sideObj) return { ok: false, ext: null };
+  if (!sideObj) return { ok: false, ext: null, statementSpans: null };
   const line = Number.isSafeInteger(sideObj.line) && sideObj.line > 0 ? sideObj.line : null;
   const ok = isSourcePermitted(
     {
@@ -387,7 +414,7 @@ function isAstNodeSpanPermitted(node, side, scopeCtx) {
     },
     scopeCtx,
   );
-  return ok ? { ok: true, ext: null } : { ok: false, ext: null };
+  return ok ? { ok: true, ext: null, statementSpans: null } : { ok: false, ext: null, statementSpans: null };
 }
 
 function classifyFileKind(path, reason = '') {
@@ -518,6 +545,14 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
   const wrongEvidenceScope = isEvidenceScopeMismatch(model, safeReview);
   const fileList = Array.isArray(model?.files) ? model.files : [];
   const fileIndexByPath = new Map(fileList.map((f, idx) => [normalizeRelativePath(f?.path || ''), idx]));
+  const fileHunksCache = new Map();
+  const getCachedFileHunks = (fileIndex) => {
+    if (fileIndex < 0 || !fileList[fileIndex]) return [];
+    if (!fileHunksCache.has(fileIndex)) {
+      fileHunksCache.set(fileIndex, extractDiffHunks(fileList[fileIndex]));
+    }
+    return fileHunksCache.get(fileIndex);
+  };
 
   // --- 1. Permitted nodes & changed AST units (fail-closed per side) ---
   const permittedNodesById = new Map();
@@ -532,8 +567,12 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     if (!path || ignored(path) || scopeCtx.contentsRevoked) continue;
     if (isPathInRevokedScope(path, scopeCtx.revokedScope)) continue;
 
-    const curCheck = node.current ? isAstNodeSpanPermitted(node, 'current', scopeCtx) : { ok: false, ext: null };
-    const oldCheck = node.old ? isAstNodeSpanPermitted(node, 'old', scopeCtx) : { ok: false, ext: null };
+    const curCheck = node.current
+      ? isAstNodeSpanPermitted(node, 'current', scopeCtx)
+      : { ok: false, ext: null, statementSpans: null };
+    const oldCheck = node.old
+      ? isAstNodeSpanPermitted(node, 'old', scopeCtx)
+      : { ok: false, ext: null, statementSpans: null };
     if (!curCheck.ok && !oldCheck.ok) continue;
 
     permittedNodesById.set(node.id, {
@@ -543,25 +582,123 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       oldOk: oldCheck.ok,
       curExt: curCheck.ext,
       oldExt: oldCheck.ext,
+      curSpans: curCheck.statementSpans,
+      oldSpans: oldCheck.statementSpans,
     });
 
-    if (node.state === 'same') continue;
+    if (node.state === 'same' && !node.rewired) continue;
 
-    if (curCheck.ext) {
-      if (!coveredByPathCurrent.has(path)) coveredByPathCurrent.set(path, []);
-      coveredByPathCurrent.get(path).push([curCheck.ext.line, curCheck.ext.endLine]);
-    }
-    if (oldCheck.ext) {
-      if (!coveredByPathOld.has(path)) coveredByPathOld.set(path, []);
-      coveredByPathOld.get(path).push([oldCheck.ext.line, oldCheck.ext.endLine]);
+    const isModuleWithSpans =
+      node.kind === 'module' &&
+      ((Array.isArray(curCheck.statementSpans) && curCheck.statementSpans.length > 0) ||
+        (Array.isArray(oldCheck.statementSpans) && oldCheck.statementSpans.length > 0));
+
+    if (isModuleWithSpans) {
+      if (Array.isArray(curCheck.statementSpans) && curCheck.statementSpans.length > 0) {
+        if (!coveredByPathCurrent.has(path)) coveredByPathCurrent.set(path, []);
+        for (const sp of curCheck.statementSpans) {
+          coveredByPathCurrent.get(path).push([sp.line, sp.endLine]);
+        }
+      }
+      if (Array.isArray(oldCheck.statementSpans) && oldCheck.statementSpans.length > 0) {
+        if (!coveredByPathOld.has(path)) coveredByPathOld.set(path, []);
+        for (const sp of oldCheck.statementSpans) {
+          coveredByPathOld.get(path).push([sp.line, sp.endLine]);
+        }
+      }
+    } else if (node.kind !== 'module') {
+      if (curCheck.ext) {
+        if (!coveredByPathCurrent.has(path)) coveredByPathCurrent.set(path, []);
+        coveredByPathCurrent.get(path).push([curCheck.ext.line, curCheck.ext.endLine]);
+      }
+      if (oldCheck.ext) {
+        if (!coveredByPathOld.has(path)) coveredByPathOld.set(path, []);
+        coveredByPathOld.get(path).push([oldCheck.ext.line, oldCheck.ext.endLine]);
+      }
     }
 
-    const chosenSide = curCheck.ok ? 'current' : 'old';
-    const chosenExt = chosenSide === 'current' ? curCheck.ext : oldCheck.ext;
-    const sideObj = chosenSide === 'current' ? node.current : node.old;
-    const startLine = chosenExt?.line || (Number.isSafeInteger(sideObj?.line) && sideObj.line > 0 ? sideObj.line : 1);
-    const endLine = chosenExt?.endLine || startLine;
+    let chosenSide = curCheck.ok ? 'current' : 'old';
+    let chosenExt = chosenSide === 'current' ? curCheck.ext : oldCheck.ext;
+    let sideObj = chosenSide === 'current' ? node.current : node.old;
+    let startLine = chosenExt?.line || (Number.isSafeInteger(sideObj?.line) && sideObj.line > 0 ? sideObj.line : 1);
+    let endLine = chosenExt?.endLine || startLine;
     const stale = Boolean(headInfo.changed && !node.isLatestHead);
+    const fileIndex = fileIndexByPath.has(path) ? fileIndexByPath.get(path) : -1;
+    const fileObj = fileIndex >= 0 ? fileList[fileIndex] : null;
+    let moduleTarget = null;
+
+    if (isModuleWithSpans) {
+      const hunks = fileIndex >= 0 ? getCachedFileHunks(fileIndex) : [];
+      const curSpans = Array.isArray(curCheck.statementSpans) ? curCheck.statementSpans : [];
+      const oldSpans = Array.isArray(oldCheck.statementSpans) ? oldCheck.statementSpans : [];
+      let matched = null;
+
+      // 1. Prefer first permitted current hunk overlapping a real current statement span.
+      if (curSpans.length > 0 && hunks.length > 0) {
+        for (const hk of hunks) {
+          const permCur = subtractRevokedLinesFromSpan(path, 'current', hk.currentSpan, scopeCtx);
+          for (const hp of permCur) {
+            for (const sp of curSpans) {
+              const hit = intersectSpanPair(hp, [sp.line, sp.endLine]);
+              if (hit) {
+                matched = { side: 'current', line: hit[0], endLine: hit[1] };
+                break;
+              }
+            }
+            if (matched) break;
+          }
+          if (matched) break;
+        }
+      }
+      // 2. Otherwise check deleted/modified old statement span intersecting a permitted old hunk.
+      if (!matched && oldSpans.length > 0 && hunks.length > 0) {
+        for (const hk of hunks) {
+          const permOld = subtractRevokedLinesFromSpan(path, 'old', hk.oldSpan, scopeCtx);
+          for (const hp of permOld) {
+            for (const sp of oldSpans) {
+              const hit = intersectSpanPair(hp, [sp.line, sp.endLine]);
+              if (hit) {
+                matched = { side: 'old', line: hit[0], endLine: hit[1] };
+                break;
+              }
+            }
+            if (matched) break;
+          }
+          if (matched) break;
+        }
+      }
+      // 3. Fallback when file diff text is unavailable or module is rewired: compare statement texts.
+      if (!matched) {
+        const oldTexts = new Set(oldSpans.map((sp) => sp.text));
+        const curTexts = new Set(curSpans.map((sp) => sp.text));
+        const diffCur = curSpans.find((sp) => !oldTexts.has(sp.text));
+        const diffOld = oldSpans.find((sp) => !curTexts.has(sp.text));
+        if (diffCur) matched = { side: 'current', line: diffCur.line, endLine: diffCur.endLine };
+        else if (diffOld) matched = { side: 'old', line: diffOld.line, endLine: diffOld.endLine };
+        else if (curSpans.length > 0) matched = { side: 'current', line: curSpans[0].line, endLine: curSpans[0].endLine };
+        else if (oldSpans.length > 0) matched = { side: 'old', line: oldSpans[0].line, endLine: oldSpans[0].endLine };
+      }
+
+      if (matched) {
+        chosenSide = matched.side;
+        startLine = matched.line;
+        endLine = matched.endLine;
+        if (fileObj && hasUsableExcerpt(fileObj, chosenSide, [startLine, endLine])) {
+          moduleTarget = {
+            type: 'file',
+            fileIndex,
+            path,
+            line: startLine,
+            endLine,
+            side: chosenSide,
+            nodeId: node.id,
+            oldSnapshot: stale,
+            oldHeadSha: stale ? headInfo.oldSha : '',
+            newHeadSha: stale ? headInfo.newSha : '',
+          };
+        }
+      }
+    }
 
     const unit = {
       id: node.id,
@@ -571,11 +708,12 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       line: startLine,
       endLine,
       side: chosenSide,
-      state: node.state,
+      state: node.state === 'same' && node.rewired ? 'rewired' : node.state,
+      rewired: Boolean(node.rewired),
       test: Boolean(node.test),
       stale,
       canonicalKey: `${path}\u0000${String(startLine)}\u0000${node.id}`,
-      target: {
+      target: moduleTarget || {
         type: 'node',
         nodeId: node.id,
         path,
@@ -641,7 +779,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     }
 
     seenTextFilePaths.add(path);
-    const hunks = extractDiffHunks(file);
+    const hunks = getCachedFileHunks(fileIndex);
     for (const hk of hunks) {
       // Fail-closed per-line permission split BEFORE subtracting AST spans, hashing IDs, or building labels/missingSides.
       // Revoking a single line (e.g. L12 in L10-L14) keeps surviving segments (L10-L11, L13-L14).
@@ -870,7 +1008,15 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     const candidates = astUnits.filter((u) => u.path === norm);
     if (candidates.length === 0) return null;
     if (line > 0) {
-      const exact = candidates.find((u) => line >= u.line && line <= u.endLine);
+      const exact = candidates.find((u) => {
+        if (line >= u.line && line <= u.endLine) return true;
+        const meta = permittedNodesById.get(u.id);
+        if (meta?.node?.kind === 'module') {
+          const spans = [...(meta.curSpans || []), ...(meta.oldSpans || [])];
+          return spans.some((sp) => line >= sp.line && line <= sp.endLine);
+        }
+        return false;
+      });
       if (exact) return exact;
     }
     if (symbol) {
@@ -1045,9 +1191,10 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     if (!c.demo && wrongEvidenceScope) continue;
     const scPath = normalizeRelativePath(sc.path || '');
     const scLine = Number.isSafeInteger(sc.line) && sc.line > 0 ? sc.line : 0;
+    const scSide = sc.side === 'old' || sc.snapshot === 'old' ? 'old' : 'current';
     if (
       scPath &&
-      !isSourcePermitted({ kind: 'behavior', path: scPath, line: scLine, side: 'current' }, scopeCtx)
+      !isSourcePermitted({ kind: 'behavior', path: scPath, line: scLine, side: scSide }, scopeCtx)
     ) {
       continue;
     }
@@ -1075,28 +1222,37 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       continue;
     }
 
-    // Helper: verify whether a candidate entry node reaches a node at (targetPath, targetLine) via permitted edges.
-    const nodeMatchesTarget = (meta, targetPath, targetLine) => {
+    // Helper: verify whether a node in a specific snapshot matches (targetPath, targetLine).
+    // Strictly isolated to `snap` — never cross-checks oldExt when traversing current edges or vice versa.
+    const nodeMatchesTargetInSnap = (meta, snap, targetPath, targetLine) => {
       if (!meta || meta.path !== targetPath) return false;
+      const sideOk = snap === 'current' ? meta.curOk : meta.oldOk;
+      if (!sideOk) return false;
       if (!targetLine || targetLine < 1) return true;
-      for (const ext of [meta.curExt, meta.oldExt]) {
-        if (ext && targetLine >= ext.line && targetLine <= ext.endLine) return true;
+      if (meta.node?.kind === 'module') {
+        const spans = snap === 'current' ? meta.curSpans : meta.oldSpans;
+        if (Array.isArray(spans) && spans.length > 0) {
+          return spans.some((sp) => targetLine >= sp.line && targetLine <= sp.endLine);
+        }
       }
-      if (!meta.curExt && !meta.oldExt) return true;
+      const ext = snap === 'current' ? meta.curExt : meta.oldExt;
+      if (ext) return targetLine >= ext.line && targetLine <= ext.endLine;
+      const sideObj = meta.node?.[snap];
+      if (Number.isSafeInteger(sideObj?.line) && sideObj.line > 0) return sideObj.line === targetLine;
       return false;
     };
-    const canReachLocation = (startId, targetPath, targetLine) => {
-      for (const snap of ['current', 'old']) {
-        const visited = new Set([startId]);
-        const queue = [startId];
-        for (let q = 0; q < queue.length; q++) {
-          const id = queue[q];
-          if (nodeMatchesTarget(permittedNodesById.get(id), targetPath, targetLine)) return true;
-          for (const nextId of adj[snap].get(id) || []) {
-            if (!visited.has(nextId)) {
-              visited.add(nextId);
-              queue.push(nextId);
-            }
+    const canReachLocationInSnap = (startId, snap, targetPath, targetLine) => {
+      const startMeta = permittedNodesById.get(startId);
+      if (!startMeta || !(snap === 'current' ? startMeta.curOk : startMeta.oldOk)) return false;
+      const visited = new Set([startId]);
+      const queue = [startId];
+      for (let q = 0; q < queue.length; q++) {
+        const id = queue[q];
+        if (nodeMatchesTargetInSnap(permittedNodesById.get(id), snap, targetPath, targetLine)) return true;
+        for (const nextId of adj[snap].get(id) || []) {
+          if (!visited.has(nextId)) {
+            visited.add(nextId);
+            queue.push(nextId);
           }
         }
       }
@@ -1116,19 +1272,21 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
         const candidates = permittedNodeByName.get(candidateName) || [];
         if (candidates.length === 0) continue;
         if (scPath) {
-          // Always verify scPath even when candidates.length === 1 (prevents renamed A assigning to B).
-          const byEntryPath = candidates.filter((nid) => permittedNodesById.get(nid)?.path === scPath);
-          if (byEntryPath.length === 1) {
-            resolvedEntryId = byEntryPath[0];
+          // Verify both path and line span inside the SAME snapshot `scSide`.
+          const byEntryDirect = candidates.filter((nid) =>
+            nodeMatchesTargetInSnap(permittedNodesById.get(nid), scSide, scPath, scLine),
+          );
+          if (byEntryDirect.length === 1) {
+            resolvedEntryId = byEntryDirect[0];
             break;
           }
-          if (byEntryPath.length > 1) {
-            const byRow = rowIds.length ? byEntryPath.filter((nid) => rowIds.includes(nid)) : [];
+          if (byEntryDirect.length > 1) {
+            const byRow = rowIds.length ? byEntryDirect.filter((nid) => rowIds.includes(nid)) : [];
             resolvedEntryId = byRow.length === 1 ? byRow[0] : null;
             break;
           }
-          // Otherwise only allow if the entry reaches (scPath, scLine) over permitted call edges (e.g. sample.json renewPlan -> pricing.ts:6).
-          const byReach = candidates.filter((nid) => canReachLocation(nid, scPath, scLine));
+          // Otherwise only allow if the entry reaches (scPath, scLine) over permitted edges in the SAME snapshot.
+          const byReach = candidates.filter((nid) => canReachLocationInSnap(nid, scSide, scPath, scLine));
           resolvedEntryId = byReach.length === 1 ? byReach[0] : null;
           break;
         }

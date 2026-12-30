@@ -1167,3 +1167,363 @@ test('PR #56 Round 2 #4 (AC4/AC7): neutral omittedDiffGap i18n keys in EN and VI
   assert.match(vi, /2800/);
   assert.doesNotMatch(vi, /không đổi/i);
 });
+
+test('PR #56 Round 3 #1 (AC6): unresolved call examples record endLine for multiline expressions and preserve exact total count (8)', () => {
+  const base = new Map([
+    [
+      'src/svc.ts',
+      [
+        'export function run(obj: any) {',
+        '  return obj',
+        '    .okCall();',
+        '}',
+      ].join('\n'),
+    ],
+  ]);
+  const head = new Map([
+    [
+      'src/svc.ts',
+      [
+        'export function run(obj: any) {',
+        '  obj',
+        '    .SECRET_CANARY_METHOD();',
+        '  obj.u2();',
+        '  obj.u3();',
+        '  obj.u4();',
+        '  obj.u5();',
+        '  obj.u6();',
+        '  obj.u7();',
+        '  obj.u8();',
+        '  return true;',
+        '}',
+      ].join('\n'),
+    ],
+  ]);
+  const m = analyze(base, head, { title: 'r3-unresolved' });
+  const runNode = m.nodes.find((n) => n.name === 'run');
+  assert.ok(runNode?.current, 'run node must exist');
+  assert.equal(runNode.current.unresolved, 8, 'must record all 8 unresolved calls');
+  assert.equal(runNode.current.examples.length, 6, 'examples cap stays at 6');
+  const firstEx = runNode.current.examples[0];
+  assert.equal(firstEx.line, 2);
+  assert.equal(firstEx.endLine, 3, 'multiline expression endLine must cover line 3 containing method name');
+  assert.match(firstEx.name, /SECRET_CANARY_METHOD/);
+
+  // Revoking line 3 marks line 3 revoked while leaving line 2 permitted.
+  const idx = buildFlowContextIndex(m, {
+    revokedScope: {
+      excludedPaths: [],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [{ path: 'src/svc.ts', side: 'current', startLine: 3, endLine: 3 }],
+    },
+  });
+  assert.equal(idx.isLineRevoked('src/svc.ts', 'current', 2, runNode.id), false);
+  assert.equal(idx.isLineRevoked('src/svc.ts', 'current', 3, runNode.id), true);
+  const san = idx.sanitizeSideCode(runNode.current.code, 'src/svc.ts', 'current', runNode.current.line, runNode.id);
+  assert.equal(san.anyRevoked, true);
+  assert.doesNotMatch(san.code, /SECRET_CANARY_METHOD/);
+});
+
+test('PR #56 Round 3 #2 (AC6): side revocation context detects fully revoked target vs 1-side permitted target', () => {
+  const base = new Map([
+    [
+      'src/caller.ts',
+      "import { secretFn } from './target';\nexport function entry() { return secretFn(1); }\n",
+    ],
+    ['src/target.ts', 'export function secretFn(x: number) {\n  return x + 1;\n}\n'],
+  ]);
+  const head = new Map([
+    [
+      'src/caller.ts',
+      "import { secretFn } from './target';\nexport function entry() { return secretFn(2); }\n",
+    ],
+    ['src/target.ts', 'export function secretFn(x: number) {\n  return x + 2;\n}\n'],
+  ]);
+  const m = analyze(base, head, { title: 'r3-target-revoke' });
+  const targetNode = m.nodes.find((n) => n.name === 'secretFn');
+  assert.ok(targetNode);
+
+  const idxBoth = buildFlowContextIndex(m, {
+    revokedScope: {
+      excludedPaths: [],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [
+        { path: 'src/target.ts', side: 'old', startLine: 1, endLine: 3 },
+        { path: 'src/target.ts', side: 'current', startLine: 1, endLine: 3 },
+      ],
+    },
+  });
+  assert.equal(idxBoth.isSideFullyRevoked('src/target.ts', 'old', { startLine: 1, endLine: 3, nodeId: targetNode.id }), true);
+  assert.equal(idxBoth.isSideFullyRevoked('src/target.ts', 'current', { startLine: 1, endLine: 3, nodeId: targetNode.id }), true);
+
+  const idxCurOnly = buildFlowContextIndex(m, {
+    revokedScope: {
+      excludedPaths: [],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [{ path: 'src/target.ts', side: 'current', startLine: 1, endLine: 3 }],
+    },
+  });
+  assert.equal(idxCurOnly.isSideFullyRevoked('src/target.ts', 'old', { startLine: 1, endLine: 3, nodeId: targetNode.id }), false);
+  assert.equal(idxCurOnly.isSideFullyRevoked('src/target.ts', 'current', { startLine: 1, endLine: 3, nodeId: targetNode.id }), true);
+});
+
+test('PR #56 Round 3 #3 (AC1/AC3): reachability and line matching stay strictly within the same snapshot', () => {
+  // Flow B calls sharedX ONLY at HEAD (current).
+  // sharedX moved from L5 (old) to L20 (current), while L5 (current) belongs to unrelated otherFn.
+  const model = {
+    metadata: {
+      title: 'r3-snap-isolation',
+      base: 'main',
+      head: 'feat',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      repo: 'org/repo',
+      task: '- Check sharedX at HEAD [flowB]',
+    },
+    stats: { baseFiles: 2, headFiles: 2, total: 2, diagnostics: [] },
+    files: [
+      {
+        path: 'src/flow-b.ts',
+        added: 1,
+        removed: 1,
+        old: 'export function flowB() {\n  return 1;\n}\n',
+        current: "import { sharedX } from './shared';\nexport function flowB() {\n  return sharedX();\n}\n",
+        test: false,
+        source: true,
+      },
+      {
+        path: 'src/shared.ts',
+        added: 2,
+        removed: 2,
+        old: '\n\n\n\nexport function sharedX() {\n  return 1;\n}\n',
+        current: '\n\n\n\nexport function otherFn() {\n  return 0;\n}\n' + '\n'.repeat(12) + 'export function sharedX() {\n  return 2;\n}\n',
+        test: false,
+        source: true,
+      },
+    ],
+    nodes: [
+      {
+        id: 'src/flow-b.ts::flowB',
+        name: 'flowB',
+        path: 'src/flow-b.ts',
+        kind: 'function',
+        state: 'modified',
+        test: false,
+        old: { line: 1, code: 'export function flowB() {\n  return 1;\n}', steps: [], examples: [] },
+        current: { line: 2, code: 'export function flowB() {\n  return sharedX();\n}', steps: [], examples: [] },
+      },
+      {
+        id: 'src/shared.ts::otherFn',
+        name: 'otherFn',
+        path: 'src/shared.ts',
+        kind: 'function',
+        state: 'added',
+        test: false,
+        old: null,
+        current: { line: 5, code: 'export function otherFn() {\n  return 0;\n}', steps: [], examples: [] },
+      },
+      {
+        id: 'src/shared.ts::sharedX',
+        name: 'sharedX',
+        path: 'src/shared.ts',
+        kind: 'function',
+        state: 'modified',
+        test: false,
+        old: { line: 5, code: 'export function sharedX() {\n  return 1;\n}', steps: [], examples: [] },
+        current: { line: 20, code: 'export function sharedX() {\n  return 2;\n}', steps: [], examples: [] },
+      },
+    ],
+    edges: [
+      {
+        from: 'src/flow-b.ts::flowB',
+        to: 'src/shared.ts::sharedX',
+        kind: 'call',
+        state: 'added',
+        old: null,
+        current: [{ line: 3, expr: 'sharedX', invocation: 'sharedX()', awaited: false }],
+      },
+    ],
+    impacts: [],
+    evidence: {
+      repository: 'org/repo',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      scenarios: [
+        {
+          id: 'flowB',
+          requirementId: 'REQ-01',
+          testId: 'flowB',
+          input: { x: 1 },
+          testRevision: 'r1',
+          environment: 'Node',
+          base: { runId: 'b1', observed: '1', status: 'passed' },
+          head: { runId: 'h1', observed: '0', status: 'failed' },
+          mode: 'preserve',
+          expected: '1',
+          path: 'src/shared.ts',
+          line: 5,
+          side: 'current',
+        },
+      ],
+    },
+  };
+  const rowsL5 = checklist(model, model.metadata.task);
+  const scL5 = model.evidence.scenarios[0];
+  const revL5 = {
+    task: model.metadata.task,
+    results: {},
+    findings: {},
+    links: {},
+    proofs: {
+      [proofKey(rowsL5[0], scL5)]: recordProof(model, rowsL5[0], scL5, {
+        mode: 'preserve',
+        author: 'Reviewer',
+        reference: 'head-L5',
+        expected: '1',
+      }),
+    },
+  };
+  const fgL5 = buildFlowGroups(model, rowsL5, revL5, null, null, { lang: 'en' });
+  const flowBL5 = fgL5.flows.find((f) => f.entryNodeId === 'src/flow-b.ts::flowB');
+  assert.ok(flowBL5, 'Flow B must exist');
+  assert.equal(flowBL5.blockerCount, 0, 'HEAD failure at L5 (old line of sharedX) must NOT be attributed to Flow B');
+
+  // Control: failing HEAD scenario at L20 (actual HEAD line of sharedX) MUST attribute 1 blocker to Flow B.
+  const modelL20 = {
+    ...model,
+    evidence: {
+      ...model.evidence,
+      scenarios: [
+        {
+          ...scL5,
+          line: 20,
+        },
+      ],
+    },
+  };
+  const rowsL20 = checklist(modelL20, modelL20.metadata.task);
+  const scL20 = modelL20.evidence.scenarios[0];
+  const revL20 = {
+    task: modelL20.metadata.task,
+    results: {},
+    findings: {},
+    links: {},
+    proofs: {
+      [proofKey(rowsL20[0], scL20)]: recordProof(modelL20, rowsL20[0], scL20, {
+        mode: 'preserve',
+        author: 'Reviewer',
+        reference: 'head-L20',
+        expected: '1',
+      }),
+    },
+  };
+  const fgL20 = buildFlowGroups(modelL20, rowsL20, revL20, null, null, { lang: 'en' });
+  const flowBL20 = fgL20.flows.find((f) => f.entryNodeId === 'src/flow-b.ts::flowB');
+  assert.ok(flowBL20, 'Flow B must exist in L20 control');
+  assert.equal(flowBL20.blockerCount, 1, 'HEAD failure at L20 (actual HEAD line of sharedX) MUST attribute 1 blocker to Flow B');
+});
+
+test('PR #56 Round 3 #4 (AC2): rewired caller with unchanged body is included in AST units & flow without duplicates', () => {
+  const base = new Map([
+    ['src/v1.ts', 'export function helper() { return 1; }\n'],
+    ['src/v2.ts', 'export function helper() { return 2; }\n'],
+    [
+      'src/entry.ts',
+      "import { helper } from './v1';\nexport function runFlow() {\n  return helper();\n}\n",
+    ],
+  ]);
+  const head = new Map([
+    ['src/v1.ts', 'export function helper() { return 1; }\n'],
+    ['src/v2.ts', 'export function helper() { return 2; }\n'],
+    [
+      'src/entry.ts',
+      "import { helper } from './v2';\nexport function runFlow() {\n  return helper();\n}\n",
+    ],
+  ]);
+  const m = analyze(base, head, { title: 'r3-rewired' });
+  const entryNode = m.nodes.find((n) => n.name === 'runFlow');
+  assert.ok(entryNode, 'runFlow node must exist');
+  assert.equal(entryNode.state, 'same');
+  assert.equal(entryNode.rewired, true);
+
+  const fg = buildFlowGroups(m, checklist(m, '', {}), { results: {}, findings: {} }, null, null, { lang: 'en' });
+  assertCountInvariants(fg, 'rewired');
+  const flowMembers = fg.flows.flatMap((f) => f.members);
+  const rewiredMatches = flowMembers.filter((mem) => mem.target?.nodeId === entryNode.id);
+  const unassignedMatches = fg.unassigned.filter((u) => u.id === `unassigned::${entryNode.id}`);
+  assert.equal(rewiredMatches.length + unassignedMatches.length, 1, 'rewired caller must appear exactly once with zero duplicates');
+  const rewiredItem = rewiredMatches[0] || unassignedMatches[0];
+  assert.ok(rewiredItem, 'rewired caller must be included in a flow or unassigned');
+  assert.equal(rewiredItem.target.type, 'node');
+  assert.equal(rewiredItem.target.nodeId, entryNode.id);
+  assert.equal(fg.counts.astUnits, 1);
+  assert.equal(fg.counts.uncoveredHunks, 1, 'changed import line L1 stays as 1 separate uncovered hunk');
+  const dupHunkInsideBody = fg.unassigned.filter((u) => u.kind === 'hunk' && u.path === 'src/entry.ts' && u.line >= 2);
+  assert.equal(dupHunkInsideBody.length, 0, 'rewired function body must not produce duplicate hunks');
+});
+
+test('PR #56 Round 3 #5 (AC2/AC4): module-level statements record real statementSpans and jump directly to changed statement line', () => {
+  const base = new Map([
+    [
+      'src/boot.ts',
+      [
+        'initFirst();',
+        '',
+        'export function helper() {',
+        '  return 42;',
+        '}',
+        '',
+        'initSecond(1);',
+        '',
+        'declare function initFirst(): void;',
+        'declare function initSecond(v: number): void;',
+      ].join('\n'),
+    ],
+  ]);
+  const head = new Map([
+    [
+      'src/boot.ts',
+      [
+        'initFirst();',
+        '',
+        'export function helper() {',
+        '  return 42;',
+        '}',
+        '',
+        'initSecond(2);',
+        '',
+        'declare function initFirst(): void;',
+        'declare function initSecond(v: number): void;',
+      ].join('\n'),
+    ],
+  ]);
+  const m = analyze(base, head, { title: 'r3-module-stmt' });
+  const modNode = m.nodes.find((n) => n.kind === 'module');
+  assert.ok(modNode?.current?.statementSpans, 'module node must expose statementSpans');
+  const spans = modNode.current.statementSpans;
+  assert.deepEqual(
+    spans.map((s) => [s.line, s.endLine]),
+    [
+      [1, 1],
+      [7, 7],
+    ],
+    'statementSpans must cover L1 and L7 without spanning across helper() at L3-L5',
+  );
+
+  const fg = buildFlowGroups(m, checklist(m, '', {}), { results: {}, findings: {} }, null, null, { lang: 'en' });
+  assertCountInvariants(fg, 'module-stmt');
+  const modItem = [...fg.flows.flatMap((f) => f.members), ...fg.unassigned].find(
+    (x) => x.id === modNode.id || x.id === `unassigned::${modNode.id}`,
+  );
+  assert.ok(modItem, 'changed module node must appear in flow groups or unassigned');
+  assert.equal(modItem.line, 7, 'module unit must point to changed second statement line 7');
+  assert.equal(modItem.target.type, 'file', 'module unit must open file diff directly');
+  assert.equal(modItem.target.line, 7);
+  assert.equal(modItem.target.endLine, 7);
+  assert.equal(modItem.target.side, 'current');
+  const dupHunkAt7 = fg.unassigned.filter((u) => u.kind === 'hunk' && u.path === 'src/boot.ts' && u.line === 7);
+  assert.equal(dupHunkAt7.length, 0, 'L7 must not be duplicated as an uncovered hunk');
+});
