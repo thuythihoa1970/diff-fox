@@ -22,7 +22,7 @@ import { buildBusinessSummary } from '../src/business-summary.mjs';
 import { renderBusinessSummary } from './business-summary.js';
 import { buildFlowGroups } from '../src/flow-groups.mjs';
 import { renderFlowGroups } from './flow-groups.js';
-import { buildRiskOverview } from '../src/risk-overview.mjs';
+import { buildRiskOverview, createRevocationContext, isSourcePermitted } from '../src/risk-overview.mjs';
 import { renderOldSnapshotBanner, renderRiskOverview } from './risk-overview.js';
 import { assess, findings, commentFor } from '../src/advice.mjs';
 import { coverage } from '../src/coverage.mjs';
@@ -86,11 +86,12 @@ import {
 import { esc as h, $, ico, btn, ib, basename, getStates, logo } from './ui.js';
 import { draw, bindStage, fit, zoom, getViewport } from './graph.js';
 import { checklist, locationOf, markdown } from '../src/review.mjs';
-import { fileDiff } from '../src/shared.mjs';
+import { fileDiff, sha256Hex16 } from '../src/shared.mjs';
 import {
   MASKED_NAME,
   MASKED_NOTE,
   MASKED_PATH,
+  REVOKED_LINE_SENTINEL,
   buildFlowContextIndex,
   captureReturnAnchor,
   clampScrollPosition,
@@ -1526,7 +1527,7 @@ function renderGitHubScopeStrip(scopeOpen = false) {
   const reasonLabel = (entry) =>
     L(`ghScope.reason.${entry.reason}`, { cap: entry.cap ?? gh.maxSourceFiles ?? 150, status: entry.httpStatus ?? 'error' });
 
-  return `<section class="card gh-scope-bar ${incomplete ? 'is-incomplete' : ''}" aria-label="${h(L('md.githubScopeTitle'))}">
+  return `<section class="card gh-scope-bar ${incomplete ? 'is-incomplete' : ''}" id="gh-scope-bar" aria-label="${h(L('md.githubScopeTitle'))}">
     <div class="gh-scope-row">
       <span class="gh-scope-badge ${incomplete ? 'is-incomplete' : ''}">${h(badgeText)}</span>
       <strong>${h(line)}</strong>
@@ -1725,12 +1726,47 @@ function renderGitHubSideContext() {
   // 1. HEAD CI card (immediately visible beside the flow diagram)
   if (gh.ci) {
     const ci = gh.ci;
+    const scopeCtx = createRevocationContext(model, review);
+    const ciAllRevoked = Boolean(
+      scopeCtx.ciChecksRevoked && scopeCtx.ciStatusesRevoked && scopeCtx.ciActionsRevoked,
+    );
     const shaShort = String(ci.headSha || meta.headSha || '').slice(0, 8);
-    const totalChecks = (ci.checkRuns?.length || 0) + (ci.statuses?.length || 0);
-    const badgeCls =
-      ci.rollup === 'passed' ? 'is-pass' : ci.rollup === 'failed' || ci.rollup === 'sha_mismatch' ? 'is-fail' : 'is-warn';
-    const anomalyList = (ci.incompleteReasons || []).map((r) => L(`ci.reason.${r}`) || r).join(', ');
-    parts.push(`<section class="gh-side-card gh-ci-card ${badgeCls}" aria-label="${h(L('ci.title'))}">
+    if (ciAllRevoked) {
+      parts.push(`<section class="gh-side-card gh-ci-card is-warn" id="gh-ci-card" data-ci-revoked="true" aria-label="${h(L('ci.title'))}">
+        <div class="gh-card-head">
+          <span class="gh-ci-badge is-warn">${h(L('fg.badge.missing_data'))}</span>
+          <code>${h(shaShort)}</code>
+          <div class="grow"></div>
+        </div>
+        <p class="gh-inline-warn">${h(L('fg.fullRevoked.reason'))}</p>
+      </section>`);
+    } else {
+      const visibleCheckRuns = scopeCtx.ciChecksRevoked
+        ? []
+        : (ci.checkRuns || [])
+            .map((cr, i) => ({
+              cr,
+              ciId: `pr-ci-cr:${Number.isSafeInteger(cr?.id) ? cr.id : sha256Hex16(String(cr?.id ?? i))}`,
+            }))
+            .filter(({ cr }) =>
+              cr && isSourcePermitted({ kind: 'ci_check', checkName: cr.name, sha: shaShort }, scopeCtx),
+            );
+      const visibleStatuses = scopeCtx.ciStatusesRevoked
+        ? []
+        : (ci.statuses || [])
+            .map((st, i) => ({
+              st,
+              ciId: `pr-ci-st:${sha256Hex16(String(st?.context || i))}`,
+            }))
+            .filter(({ st }) =>
+              st && isSourcePermitted({ kind: 'ci_status', checkName: st.context, sha: shaShort }, scopeCtx),
+            );
+      const totalChecks = visibleCheckRuns.length + visibleStatuses.length;
+      const badgeCls =
+        ci.rollup === 'passed' ? 'is-pass' : ci.rollup === 'failed' || ci.rollup === 'sha_mismatch' ? 'is-fail' : 'is-warn';
+      const anomalyList = (ci.incompleteReasons || []).map((r) => L(`ci.reason.${r}`) || r).join(', ');
+      const anyCiPartialRevoked = Boolean(scopeCtx.ciChecksRevoked || scopeCtx.ciStatusesRevoked);
+      parts.push(`<section class="gh-side-card gh-ci-card ${badgeCls}" id="gh-ci-card" aria-label="${h(L('ci.title'))}">
       <div class="gh-card-head">
         <span class="gh-ci-badge ${badgeCls}">${h(L(`ci.rollup.${ci.rollup}`))}</span>
         <code>${h(shaShort)}</code>
@@ -1738,6 +1774,7 @@ function renderGitHubSideContext() {
         ${btn('retry-github-pr', h(L('ci.retryBtn')), 'RotateCcw', 'outline tiny')}
       </div>
       <div class="gh-card-meta">${h(L('ci.countsLine', { passed: ci.counts?.passed ?? 0, failed: ci.counts?.failed ?? 0, pending: ci.counts?.pending ?? 0, skipped: ci.counts?.skipped ?? 0 }))}</div>
+      ${anyCiPartialRevoked ? `<p class="gh-inline-warn">${h(L('overview.item.privatePermReason'))}</p>` : ''}
       ${ci.incompleteReasons?.length ? `<p class="gh-inline-warn">${h(L('ci.anomaliesLabel', { list: anomalyList }))}</p>` : ''}
       ${ci.rerunVerification?.budgetExhausted ? `<p class="gh-inline-warn">${h(L('ci.rerunBudgetWarn', { reason: L(`ci.reason.${ci.rerunVerification.budgetReason}`) || ci.rerunVerification.budgetReason }))}</p>` : ''}
       ${ci.shaMismatchItems?.length ? `<p class="gh-inline-warn">${h(L('ci.shaMismatchLabel', { count: ci.shaMismatchItems.length }))}</p>` : ''}
@@ -1745,8 +1782,8 @@ function renderGitHubSideContext() {
         totalChecks > 0
           ? `<details class="gh-side-details" data-detail-id="ci-list"><summary>${h(L('ci.detailsSummary', { total: totalChecks }))}</summary>
               <ul class="gh-ci-list">
-                ${(ci.checkRuns || [])
-                  .map((cr) => {
+                ${visibleCheckRuns
+                  .map(({ cr, ciId }) => {
                     const tags = [
                       cr.checkSuiteId ? `suite #${cr.checkSuiteId}` : '',
                       cr.attemptCount > 1
@@ -1757,18 +1794,19 @@ function renderGitHubSideContext() {
                     ]
                       .filter(Boolean)
                       .join(' · ');
-                    return `<li class="gh-ci-item is-${h(cr.state)}"><strong>${h(cr.name)}</strong> <span class="gh-ci-state">${h(cr.state)}</span>${tags ? `<small>${h(tags)}</small>` : ''}</li>`;
+                    return `<li class="gh-ci-item is-${h(cr.state)}" data-ci-id="${h(ciId)}"><strong>${h(cr.name)}</strong> <span class="gh-ci-state">${h(cr.state)}</span>${tags ? `<small>${h(tags)}</small>` : ''}</li>`;
                   })
                   .join('')}
-                ${(ci.statuses || []).length ? `<li class="gh-ci-note">${h(L('ci.latestPerContextOnly'))}</li>` : ''}
-                ${(ci.statuses || [])
-                  .map((st) => `<li class="gh-ci-item is-${h(st.state)}"><strong>${h(st.context)}</strong> <span class="gh-ci-state">${h(st.state)}</span>${st.description ? `<small>${h(st.description)}</small>` : ''}</li>`)
+                ${visibleStatuses.length ? `<li class="gh-ci-note">${h(L('ci.latestPerContextOnly'))}</li>` : ''}
+                ${visibleStatuses
+                  .map(({ st, ciId }) => `<li class="gh-ci-item is-${h(st.state)}" data-ci-id="${h(ciId)}"><strong>${h(st.context)}</strong> <span class="gh-ci-state">${h(st.state)}</span>${st.description ? `<small>${h(st.description)}</small>` : ''}</li>`)
                   .join('')}
               </ul>
             </details>`
           : ''
       }
     </section>`);
+    }
   }
 
   // 2. Conflicts & missing evidence card (uses unified reconcileConflictDecisions)
@@ -1988,47 +2026,123 @@ function sourceLines(
   full = false,
   citation = null,
   sidePresence = { hasOld: true, hasCurrent: true },
+  opts = {},
 ) {
+  const MAX_LINES = 2800;
+  const HEAD_PREVIEW = 40;
+  const CITE_PAD = 40;
+  const revokedOldLines = opts?.revokedOldLines || null;
+  const revokedCurLines = opts?.revokedCurLines || null;
   const { chunks } = fileDiff(before, after);
-  let text = '',
-    count = 0;
+  const citeStart =
+    citation && Number.isSafeInteger(citation.line) && citation.line > 0 ? citation.line : null;
+  const citeEnd =
+    citeStart !== null
+      ? Number.isSafeInteger(citation?.endLine) && citation.endLine >= citeStart
+        ? citation.endLine
+        : citeStart
+      : null;
+
+  // Build visible diff entries with exact 1-based line numbers while stripping revoked lines/sentinels.
+  const entries = [];
+  let oa = a;
+  let ob = b;
+  let firstCitedIdx = -1;
+  let lastCitedIdx = -1;
+
   for (const c of chunks) {
     const lines = c.value.split('\n');
     if (lines.at(-1) === '') lines.pop();
-    const start = citation?.side === 'old' ? a : b;
-    const citeStart = citation?.line;
-    const citeEnd =
-      Number.isSafeInteger(citation?.endLine) && citation.endLine >= citeStart
-        ? citation.endLine
-        : citeStart;
+    const start = citation?.side === 'old' ? oa : ob;
     const citedChunk =
-      citation && citeStart < start + lines.length && citeEnd >= start;
+      citeStart !== null && citeStart < start + lines.length && citeEnd >= start;
     const skip = full && !citedChunk && !c.added && !c.removed && lines.length > 16;
     for (let i = 0; i < lines.length; i++) {
       if (skip && i === 5) {
         const size = lines.length - 10;
-        text += `<span class="gap">${h(L('review.unchangedGap', { count: size }))}</span>`;
-        a += size;
-        b += size;
+        entries.push({ type: 'gap', size });
+        oa += size;
+        ob += size;
         i += size - 1;
         continue;
       }
-      if (++count > 2800) return text + `<span class="gap">${h(L('review.truncatedDiff'))}</span>`;
-      const old = c.added || !sidePresence.hasOld ? null : a++,
-        current = c.removed || !sidePresence.hasCurrent ? null : b++;
+      const old = c.added || !sidePresence.hasOld ? null : oa++;
+      const current = c.removed || !sidePresence.hasCurrent ? null : ob++;
+      const rawLine = lines[i];
+      const oldRevoked = old !== null && revokedOldLines?.has(old);
+      const curRevoked = current !== null && revokedCurLines?.has(current);
+      // Fail-closed: never emit revoked lines or internal sentinel strings into DOM.
+      if (typeof rawLine === 'string' && rawLine.startsWith(REVOKED_LINE_SENTINEL)) continue;
+      if (c.removed && oldRevoked) continue;
+      if (c.added && curRevoked) continue;
+      if (!c.added && !c.removed && oldRevoked && curRevoked) continue;
+
       const highlighted =
-        citation &&
+        citeStart !== null &&
         ((citation.side === 'old' && old !== null && old >= citeStart && old <= citeEnd) ||
           (citation.side === 'current' &&
             current !== null &&
             current >= citeStart &&
             current <= citeEnd));
-      const oldSide = c.removed || (highlighted && citation.side === 'old');
-      const lineNo = oldSide ? old : current;
-      const location = path + ':' + lineNo + (oldSide ? ' (trước PR)' : '');
-      const displayLocation = formatLocationLabel(location, currentLang);
-      text += `<button class="line ${highlighted ? 'cited ' : ''}${c.added ? 'ins' : c.removed ? 'del' : ''}" data-action="line" data-loc="${h(location)}" title="${h(L('review.addNoteAt', { location: displayLocation }))}"><i>${old ?? ''}</i><i>${current ?? ''}</i><em>${c.added ? '+' : c.removed ? '−' : ' '}</em><code>${h(lines[i]) || ' '}</code></button>`;
+      const oldDisplay = oldRevoked ? null : old;
+      const curDisplay = curRevoked ? null : current;
+      const oldSide = c.removed || (highlighted && citation.side === 'old') || (curDisplay === null && oldDisplay !== null);
+      const lineNo = oldSide ? oldDisplay : curDisplay;
+      if (highlighted) {
+        if (firstCitedIdx < 0) firstCitedIdx = entries.length;
+        lastCitedIdx = entries.length;
+      }
+      entries.push({
+        type: 'line',
+        old: oldDisplay,
+        current: curDisplay,
+        oldSide,
+        lineNo,
+        added: c.added && !oldRevoked,
+        removed: c.removed && !curRevoked,
+        highlighted,
+        text: rawLine,
+      });
     }
+  }
+
+  const renderEntry = (en) => {
+    if (en.type === 'gap') {
+      return `<span class="gap">${h(L('review.unchangedGap', { count: en.size }))}</span>`;
+    }
+    const lineNo = en.lineNo;
+    const oldSide = en.oldSide;
+    const location = path + ':' + lineNo + (oldSide ? ' (trước PR)' : '');
+    const displayLocation = formatLocationLabel(location, currentLang);
+    return `<button class="line ${en.highlighted ? 'cited ' : ''}${en.added ? 'ins' : en.removed ? 'del' : ''}" data-action="line" data-loc="${h(location)}" title="${h(L('review.addNoteAt', { location: displayLocation }))}"><i>${en.old ?? ''}</i><i>${en.current ?? ''}</i><em>${en.added ? '+' : en.removed ? '−' : ' '}</em><code>${h(en.text) || ' '}</code></button>`;
+  };
+
+  // Preserve citation target even when >2,800 diff lines appear before the cited range.
+  if (lastCitedIdx >= 0 && lastCitedIdx >= MAX_LINES - 1) {
+    let text = '';
+    const headEnd = Math.min(HEAD_PREVIEW, entries.length);
+    const winStart = Math.max(headEnd, firstCitedIdx - CITE_PAD);
+    const winEnd = Math.min(entries.length, lastCitedIdx + 1 + CITE_PAD);
+    for (let i = 0; i < headEnd; i++) text += renderEntry(entries[i]);
+    if (winStart > headEnd) {
+      text += `<span class="gap">${h(L('review.unchangedGap', { count: winStart - headEnd }))}</span>`;
+    }
+    for (let i = winStart; i < winEnd; i++) text += renderEntry(entries[i]);
+    if (winEnd < entries.length) {
+      text += `<span class="gap">${h(L('review.truncatedDiff'))}</span>`;
+    }
+    return text;
+  }
+
+  let text = '';
+  let count = 0;
+  for (const en of entries) {
+    if (en.type === 'gap') {
+      text += renderEntry(en);
+      continue;
+    }
+    if (++count > MAX_LINES) return text + `<span class="gap">${h(L('review.truncatedDiff'))}</span>`;
+    text += renderEntry(en);
   }
   return text;
 }
@@ -2050,20 +2164,30 @@ function diff(n) {
   const a = n.old,
     b = n.current;
   if (n.kind === 'module') return `<p>${h(L('ins.moduleHint'))}</p>`;
-  return `<div class="codebox">${sourceLines(idx.maskCode(a?.code, n.path), idx.maskCode(b?.code, n.path), a?.line, b?.line, n.path, false, panel.citation, { hasOld: Boolean(a), hasCurrent: Boolean(b) })}</div>`;
+  const sanOld = idx.sanitizeSideCode(idx.maskCode(a?.code, n.path), n.path, 'old', a?.line || 1, n.id);
+  const sanCur = idx.sanitizeSideCode(idx.maskCode(b?.code, n.path), n.path, 'current', b?.line || 1, n.id);
+  if (!sanOld.hasSide && !sanCur.hasSide) return redactedBox();
+  return `<div class="codebox">${sourceLines(sanOld.code, sanCur.code, a?.line || 1, b?.line || 1, n.path, false, panel.citation, { hasOld: sanOld.hasSide, hasCurrent: sanCur.hasSide }, { revokedOldLines: sanOld.revokedLines, revokedCurLines: sanCur.revokedLines })}</div>`;
 }
 function logic(n) {
   const idx = flowIndex();
   if (idx.isNodeExcluded(n)) return redactedBox();
-  return (
-    ['old', 'current']
-      .filter((side) => n[side])
-      .map((side) => {
-        const v = n[side];
-        return `<h4>${h(L(side === 'old' ? 'common.beforePr' : 'common.afterPr'))}</h4><div class="steps">${v.steps.map((s) => `<div><i>${ico(s.kind === 'branch' ? 'Split' : s.kind === 'return' ? 'Undo2' : 'CodeXml', 14)}</i><div><small>${h(L('ins.line', { line: s.line }))}${s.guard ? ' · ' + h(idx.maskLine(s.guard, n.path)) : ''}</small><code>${h(idx.maskLine(s.text, n.path))}</code></div></div>`).join('') || `<p>${h(L('ins.noSteps'))}</p>`}</div>`;
-      })
-      .join('') + `<p>${h(L('ins.stepsHint'))}</p>`
-  );
+  const blocks = ['old', 'current']
+    .filter((side) => {
+      const v = n[side];
+      if (!v) return false;
+      const lines = typeof v.code === 'string' ? v.code.replace(/\r\n/g, '\n').split('\n').length : 0;
+      const startLine = Number.isSafeInteger(v.line) && v.line > 0 ? v.line : 1;
+      const endLine = lines > 0 ? startLine + lines - 1 : null;
+      return !idx.isSideFullyRevoked(n.path, side, { startLine, endLine, nodeId: n.id });
+    })
+    .map((side) => {
+      const v = n[side];
+      const safeSteps = (v.steps || []).filter((s) => !idx.isLineRevoked(n.path, side, s.line, n.id));
+      return `<h4>${h(L(side === 'old' ? 'common.beforePr' : 'common.afterPr'))}</h4><div class="steps">${safeSteps.map((s) => `<div><i>${ico(s.kind === 'branch' ? 'Split' : s.kind === 'return' ? 'Undo2' : 'CodeXml', 14)}</i><div><small>${h(L('ins.line', { line: s.line }))}${s.guard ? ' · ' + h(idx.maskLine(s.guard, n.path)) : ''}</small><code>${h(idx.maskLine(s.text, n.path))}</code></div></div>`).join('') || `<p>${h(L('ins.noSteps'))}</p>`}</div>`;
+    });
+  if (blocks.length === 0) return redactedBox();
+  return blocks.join('') + `<p>${h(L('ins.stepsHint'))}</p>`;
 }
 function pathView(p) {
   const idx = flowIndex();
@@ -2845,19 +2969,46 @@ function showFile(i, citation) {
   const idx = flowIndex();
   const f = model.files[i],
     viewed = review.viewed.includes(f.path);
-  const excluded = idx.isPathExcluded(f.path);
+  const pathExcluded = idx.isPathExcluded(f.path);
+  const citeRevoked = Boolean(
+    citation &&
+      Number.isSafeInteger(citation.line) &&
+      citation.line > 0 &&
+      idx.isLineRevoked(f.path, citation.side || 'current', citation.line, citation.nodeId || null),
+  );
+  const sanOld = pathExcluded
+    ? { code: '', hasSide: false, anyRevoked: true, revokedLines: new Set() }
+    : idx.sanitizeSideCode(idx.maskCode(f.old, f.path), f.path, 'old', 1);
+  const sanCur = pathExcluded
+    ? { code: '', hasSide: false, anyRevoked: true, revokedLines: new Set() }
+    : idx.sanitizeSideCode(idx.maskCode(f.current, f.path), f.path, 'current', 1);
+  const excluded = pathExcluded || citeRevoked || (!sanOld.hasSide && !sanCur.hasSide);
+  const anyRevoked = sanOld.anyRevoked || sanCur.anyRevoked;
   const code = excluded
     ? ''
-    : sourceLines(idx.maskCode(f.old, f.path), idx.maskCode(f.current, f.path), 1, 1, f.path, true, citation, {
-        hasOld: Boolean(f.old),
-        hasCurrent: Boolean(f.current),
-      });
-  const sideSwitchHtml = !excluded && citation?.fgSideSwitch ? citation.fgSideSwitch : '';
+    : sourceLines(
+        sanOld.code,
+        sanCur.code,
+        1,
+        1,
+        f.path,
+        true,
+        citation,
+        {
+          hasOld: sanOld.hasSide,
+          hasCurrent: sanCur.hasSide,
+        },
+        {
+          revokedOldLines: sanOld.revokedLines,
+          revokedCurLines: sanCur.revokedLines,
+        },
+      );
+  const sideSwitchHtml = !excluded && !anyRevoked && citation?.fgSideSwitch ? citation.fgSideSwitch : '';
   modal(
-    h(excluded ? L('common.maskedPath') : f.path),
+    h(pathExcluded ? L('common.maskedPath') : f.path),
     excluded
       ? redactedBox()
-      : `${citation?.oldSnapshot ? renderOldSnapshotBanner(citation.oldHeadSha, citation.newHeadSha, currentLang) : ''}${sideSwitchHtml}<div class="row">${colorCount(f)}<small>${h(L('modal.clickLineToNote'))}</small></div>
+      : `${citation?.oldSnapshot ? renderOldSnapshotBanner(citation.oldHeadSha, citation.newHeadSha, currentLang) : ''}${sideSwitchHtml}<div class="row">${anyRevoked ? '' : colorCount(f)}<small>${h(L('modal.clickLineToNote'))}</small></div>
     ${citationHeader(citation)}<div class="codebox full">${code}</div>`,
     (i > 0 ? btn('file', h(L('modal.prevFile')), '', 'outline', at(i - 1)) : '') +
       (i < model.files.length - 1 ? btn('file', h(L('modal.nextFile')), '', 'outline', at(i + 1)) : '') +
@@ -2866,7 +3017,7 @@ function showFile(i, citation) {
         : btn('viewed', h(L(viewed ? 'modal.unmarkViewed' : 'modal.markViewed')), viewed ? 'Undo2' : 'Check', 'primary', at(i))),
     true,
   );
-  if (!excluded && citation) document.querySelector('#dialog .line.cited')?.scrollIntoView({ block: 'nearest' });
+  if (!excluded && citation) document.querySelector('#dialog .line.cited')?.scrollIntoView({ block: 'center' });
 }
 function note(location = L('modal.generalNote'), i = -1, prefillText = '') {
   const idx = flowIndex();
@@ -3528,13 +3679,34 @@ document.addEventListener('click', async (e) => {
       break;
     }
     case 'fg-ci-scope': {
-      const scopeBar = $('#gh-scope-bar') || $('#ghpriv-scope-bar') || $('#lg-scope-bar');
-      if (scopeBar) {
-        const details = scopeBar.querySelector('details') || (scopeBar.tagName === 'DETAILS' ? scopeBar : null);
-        if (details) details.open = true;
-        scopeBar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      } else {
-        showAdvice('block');
+      const ciId = b.dataset.fgCiId || '';
+      if (meta?.github?.ci) {
+        if (panel !== null || tab !== 'checks') {
+          panel = null;
+          tab = 'checks';
+          side();
+        }
+        const ciCard = $('#side #gh-ci-card') || $('#side .gh-ci-card');
+        if (ciCard) {
+          for (const prev of document.querySelectorAll('#side .is-selected-ci')) {
+            prev.classList.remove('is-selected-ci');
+          }
+          const details = ciCard.querySelector('details[data-detail-id="ci-list"]');
+          if (details) details.open = true;
+          const targetEl =
+            (ciId ? ciCard.querySelector(`[data-ci-id="${CSS.escape(ciId)}"]`) : null) || ciCard;
+          targetEl.classList.add('is-selected-ci');
+          targetEl.setAttribute('tabindex', '-1');
+          targetEl.scrollIntoView({ behavior: 'instant', block: 'center' });
+          targetEl.focus({ preventScroll: true });
+        }
+        break;
+      }
+      overviewFilter = 'blockers';
+      const ovEl = $('#risk-overview');
+      if (ovEl && latestOverview) {
+        ovEl.innerHTML = renderRiskOverview(latestOverview, { filter: overviewFilter, lang: currentLang });
+        ovEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
       break;
     }
@@ -3544,6 +3716,7 @@ document.addEventListener('click', async (e) => {
       const reqSide = b.dataset.side === 'old' ? 'old' : 'current';
       const tg = reqSide === 'old' ? item.oldTarget : item.curTarget;
       if (!tg || tg.type !== 'file' || !model.files[tg.fileIndex]) break;
+      if (flowIndex().isLineRevoked(tg.path, tg.side, tg.line, tg.nodeId || null)) break;
       const rangeStr = tg.endLine && tg.endLine > tg.line ? `${tg.line}-${tg.endLine}` : `${tg.line}`;
       const oldMeta = tg.oldSnapshot
         ? { oldSnapshot: true, oldHeadSha: tg.oldHeadSha || '', newHeadSha: tg.newHeadSha || '' }
@@ -3575,6 +3748,13 @@ document.addEventListener('click', async (e) => {
             ? item.curTarget
             : item.target || item.curTarget || item.oldTarget;
       if (!tg || (tg.type !== 'node' && tg.type !== 'file')) break;
+      const fgIdx = flowIndex();
+      if (
+        fgIdx.isPathExcluded(tg.path) ||
+        (tg.line > 0 && fgIdx.isLineRevoked(tg.path, tg.side || 'current', tg.line, tg.nodeId || null))
+      ) {
+        break;
+      }
       fgReturnAnchor = {
         tab: flowGroupsTab,
         expanded: flowGroupsExpanded,

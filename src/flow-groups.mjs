@@ -960,18 +960,40 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
 
     if (c.flowId || c.entryNodeId || c.signalScope === 'flow') {
       const sig = {
+        sigKey: `check:${i}`,
         epistemic: failed ? 'evidenced' : 'missing_data',
         label: c.name || t(lang, failed ? 'fg.signal.flowFailed' : 'fg.signal.flowPending'),
         blockerCount: failed ? 1 : 0,
         riskCount: failed ? 0 : 1,
       };
-      if (c.flowId) addFlowSignal(flowSignalsByFlowId, c.flowId, sig);
-      if (c.entryNodeId && permittedNodesById.has(c.entryNodeId)) {
-        addFlowSignal(flowSignalsByEntryId, c.entryNodeId, sig);
-        if (failed) directEntryProofIds.add(c.entryNodeId);
-      } else if (c.symbol && permittedNodesById.has(c.symbol)) {
-        addFlowSignal(flowSignalsByEntryId, c.symbol, sig);
-        if (failed) directEntryProofIds.add(c.symbol);
+      // Strict single-destination precedence: flowId > entryNodeId > exact/unambiguous symbol.
+      // Never double-count the same check under both flowId and entryNodeId.
+      if (c.flowId) {
+        addFlowSignal(flowSignalsByFlowId, c.flowId, sig);
+        if (failed && c.entryNodeId && permittedNodesById.has(c.entryNodeId)) {
+          directEntryProofIds.add(c.entryNodeId);
+        }
+      } else if (c.entryNodeId) {
+        if (permittedNodesById.has(c.entryNodeId)) {
+          addFlowSignal(flowSignalsByEntryId, c.entryNodeId, sig);
+          if (failed) directEntryProofIds.add(c.entryNodeId);
+        }
+      } else if (c.symbol) {
+        if (permittedNodesById.has(c.symbol)) {
+          addFlowSignal(flowSignalsByEntryId, c.symbol, sig);
+          if (failed) directEntryProofIds.add(c.symbol);
+        } else {
+          const candidates = permittedNodeByName.get(c.symbol) || [];
+          const normPath = normalizeRelativePath(c.path || '');
+          const narrowed =
+            candidates.length > 1 && normPath
+              ? candidates.filter((nid) => permittedNodesById.get(nid)?.path === normPath)
+              : candidates;
+          if (narrowed.length === 1) {
+            addFlowSignal(flowSignalsByEntryId, narrowed[0], sig);
+            if (failed) directEntryProofIds.add(narrowed[0]);
+          }
+        }
       }
       continue;
     }
@@ -1017,43 +1039,73 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       continue;
     }
     const rowIds = Array.isArray(c.row?.ids) ? c.row.ids : [];
-    const matchingEntryIds = new Set();
-    if (sc.entryNodeId && permittedNodesById.has(sc.entryNodeId)) matchingEntryIds.add(sc.entryNodeId);
-    for (const candidateName of [sc.testId, sc.id]) {
-      if (!candidateName) continue;
-      for (const nid of permittedNodeByName.get(candidateName) || []) {
-        matchingEntryIds.add(nid);
-      }
-    }
-    if (matchingEntryIds.size === 0 && sc.flowId) {
+    const sigKey = `case:${c.key || sc.id || sc.testId || ''}:${c.row?.requirementId || ''}`;
+    const caseSig = {
+      sigKey,
+      epistemic: 'evidenced',
+      label: t(lang, c.state === 'fail' ? 'fg.signal.caseFailed' : 'fg.signal.casePassed', {
+        req: c.row?.requirementId || sc.id || 'case',
+      }),
+      blockerCount: c.state === 'fail' ? 1 : 0,
+      riskCount: 0,
+    };
+
+    // Strict single-destination precedence: flowId > entryNodeId > exact nodeId > unambiguous bare name.
+    // Ambiguous bare names matching >1 permitted nodes in different files are NOT assigned (fail-closed).
+    if (sc.flowId) {
       if (c.state === 'fail' || c.state === 'pass') {
-        addFlowSignal(flowSignalsByFlowId, sc.flowId, {
-          epistemic: 'evidenced',
-          label: t(lang, c.state === 'fail' ? 'fg.signal.caseFailed' : 'fg.signal.casePassed', {
-            req: c.row?.requirementId || sc.id || 'case',
-          }),
-          blockerCount: c.state === 'fail' ? 1 : 0,
-          riskCount: 0,
-        });
+        addFlowSignal(flowSignalsByFlowId, sc.flowId, caseSig);
+      }
+      if ((c.state === 'fail' || c.state === 'pass') && sc.entryNodeId && permittedNodesById.has(sc.entryNodeId)) {
+        directEntryProofIds.add(sc.entryNodeId);
       }
       continue;
     }
-    for (const eid of matchingEntryIds) {
-      if (c.state === 'fail') {
-        directEntryProofIds.add(eid);
-        addFlowSignal(flowSignalsByEntryId, eid, {
-          epistemic: 'evidenced',
-          label: t(lang, 'fg.signal.caseFailed', { req: c.row?.requirementId || sc.id || 'case' }),
-          blockerCount: 1,
-          riskCount: 0,
-        });
-      } else if (c.state === 'pass') {
-        // Direct passing proof marks entry node as evidenced membership (still 0 blocker).
-        directEntryProofIds.add(eid);
+
+    let resolvedEntryId = null;
+    if (sc.entryNodeId) {
+      if (permittedNodesById.has(sc.entryNodeId)) resolvedEntryId = sc.entryNodeId;
+    } else if (sc.testId && permittedNodesById.has(sc.testId)) {
+      resolvedEntryId = sc.testId;
+    } else if (sc.id && permittedNodesById.has(sc.id)) {
+      resolvedEntryId = sc.id;
+    } else {
+      for (const candidateName of [sc.testId, sc.id]) {
+        if (!candidateName) continue;
+        const candidates = permittedNodeByName.get(candidateName) || [];
+        if (candidates.length === 0) continue;
+        if (candidates.length === 1) {
+          resolvedEntryId = candidates[0];
+          break;
+        }
+        const byPath = scPath
+          ? candidates.filter((nid) => permittedNodesById.get(nid)?.path === scPath)
+          : [];
+        if (byPath.length === 1) {
+          resolvedEntryId = byPath[0];
+          break;
+        }
+        const byRow = rowIds.length
+          ? candidates.filter((nid) => rowIds.includes(nid))
+          : [];
+        if (byRow.length === 1) {
+          resolvedEntryId = byRow[0];
+          break;
+        }
+        // Ambiguous (>1 match with no unique disambiguator): do NOT guess across flows.
+        resolvedEntryId = null;
+        break;
       }
     }
-    // Check explicit row fail bound to an entry node separately below.
-    void rowIds;
+
+    if (!resolvedEntryId) continue;
+    if (c.state === 'fail') {
+      directEntryProofIds.add(resolvedEntryId);
+      addFlowSignal(flowSignalsByEntryId, resolvedEntryId, caseSig);
+    } else if (c.state === 'pass') {
+      // Direct passing proof marks entry node as evidenced membership (still 0 blocker).
+      directEntryProofIds.add(resolvedEntryId);
+    }
   }
 
   // 4e. Reviewer-marked FAIL checklist rows bound to permitted entry nodes.
@@ -1074,6 +1126,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       } else {
         directEntryProofIds.add(nid);
         addFlowSignal(flowSignalsByEntryId, nid, {
+          sigKey: `row-fail:${sha256Hex16(String(r.key))}:${nid}`,
           epistemic: 'evidenced',
           label: t(lang, 'fg.signal.reviewerRowFail'),
           blockerCount: 1,
@@ -1282,10 +1335,19 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     const entryMeta = permittedNodesById.get(spec.entryId);
     const entryLabel = entryMeta?.node?.name || entryMeta?.path || spec.entryId;
 
-    const flowSigList = [
+    // Deduplicate combined signals by sigKey so one signal is never counted twice across flowId & entryNodeId.
+    const rawFlowSigList = [
       ...(flowSignalsByEntryId.get(spec.entryId) || []),
       ...(spec.explicitFlowId ? flowSignalsByFlowId.get(spec.explicitFlowId) || [] : []),
     ];
+    const flowSigList = [];
+    const seenSigKeys = new Set();
+    for (const sig of rawFlowSigList) {
+      const k = sig?.sigKey || `${sig?.epistemic}|${sig?.label}|${sig?.blockerCount}|${sig?.riskCount}`;
+      if (seenSigKeys.has(k)) continue;
+      seenSigKeys.add(k);
+      flowSigList.push(sig);
+    }
     const hasDirectEntryProof =
       !flowStale && !spec.chainInterrupted && (directEntryProofIds.has(spec.entryId) || flowSigList.some((s) => s.epistemic === 'evidenced'));
 
@@ -1428,6 +1490,8 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
 
     const flowObj = {
       id: flowId,
+      entryNodeId: spec.entryId,
+      entryPath: entryMeta?.path || '',
       canonicalKey: `${entryMeta?.path || ''}\u0000${entryMeta?.node?.current?.line || entryMeta?.node?.old?.line || 0}\u0000${flowId}`,
       name: flowName,
       priorityRank,

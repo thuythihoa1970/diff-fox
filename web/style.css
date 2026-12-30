@@ -4582,3 +4582,10 @@ main {
     padding: 3px 7px;
   }
 }
+.gh-ci-item.is-selected-ci,
+.gh-ci-card.is-selected-ci {
+  outline: 2px solid #202336;
+  outline-offset: 1px;
+  background: #eef1ff;
+  border-radius: 4px;
+}

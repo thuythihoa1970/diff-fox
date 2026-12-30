@@ -26,6 +26,11 @@ import { t } from '../src/i18n.mjs';
 import { checklist } from '../src/review.mjs';
 import { buildRiskOverview } from '../src/risk-overview.mjs';
 import { renderFlowGroups } from '../web/flow-groups.js';
+import {
+  REVOKED_LINE_SENTINEL,
+  buildFlowContextIndex,
+  sanitizeSideCodeForRevokedScope,
+} from '../web/flow-state.js';
 
 const BASE_SHA = '1'.repeat(40);
 const MERGE_BASE_SHA = '2'.repeat(40);
@@ -801,4 +806,182 @@ test('AC6/AC7: large PR with blocker (Top 3 + Show all), zero flows incomplete, 
     assert.match(out, /fg-neutral-revoked/);
     assert.doesNotMatch(out, /CANARY_PRIV_FN|CANARY_PRIV_TITLE|src\/priv\.ts/);
   }
+});
+
+test('PR #56 Review #1 (AC6): per-side revocation strips revoked side lines from both file and AST views while keeping surviving side intact (including stale HEAD)', () => {
+  const oldCode = 'export function calc(x: number) {\n  return x * 1; // CANARY_OLD_SIDE\n}\n';
+  const curCode = 'export function calc(x: number) {\n  return x * 2; // CANARY_CUR_SIDE\n}\n';
+  const model = analyze(
+    new Map([['src/calc.ts', oldCode]]),
+    new Map([['src/calc.ts', curCode]]),
+    {
+      repo: 'acme/per-side-dom',
+      pr: '901',
+      base: 'main',
+      head: 'feat/per-side',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      title: 'Per-side revocation filter test',
+    },
+  );
+  const node = model.nodes.find((n) => n.path === 'src/calc.ts');
+  assert.ok(node && node.old && node.current);
+
+  // Revoke OLD side line 2 (stale snapshot)
+  const reviewOldRev = {
+    outdated: true,
+    latestHeadSha: 'e7b3f80a11112222',
+    revokedScope: {
+      revokedSpans: [{ path: 'src/calc.ts', side: 'old', startLine: 2, endLine: 2 }],
+    },
+  };
+  const idxOld = buildFlowContextIndex(model, reviewOldRev);
+  assert.equal(idxOld.isLineRevoked('src/calc.ts', 'old', 2, node.id), true);
+  assert.equal(idxOld.isLineRevoked('src/calc.ts', 'current', 2, node.id), false);
+
+  const sanOld1 = idxOld.sanitizeSideCode(oldCode, 'src/calc.ts', 'old', 1, node.id);
+  const sanCur1 = idxOld.sanitizeSideCode(curCode, 'src/calc.ts', 'current', 1, node.id);
+  assert.equal(sanOld1.revokedLines.has(2), true);
+  assert.doesNotMatch(sanOld1.code, /CANARY_OLD_SIDE/);
+  assert.match(sanOld1.code, new RegExp(REVOKED_LINE_SENTINEL.replace(/\u0000/g, '\\u0000')));
+  assert.match(sanCur1.code, /CANARY_CUR_SIDE/);
+
+  // Revoke ENTIRE OLD side
+  const reviewOldFull = {
+    outdated: true,
+    latestHeadSha: 'e7b3f80a11112222',
+    revokedScope: {
+      revokedSpans: [{ path: 'src/calc.ts', side: 'old', startLine: 1, endLine: 3 }],
+    },
+  };
+  const idxOldFull = buildFlowContextIndex(model, reviewOldFull);
+  assert.equal(idxOldFull.isSideFullyRevoked('src/calc.ts', 'old', { startLine: 1, endLine: 3, nodeId: node.id }), true);
+  assert.equal(idxOldFull.isSideFullyRevoked('src/calc.ts', 'current', { startLine: 1, endLine: 3, nodeId: node.id }), false);
+  const sanOldFull = idxOldFull.sanitizeSideCode(oldCode, 'src/calc.ts', 'old', 1, node.id);
+  assert.equal(sanOldFull.allRevoked, true);
+  assert.equal(sanOldFull.hasSide, false);
+  assert.equal(sanOldFull.code, '');
+
+  // Revoke CURRENT side line 2 (old kept)
+  const sanCurRev = sanitizeSideCodeForRevokedScope(curCode, {
+    path: 'src/calc.ts',
+    side: 'current',
+    startLine: 1,
+    nodeId: node.id,
+    revokedScope: { revokedSpans: [{ path: 'src/calc.ts', side: 'current', startLine: 2, endLine: 2 }] },
+  });
+  assert.equal(sanCurRev.revokedLines.has(2), true);
+  assert.doesNotMatch(sanCurRev.code, /CANARY_CUR_SIDE/);
+});
+
+test('PR #56 Review #3 (AC1/AC3): no double-count across flowId+entryNodeId, duplicate flow names in 2 files isolated, ambiguous bare name not assigned', () => {
+  const base = new Map([
+    ['src/flow-a.ts', "import { sharedTax } from './tax';\nexport function processOrder(x: number) { return sharedTax(x); }\n"],
+    ['src/flow-b.ts', "import { sharedTax } from './tax';\nexport function processOrder(x: number) { return sharedTax(x); }\n"],
+    ['src/tax.ts', 'export function sharedTax(x: number) { return x * 0.1; }\n'],
+  ]);
+  const head = new Map([
+    ['src/flow-a.ts', "import { sharedTax } from './tax';\nexport function processOrder(x: number) { return sharedTax(x); }\n"],
+    ['src/flow-b.ts', "import { sharedTax } from './tax';\nexport function processOrder(x: number) { return sharedTax(x); }\n"],
+    ['src/tax.ts', 'export function sharedTax(x: number) { return x * 0.2; }\n'],
+  ]);
+
+  // Case A: explicit flowId + entryNodeId on same check -> blockerCount MUST be 1 (NOT 2!)
+  const mDedupe = analyze(base, head, {
+    repo: 'acme/dedupe',
+    pr: '902',
+    base: 'main',
+    head: 'feat/dedupe',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+    checks: [
+      {
+        name: 'flow-a-e2e',
+        status: 'failed',
+        flowId: 'flow-alpha',
+        entryNodeId: 'src/flow-a.ts::processOrder',
+        path: 'src/flow-a.ts',
+        line: 2,
+      },
+    ],
+  });
+  const impA = mDedupe.impacts.find((i) => i.id === 'src/flow-a.ts::processOrder');
+  assert.ok(impA);
+  impA.flowId = 'flow-alpha';
+  const fgDedupe = buildFlowGroups(mDedupe, [], {}, null, null, { lang: 'en' });
+  const flowADed = fgDedupe.flows.find((f) => f.entryNodeId === 'src/flow-a.ts::processOrder');
+  const flowBDed = fgDedupe.flows.find((f) => f.entryNodeId === 'src/flow-b.ts::processOrder');
+  assert.ok(flowADed && flowBDed);
+  assert.equal(flowADed.blockerCount, 1, 'Check with both flowId and entryNodeId must count as 1, not 2');
+  assert.equal(flowBDed.blockerCount, 0, 'Flow B with identical name processOrder MUST stay 0');
+
+  // Case B: duplicate function name processOrder in 2 files, bare-name failing case WITH path -> ONLY Flow A fails (A=1, B=0)
+  const mPathDisamb = analyze(base, head, {
+    repo: 'acme/dup-name',
+    pr: '903',
+    base: 'main',
+    head: 'feat/dup-name',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+    task: '- Process order A matches [processOrder]',
+  });
+  mPathDisamb.evidence = {
+    repository: mPathDisamb.metadata.repo,
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+    scenarios: [
+      {
+        id: 'processOrder',
+        requirementId: 'REQ-01',
+        testId: 'processOrder',
+        input: { x: 100 },
+        testRevision: 'r1',
+        environment: 'Node',
+        base: { runId: 'b1', observed: '10', status: 'passed' },
+        head: { runId: 'h1', observed: '20', status: 'failed' },
+        mode: 'preserve',
+        expected: '10',
+        path: 'src/flow-a.ts',
+        line: 2,
+      },
+    ],
+  };
+  const dRows = checklist(mPathDisamb, mPathDisamb.metadata.task);
+  const dSc = mPathDisamb.evidence.scenarios[0];
+  const dRev = {
+    results: {},
+    findings: {},
+    proofs: {
+      [proofKey(dRows[0], dSc)]: recordProof(mPathDisamb, dRows[0], dSc, {
+        mode: 'preserve',
+        author: 'Reviewer',
+        reference: 'ci-a',
+        expected: '10',
+      }),
+    },
+  };
+  const fgDisamb = buildFlowGroups(mPathDisamb, dRows, dRev, null, null, { lang: 'en' });
+  assert.equal(fgDisamb.flows.find((f) => f.entryNodeId === 'src/flow-a.ts::processOrder').blockerCount, 1);
+  assert.equal(fgDisamb.flows.find((f) => f.entryNodeId === 'src/flow-b.ts::processOrder').blockerCount, 0);
+
+  // Case C: ambiguous bare-name check/case (no path, no flowId, no entryNodeId, no rowIds) -> NEITHER A nor B assigned!
+  const mAmb = analyze(base, head, {
+    repo: 'acme/ambig',
+    pr: '904',
+    base: 'main',
+    head: 'feat/ambig',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+    checks: [
+      {
+        name: 'ambiguous-check',
+        status: 'failed',
+        signalScope: 'flow',
+        symbol: 'processOrder',
+      },
+    ],
+  });
+  const fgAmb = buildFlowGroups(mAmb, [], {}, null, null, { lang: 'en' });
+  assert.equal(fgAmb.flows.find((f) => f.entryNodeId === 'src/flow-a.ts::processOrder').blockerCount, 0);
+  assert.equal(fgAmb.flows.find((f) => f.entryNodeId === 'src/flow-b.ts::processOrder').blockerCount, 0);
 });

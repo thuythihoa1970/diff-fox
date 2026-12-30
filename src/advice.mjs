@@ -122,11 +122,16 @@ export function findings(model, { lang = 'vi' } = {}) {
       'test',
     );
   }
-  // DF-604: public HEAD CI failures are non-dismissable blocking findings.
+  // DF-604: public HEAD CI failures are non-dismissable blocking findings (respect partial CI revocations).
   const ghCi = model.metadata.github?.ci;
+  const ghPriv = model.metadata.github?.privateBridge;
+  const ghPerms = ghPriv?.permissions && typeof ghPriv.permissions === 'object' ? ghPriv.permissions : {};
+  const ghPartials = new Set(Array.isArray(ghPriv?.partialRevocations) ? ghPriv.partialRevocations : []);
+  const ciChecksRevoked = ghPerms.checks === 'revoked' || ghPartials.has('ci_checks_revoked');
+  const ciStatusesRevoked = ghPerms.statuses === 'revoked' || ghPartials.has('ci_statuses_revoked');
   if (ghCi) {
     for (const [i, cr] of (ghCi.checkRuns || []).entries()) {
-      if (cr.state !== 'failed') continue;
+      if (ciChecksRevoked || cr.state !== 'failed') continue;
       const label = cr.checkSuiteId ? `${cr.name} (suite #${cr.checkSuiteId})` : cr.name;
       add(
         'block',
@@ -144,7 +149,7 @@ export function findings(model, { lang = 'vi' } = {}) {
       );
     }
     for (const [i, st] of (ghCi.statuses || []).entries()) {
-      if (st.state !== 'failed') continue;
+      if (ciStatusesRevoked || st.state !== 'failed') continue;
       add(
         'block',
         `gh-ci-st:${st.context || i}`,
