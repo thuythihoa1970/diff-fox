@@ -1253,12 +1253,51 @@ pre {
   font-size: 0.74rem;
 }
 
+.inspector-backdrop {
+  display: none;
+}
+
+.inspector-side-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.inspector-mismatch {
+  border-left: 5px dotted #b42334;
+}
+
+.inspector-mismatch-body {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: #fffcf8;
+}
+
 @media (max-width: 960px) {
   .content-grid.with-inspector {
     grid-template-columns: minmax(0, 1fr);
   }
+  .inspector-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(32, 35, 54, 0.48);
+    z-index: 50;
+  }
   .inspector-card {
-    position: static;
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    top: 12px;
+    max-height: calc(100vh - 24px);
+    overflow-y: auto;
+    z-index: 60;
+    box-shadow: 0 12px 32px rgba(32, 35, 54, 0.35);
   }
 }
 

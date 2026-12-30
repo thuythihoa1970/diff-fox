@@ -18,8 +18,8 @@ Mở trực tiếp tệp `prototype/v0.7-df703/index.html` bằng trình duyệt
    - Bấm `Open diff` / `View code` mở `.code-line.cited` (kể cả dải dòng `L1–L4`) trong `1` chạm; `Esc` trả đúng tab và vị trí cuộn.
 2. **Nhóm 2 · Hai ca review PLAN v1 & Thiếu dữ liệu:**
    - `PR #818` (`mixed-and-shared-proof`): tập trung trực quan 2 quy tắc chốt mới:
-     - **(a) Tệp hỗn hợp AST + ngoài AST + tệp nhị phân:** `src/pricing/discount.ts` có `applyDiscount()` phủ hunk `L28–L31` (bị trừ sạch, `0` đếm chồng) và hunk ngoài AST `L1–L4` đưa vào `Unassigned` đúng đích dòng; cộng `assets/receipt-logo.bin` tính `1` đơn vị cấp tệp trong `Unique`.
-     - **(b) Thay đổi chung 2 luồng + test fail 1 luồng + CI cấp PR:** `Flow A` (`blocker=1`, `P0`, tín hiệu `■`, căn cứ xếp nhóm của `applyDiscount` vẫn `◆`), `Flow B` (`blocker=0`, không gắn `■`, căn cứ xếp nhóm `◆`), `ci-pr-smoke` nằm riêng ở `#fg-pr-level-strip` (`0` cộng vào nhóm).
+     - **(a) Tệp hỗn hợp AST + ngoài AST + hunk 2 vế + dòng xóa riêng + tệp nhị phân:** `src/pricing/discount.ts` có `applyDiscount()` phủ hunk `L28–L31` (bị trừ sạch, `0` đếm chồng); hunk dư cả 2 vế `Current L1–L4 / Old L1–L3` tính `1` đơn vị & xem cả 2 vế; hunk xóa riêng `Old L52–L54` tính `1` đơn vị (`side: 'old'`); cộng `assets/receipt-logo.bin` tính `1` đơn vị cấp tệp (`Unique: 6`).
+     - **(b) Thay đổi chung 2 luồng + test fail 1 luồng + CI cấp PR:** `Flow A` (`blocker=1`, `P0`, tín hiệu `■`, đầu thẻ `◆ [INFERENCE · Mixed: entry proved, static edge]`, thành viên `checkoutSubmit` giữ `■` và `applyDiscount` giữ `◆`), `Flow B` (`blocker=0`, không gắn `■`, căn cứ xếp nhóm `◆`), `ci-pr-smoke` nằm riêng ở `#fg-pr-level-strip` (`0` cộng vào nhóm).
    - `PR #821` (`missing-unassigned-incomplete`): `0` luồng gán được, CI pending/thiếu, biểu ngữ `PR is NOT verified safe`, `Approve (locked)` disabled.
 3. **Nhóm 3 · `HEAD` đổi & Thu hồi quyền:**
    - `PR #830` (`edge-head-changed`): `[STALE · OLD HEAD]`, tách sang `Stale: N`, `View old snapshot`, `Reload latest`, toggle `revokeOldPath`.

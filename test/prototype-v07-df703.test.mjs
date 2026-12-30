@@ -26,6 +26,9 @@ const EXPECTED_SHOTS = [
   '14-grayscale-en.png',
   '15-mobile-375x812-blocker-above-fold.png',
   '16-mobile-375x812-flow-groups.png',
+  '17-mobile-375x812-open-blocker.png',
+  '18-mobile-375x812-open-ast-member.png',
+  '19-mobile-375x812-open-hunk.png',
 ];
 
 function loadPrototypeRuntime() {
@@ -40,7 +43,7 @@ function loadPrototypeRuntime() {
   return { data: sandbox.DIFFFOX_V07_DF703_DATA, app: sandbox.DIFFFOX_V07_DF703_APP };
 }
 
-test('deliverables exist: prototype, UX scenarios doc, README, and all 16 screenshots', () => {
+test('deliverables exist: prototype, UX scenarios doc, README, and all 19 screenshots', () => {
   for (const rel of [
     path.join(PROTO_DIR, 'index.html'),
     path.join(PROTO_DIR, 'styles.css'),
@@ -171,23 +174,48 @@ test('subtractCoveredSpans, mixed AST + non-AST hunk coverage, binary/truncated 
   assert.deepEqual(Array.from(app.subtractCoveredSpans([1, 4], [[24, 39]]), (x) => Array.from(x)), [[1, 4]]);
   assert.deepEqual(Array.from(app.subtractCoveredSpans([1, 10], [[3, 5], [8, 9]]), (x) => Array.from(x)), [[1, 2], [6, 7], [10, 10]]);
 
-  // Verify exact counts on mixed-and-shared-proof (PR #818)
+  // Verify exact counts on mixed-and-shared-proof (PR #818): includes dual-side hunk (1 unit) + deletion-only old hunk (1 unit)
   const sMix = app.reduce(app.createInitialState(), { type: 'SET_SCENARIO', value: 'mixed-and-shared-proof' }, data);
   const fgMix = app.computeFlowGroups(sMix, data);
   assert.equal(fgMix.counts.astUnits, 3);
-  assert.equal(fgMix.counts.uncoveredHunks, 1, 'Covered hunk L28-L31 must be subtracted; only L1-L4 remains');
+  assert.equal(fgMix.counts.uncoveredHunks, 2, 'Covered L28-L31 subtracted; dual-side L1-L4/old L1-L3 counts as 1 + deletion-only old L52-L54 counts as 1');
   assert.equal(fgMix.counts.fileLevelUnits, 1, 'Binary file must count as 1 file-level unit');
-  assert.equal(fgMix.counts.unique, 5);
+  assert.equal(fgMix.counts.unique, 6);
   assert.equal(fgMix.counts.assignedUnique, 3);
-  assert.equal(fgMix.counts.unassigned, 2);
+  assert.equal(fgMix.counts.unassigned, 3);
   assert.equal(fgMix.counts.shared, 1);
 
-  const hunkItem = fgMix.unassigned.find((x) => x.kind === 'hunk');
+  const hunkItem = fgMix.unassigned.find((x) => x.kind === 'hunk' && x.side === 'current');
   assert.ok(hunkItem);
   assert.equal(hunkItem.path, 'src/pricing/discount.ts');
   assert.equal(hunkItem.line, 1);
   assert.equal(hunkItem.endLine, 4);
   assert.equal(hunkItem.target.snippetKey, 'src/pricing/discount.ts:1-4');
+  assert.ok(hunkItem.altTarget, 'Dual-side hunk must preserve old-side target without double-counting');
+  assert.equal(hunkItem.altTarget.side, 'old');
+  assert.equal(hunkItem.altTarget.line, 1);
+  assert.equal(hunkItem.altTarget.endLine, 3);
+  assert.equal(hunkItem.altTarget.snippetKey, 'src/pricing/discount.ts:old:1-3');
+
+  // Verify opening both sides of the dual-side hunk works
+  const sOpenCur = app.reduce(sMix, { type: 'OPEN_CODE', itemId: hunkItem.id, side: 'current', source: 'unassigned' }, data);
+  const htmlCur = app.renderApp(sOpenCur, data);
+  assert.equal((htmlCur.match(/code-line cited line/g) || []).length, 4);
+  const sOpenOld = app.reduce(sOpenCur, { type: 'SWITCH_CODE_SIDE', side: 'old' }, data);
+  const htmlOld = app.renderApp(sOpenOld, data);
+  assert.equal((htmlOld.match(/code-line cited line/g) || []).length, 3);
+  assert.match(htmlOld, /src\/pricing\/discount\.ts:L1–L3 \(Old\)/);
+
+  // Verify deletion-only old hunk opens cleanly on old side
+  const delHunk = fgMix.unassigned.find((x) => x.kind === 'hunk' && x.side === 'old');
+  assert.ok(delHunk);
+  assert.equal(delHunk.line, 52);
+  assert.equal(delHunk.endLine, 54);
+  const sOpenDel = app.reduce(sMix, { type: 'OPEN_CODE', itemId: delHunk.id, side: 'old', source: 'unassigned' }, data);
+  const htmlDel = app.renderApp(sOpenDel, data);
+  assert.equal((htmlDel.match(/code-line cited line/g) || []).length, 3);
+  assert.match(htmlDel, /LEGACY_FLAT_FEE/);
+  assert.match(htmlDel, /src\/pricing\/discount\.ts:L52–L54 \(Old\)/);
 
   const binItem = fgMix.unassigned.find((x) => x.isBinaryOrTruncated);
   assert.ok(binItem);
@@ -231,12 +259,20 @@ test('two epistemic axes & 3 signal scopes: Flow A test fail does NOT promote st
     assert.equal(flowA.priorityRank, 0);
     assert.equal(flowA.blockerCount, 1);
     assert.equal(flowA.signalEpistemic, 'evidenced');
+    assert.equal(flowA.membershipEpistemic, 'inference', 'Mixed flow with static edge must NOT claim full direct flow proof on card header');
+    assert.equal(flowA.membershipMixed, true, 'Flow A must be marked membershipMixed');
+
+    const checkoutInA = flowA.members.find((m) => m.symbol === 'checkoutSubmit');
+    assert.ok(checkoutInA);
+    assert.equal(checkoutInA.membershipEpistemic, 'evidenced');
     const discInA = flowA.members.find((m) => m.symbol === 'applyDiscount');
     assert.ok(discInA);
     assert.equal(discInA.membershipEpistemic, 'inference', 'Static call graph membership must stay inference even when Flow A test fails');
 
     assert.equal(flowB.blockerCount, 0, 'Flow A test failure must NOT spill into Flow B blockerCount');
     assert.notEqual(flowB.signalEpistemic, 'evidenced', 'Flow B must NOT gain evidenced signal from Flow A test failure');
+    assert.equal(flowB.membershipEpistemic, 'inference');
+    assert.equal(flowB.membershipMixed, false);
     const discInB = flowB.members.find((m) => m.symbol === 'applyDiscount');
     assert.ok(discInB);
     assert.equal(discInB.membershipEpistemic, 'inference');
@@ -247,6 +283,20 @@ test('two epistemic axes & 3 signal scopes: Flow A test fail does NOT promote st
     const html = app.renderApp(st, data);
     assert.match(html, /id="fg-pr-level-strip"/);
     assert.match(html, /0 added to flow blocker counts/);
+    assert.match(html, /Mixed: entry proved, static edge/);
+    const flowAStart = html.indexOf('data-flow-id="flow-a"');
+    const flowAMembersStart = html.indexOf('<div class="fg-members">', flowAStart);
+    const flowAHeaderHtml = html.slice(flowAStart, flowAMembersStart);
+    assert.doesNotMatch(flowAHeaderHtml, /Direct flow proof/, 'Flow A header must NOT overclaim Direct flow proof');
+    assert.match(flowAHeaderHtml, /Mixed: entry proved, static edge/);
+
+    const stVi = app.reduce(st, { type: 'SET_LANG', value: 'vi' }, data);
+    const htmlVi = app.renderApp(stVi, data);
+    const flowAStartVi = htmlVi.indexOf('data-flow-id="flow-a"');
+    const flowAMembersStartVi = htmlVi.indexOf('<div class="fg-members">', flowAStartVi);
+    const flowAHeaderVi = htmlVi.slice(flowAStartVi, flowAMembersStartVi);
+    assert.match(flowAHeaderVi, /Hỗn hợp: entry có bằng chứng, cạnh tĩnh/);
+    assert.doesNotMatch(flowAHeaderVi, /Đường đi trực tiếp/);
   }
 });
 
@@ -275,10 +325,10 @@ test('DOM order, pinned blocker bar, Top 3 + Show all, 1-click code jump (AST & 
   state = app.reduce(state, { type: 'SET_FLOW_TAB', value: 'unassigned' }, data);
   const hunk = fg.unassigned.find((x) => x.kind === 'hunk' && x.path === 'src/pricing/discount.ts');
   assert.ok(hunk);
-  state = app.reduce(state, { type: 'OPEN_CODE', itemId: hunk.id, source: 'unassigned', scrollY: 420 }, data);
+  state = app.reduce(state, { type: 'OPEN_CODE', itemId: hunk.id, source: 'unassigned', side: 'current', scrollY: 420 }, data);
   const htmlCode = app.renderApp(state, data);
   assert.match(htmlCode, /id="code-inspector"/);
-  assert.match(htmlCode, /src\/pricing\/discount\.ts:L1–L4/);
+  assert.match(htmlCode, /src\/pricing\/discount\.ts:L1–L4 \(Current\)/);
   assert.equal((htmlCode.match(/code-line cited line/g) || []).length, 4);
 
   state = app.reduce(state, { type: 'CLOSE_CODE' }, data);
@@ -388,6 +438,157 @@ test('edge-partial-revoke (EN & VI): A->B->C losing B has NO fake A->C edge, dir
   assert.equal(abcCtrl.chainInterrupted, false);
   assert.equal(abcCtrl.directEdgeControl, true);
   assert.ok(!JSON.stringify(abcCtrl).includes('CANARY_FLOW_NODE_B_554'));
+
+  // Unrevoked #840: hunk L45-L49 & canary-vault.ts:44 resolve strictly to their own path, side, and full line ranges
+  const sUnrev = app.applyQueryParams(
+    app.createInitialState(),
+    '?scenario=edge-partial-revoke&lang=en&revokeVault=0&revokeFlowA=0&flowTab=unassigned',
+    data,
+  );
+  const fgUnrev = app.computeFlowGroups(sUnrev, data);
+  const hunk45 = fgUnrev.unassigned.find((x) => x.kind === 'hunk' && x.path === 'src/pricing/discount.ts' && x.line === 45 && x.endLine === 49);
+  assert.ok(hunk45, 'Unrevoked hunk L45-L49 must appear in Unassigned');
+  const res45 = app.resolveValidatedSnippet(hunk45.target, data);
+  assert.equal(res45.ok, true);
+  assert.equal(res45.snip.path, 'src/pricing/discount.ts');
+  assert.equal(res45.citeStart, 45);
+  assert.equal(res45.citeEnd, 49);
+  const sOpen45 = app.reduce(sUnrev, { type: 'OPEN_CODE', itemId: hunk45.id, source: 'unassigned', side: 'current' }, data);
+  const html45 = app.renderApp(sOpen45, data);
+  assert.match(html45, /src\/pricing\/discount\.ts:L45–L49 \(Current\)/);
+  assert.equal((html45.match(/code-line cited line/g) || []).length, 5);
+  assert.ok(!html45.slice(html45.indexOf('id="code-inspector"')).includes('vaultTaxAdapter'));
+
+  // Vault node B L44 must also validate cleanly when unrevoked
+  const vaultRes = app.resolveValidatedSnippet(
+    { kind: 'code', path: 'src/canary-vault.ts', side: 'current', line: 44, endLine: 44, snippetKey: 'src/canary-vault.ts:44' },
+    data,
+  );
+  assert.equal(vaultRes.ok, true);
+  assert.equal(vaultRes.citeStart, 44);
+  assert.equal(vaultRes.citeEnd, 44);
+});
+
+test('snippet validator rejects mismatched path, diff side, or out-of-bounds range and renders ▲ [MISSING DATA] with 0 cited lines', () => {
+  const { data, app } = loadPrototypeRuntime();
+  assert.equal(
+    app.resolveValidatedSnippet({ path: 'src/pricing/discount.ts', side: 'current', line: 45, endLine: 49, snippetKey: 'src/canary-vault.ts:44' }, data).reason,
+    'path_mismatch',
+  );
+  assert.equal(
+    app.resolveValidatedSnippet({ path: 'src/pricing/discount.ts', side: 'old', line: 1, endLine: 3, snippetKey: 'src/pricing/discount.ts:1-4' }, data).reason,
+    'side_mismatch',
+  );
+  assert.equal(
+    app.resolveValidatedSnippet({ path: 'src/pricing/discount.ts', side: 'current', line: 1, endLine: 99, snippetKey: 'src/pricing/discount.ts:1-4' }, data).reason,
+    'range_out_of_bounds',
+  );
+
+  // Tamper snippetKey in a cloned dataset to verify renderInspector fails closed
+  const badData = JSON.parse(JSON.stringify(data));
+  const hunk = badData.scenarios['main-large-flows'].files[0].hunks[1];
+  hunk.snippetKey = 'src/canary-vault.ts:44';
+  const st = app.applyQueryParams(app.createInitialState(), '?scenario=main-large-flows&lang=en&flowTab=unassigned', badData);
+  const fg = app.computeFlowGroups(st, badData);
+  const badHunk = fg.unassigned.find((x) => x.kind === 'hunk' && x.path === 'src/pricing/discount.ts');
+  const stOpen = app.reduce(st, { type: 'OPEN_CODE', itemId: badHunk.id, source: 'unassigned', side: 'current' }, badData);
+  const html = app.renderApp(stOpen, badData);
+  assert.match(html, /Snippet target mismatch/);
+  assert.equal((html.match(/code-line cited line/g) || []).length, 0);
+});
+
+test('mount() reveals cited line via scrollIntoView, moves focus to close button, and Escape restores scrollY, tab, and trigger focus', () => {
+  const dataCode = fs.readFileSync(path.join(PROTO_DIR, 'data.js'), 'utf8');
+  const appCode = fs.readFileSync(path.join(PROTO_DIR, 'app.js'), 'utf8');
+
+  const events = { container: {}, doc: {} };
+  const calls = { scrollTo: [], citedScrollIntoView: 0, focused: [] };
+  const triggerBtn = {
+    getAttribute(k) {
+      if (k === 'data-action') return 'open-code';
+      if (k === 'data-id') return 'blk-01-ci-unit';
+      if (k === 'data-source') return 'blocker-bar';
+      if (k === 'data-side') return 'current';
+      return null;
+    },
+    closest() {
+      return triggerBtn;
+    },
+    focus() {
+      calls.focused.push('trigger:blk-01-ci-unit');
+    },
+  };
+  const closeBtn = {
+    focus() {
+      calls.focused.push('close-btn');
+    },
+  };
+  const citedLine = {
+    scrollIntoView() {
+      calls.citedScrollIntoView += 1;
+    },
+  };
+  const inspectorEl = {
+    querySelector(sel) {
+      if (sel === '.code-line.cited') return citedLine;
+      if (sel === '[data-action="close-code"]') return closeBtn;
+      return null;
+    },
+    scrollIntoView() {},
+    focus() {
+      calls.focused.push('inspector');
+    },
+  };
+  const container = {
+    innerHTML: '',
+    addEventListener(name, fn) {
+      events.container[name] = fn;
+    },
+    querySelectorAll(sel) {
+      if (sel === '[data-action="open-code"]') return [triggerBtn];
+      return [];
+    },
+  };
+  const mockDoc = {
+    documentElement: { lang: 'en' },
+    getElementById(id) {
+      if (id === 'code-inspector') return container.innerHTML.includes('id="code-inspector"') ? inspectorEl : null;
+      return null;
+    },
+    addEventListener(name, fn) {
+      events.doc[name] = fn;
+    },
+  };
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    scrollY: 312,
+    scrollTo(x, y) {
+      calls.scrollTo.push([x, y]);
+    },
+    location: { search: '?scenario=main-large-flows&lang=en&flowTab=unassigned' },
+    document: mockDoc,
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(dataCode, sandbox);
+  vm.runInContext(appCode, sandbox);
+  sandbox.DIFFFOX_V07_DF703_APP.mount(container);
+
+  events.container.click({ target: triggerBtn });
+  assert.ok(container.innerHTML.includes('id="code-inspector"'));
+  assert.equal(calls.citedScrollIntoView, 1);
+  assert.deepEqual(calls.focused, ['close-btn']);
+
+  events.doc.keydown({ key: 'Escape' });
+  assert.ok(!container.innerHTML.includes('id="code-inspector"'));
+  assert.match(container.innerHTML, /class="tab-btn active"[^>]*data-tab="unassigned"/);
+  assert.deepEqual(calls.scrollTo, [[0, 312]]);
+  assert.deepEqual(calls.focused, ['close-btn', 'trigger:blk-01-ci-unit']);
 });
 
 test('edge-full-revoke: single neutral card per block, 0 items/links/counts, 0 canary anywhere', () => {

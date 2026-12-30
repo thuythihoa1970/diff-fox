@@ -248,8 +248,24 @@
             sumTab: state.sumTab,
             riskTab: state.riskTab,
             scrollY: typeof action.scrollY === 'number' ? action.scrollY : 0,
+            triggerKey: {
+              itemId: action.itemId,
+              source: action.source || 'item',
+              side: action.side || '',
+            },
           },
-          activeCodeRef: { itemId: action.itemId, source: action.source || 'item' },
+          activeCodeRef: {
+            itemId: action.itemId,
+            source: action.source || 'item',
+            side: action.side || '',
+          },
+        });
+      case 'SWITCH_CODE_SIDE':
+        if (!state.activeCodeRef) return state;
+        return Object.assign({}, state, {
+          activeCodeRef: Object.assign({}, state.activeCodeRef, {
+            side: action.side === 'old' ? 'old' : 'current',
+          }),
         });
       case 'CLOSE_CODE': {
         var anchor = state.returnAnchor;
@@ -393,44 +409,97 @@
         // If every permitted line is covered by changed AST units, skip to avoid double-counting.
         if (remCur.length === 0 && remOld.length === 0) continue;
 
-        var chosenSide = remCur.length > 0 ? 'current' : 'old';
-        var spansToEmit = remCur.length > 0 ? remCur : remOld;
-        for (var s = 0; s < spansToEmit.length; s++) {
-          var sp = spansToEmit[s];
-          var spanText = sp[0] === sp[1] ? 'L' + sp[0] : 'L' + sp[0] + '–L' + sp[1];
-          // Hash strictly from permitted fields only.
-          var hId = 'hunk:' + hashHex16(file.path + '|' + chosenSide + '|' + sp[0] + '-' + sp[1]);
-          var reasonTpl = hk.reasonKind === 'config' ? tr.fgUnassignedConfigReason : tr.fgUnassignedHunkReason;
+        var isStaleHunk = Boolean(fileStale || (scenario.headChanged && hk.fromOldHead));
+        var pairCount = Math.max(remCur.length, remOld.length);
+        for (var s = 0; s < pairCount; s++) {
+          var curSp = s < remCur.length ? remCur[s] : null;
+          var oldSp = s < remOld.length ? remOld[s] : null;
+          var curSpanText = curSp ? (curSp[0] === curSp[1] ? 'L' + curSp[0] : 'L' + curSp[0] + '–L' + curSp[1]) : '';
+          var oldSpanText = oldSp ? (oldSp[0] === oldSp[1] ? 'L' + oldSp[0] : 'L' + oldSp[0] + '–L' + oldSp[1]) : '';
+
+          var chosenSide = curSp ? 'current' : 'old';
+          var primarySp = curSp || oldSp;
+          var spanText = chosenSide === 'current' ? curSpanText : oldSpanText;
+          var sideSummary =
+            curSp && oldSp
+              ? tr.inspector.sideCurrent + ' ' + curSpanText + ' · ' + tr.inspector.sideOld + ' ' + oldSpanText
+              : chosenSide === 'old'
+                ? tr.inspector.sideOld + ' ' + oldSpanText
+                : tr.inspector.sideCurrent + ' ' + curSpanText;
+
+          // Hash strictly from permitted fields only (1 unit even when both sides remain).
+          var hId =
+            'hunk:' +
+            hashHex16(
+              file.path +
+                '|' +
+                (curSp ? curSp[0] + '-' + curSp[1] : 'none') +
+                '|' +
+                (oldSp ? oldSp[0] + '-' + oldSp[1] : 'none'),
+            );
+          var reasonTpl =
+            hk.reasonKind === 'config'
+              ? tr.fgUnassignedConfigReason
+              : hk.reasonKind === 'deleted_outside_ast' || (oldSp && !curSp)
+                ? tr.fgUnassignedDeletedReason
+                : tr.fgUnassignedHunkReason;
+
+          var curTarget =
+            curSp && hk.snippetKey
+              ? {
+                  kind: 'code',
+                  path: file.path,
+                  line: curSp[0],
+                  endLine: curSp[1],
+                  side: 'current',
+                  snippetKey: hk.snippetKey,
+                  isOldSnapshot: isStaleHunk,
+                  oldHeadSha: scenario.oldHeadSha || null,
+                  newHeadSha: scenario.headSha || null,
+                }
+              : null;
+          var oldTarget =
+            oldSp && hk.oldSnippetKey
+              ? {
+                  kind: 'code',
+                  path: file.path,
+                  line: oldSp[0],
+                  endLine: oldSp[1],
+                  side: 'old',
+                  snippetKey: hk.oldSnippetKey,
+                  isOldSnapshot: isStaleHunk,
+                  oldHeadSha: scenario.oldHeadSha || null,
+                  newHeadSha: scenario.headSha || null,
+                }
+              : null;
+
+          var primaryTarget = curSp ? curTarget : oldTarget;
+          var altTarget = curSp && oldSp ? oldTarget : null;
+          var titleRange = curSp && oldSp ? curSpanText + ' / ' + tr.inspector.sideOld + ' ' + oldSpanText : chosenSide === 'old' ? tr.inspector.sideOld + ' ' + oldSpanText : curSpanText;
+
           uncoveredHunks.push({
             id: hId,
             kind: 'hunk',
             isBinaryOrTruncated: false,
             path: file.path,
             side: chosenSide,
-            line: sp[0],
-            endLine: sp[1],
+            line: primarySp[0],
+            endLine: primarySp[1],
+            oldLine: oldSp ? oldSp[0] : null,
+            oldEndLine: oldSp ? oldSp[1] : null,
             spanText: spanText,
-            title: file.path + ' (' + spanText + ')',
-            reason: fmt(reasonTpl, { span: spanText }),
+            oldSpanText: oldSpanText,
+            sideSummary: sideSummary,
+            title: file.path + ' (' + titleRange + ')',
+            reason: fmt(reasonTpl, { span: sideSummary }),
             epistemic: 'missing_data',
             epistemicRank: EPISTEMIC_RANK.missing_data,
             priorityRank: 2,
             kindRank: 1,
-            stale: Boolean(fileStale || (scenario.headChanged && hk.fromOldHead)),
-            canonicalKey: file.path + '\u0000' + String(sp[0]) + '\u0000' + hId,
-            target: hk.snippetKey
-              ? {
-                  kind: 'code',
-                  path: file.path,
-                  line: sp[0],
-                  endLine: sp[1],
-                  side: chosenSide,
-                  snippetKey: hk.snippetKey,
-                  isOldSnapshot: Boolean(fileStale || (scenario.headChanged && hk.fromOldHead)),
-                  oldHeadSha: scenario.oldHeadSha || null,
-                  newHeadSha: scenario.headSha || null,
-                }
-              : null,
+            stale: isStaleHunk,
+            canonicalKey: file.path + '\u0000' + String(primarySp[0]) + '\u0000' + hId,
+            target: primaryTarget,
+            altTarget: altTarget,
           });
         }
       }
@@ -602,12 +671,21 @@
         signalLabel = lang === 'vi' ? 'Có tín hiệu rủi ro cấp đơn vị' : 'Contains unit-scoped risk signal';
       }
 
+      var allDirectMembership =
+        keptMembers.length > 0 &&
+        keptMembers.every(function (x) {
+          return x.membershipEpistemic === 'evidenced';
+        });
       var hasDirectMembership = keptMembers.some(function (x) {
         return x.membershipEpistemic === 'evidenced';
       });
+      var hasInferredMembership = keptMembers.some(function (x) {
+        return x.membershipEpistemic === 'inference';
+      });
+      var membershipMixed = !chainInterrupted && hasDirectMembership && hasInferredMembership;
       var flowMembershipEp = chainInterrupted
         ? 'missing_data'
-        : hasDirectMembership
+        : allDirectMembership
           ? 'evidenced'
           : 'inference';
 
@@ -621,6 +699,7 @@
         blockerCount: flowBlockerCount,
         riskCount: totalRiskCount,
         membershipEpistemic: flowMembershipEp,
+        membershipMixed: membershipMixed,
         signalEpistemic: signalEp,
         signalLabel: signalLabel,
         epistemicRank: EPISTEMIC_RANK[chainInterrupted ? 'missing_data' : flowMembershipEp] || 3,
@@ -929,28 +1008,65 @@
     var m;
     for (i = 0; i < (overview.items || []).length; i++) {
       if (overview.items[i].id === itemId && overview.items[i].target) {
-        return { title: overview.items[i].title, target: overview.items[i].target };
+        return { title: overview.items[i].title, target: overview.items[i].target, altTarget: null };
       }
     }
     for (i = 0; i < (flowGroups.flows || []).length; i++) {
       var fl = flowGroups.flows[i];
       for (m = 0; m < (fl.members || []).length; m++) {
         if ((fl.members[m].id === itemId || fl.members[m].unitId === itemId) && fl.members[m].target) {
-          return { title: fl.members[m].symbol + ' · ' + fl.name, target: fl.members[m].target };
+          return { title: fl.members[m].symbol + ' · ' + fl.name, target: fl.members[m].target, altTarget: null };
         }
       }
     }
     for (i = 0; i < (flowGroups.sharedChanges || []).length; i++) {
       if (flowGroups.sharedChanges[i].id === itemId && flowGroups.sharedChanges[i].target) {
-        return { title: flowGroups.sharedChanges[i].title, target: flowGroups.sharedChanges[i].target };
+        return { title: flowGroups.sharedChanges[i].title, target: flowGroups.sharedChanges[i].target, altTarget: null };
       }
     }
     for (i = 0; i < (flowGroups.unassigned || []).length; i++) {
-      if (flowGroups.unassigned[i].id === itemId && flowGroups.unassigned[i].target) {
-        return { title: flowGroups.unassigned[i].title, target: flowGroups.unassigned[i].target };
+      if (flowGroups.unassigned[i].id === itemId && (flowGroups.unassigned[i].target || flowGroups.unassigned[i].altTarget)) {
+        return {
+          title: flowGroups.unassigned[i].title,
+          target: flowGroups.unassigned[i].target,
+          altTarget: flowGroups.unassigned[i].altTarget || null,
+        };
       }
     }
     return null;
+  }
+
+  // Strictly validate snippet target binding: path, diff side, and full requested line range.
+  function resolveValidatedSnippet(target, data) {
+    if (!target || !target.snippetKey || !data || !data.snippets) {
+      return { ok: false, reason: 'missing_snippet' };
+    }
+    var snip = data.snippets[target.snippetKey];
+    if (!snip || !Array.isArray(snip.lines) || snip.lines.length === 0) {
+      return { ok: false, reason: 'missing_snippet' };
+    }
+    if (snip.path !== target.path) {
+      return { ok: false, reason: 'path_mismatch' };
+    }
+    var targetSide = target.side || 'current';
+    var snipSide = snip.side || 'current';
+    if (snipSide !== targetSide) {
+      return { ok: false, reason: 'side_mismatch' };
+    }
+    var reqStart = target.line != null ? target.line : snip.citedStart != null ? snip.citedStart : snip.citedLine;
+    var reqEnd = target.endLine != null ? target.endLine : target.line != null ? target.line : snip.citedEnd != null ? snip.citedEnd : snip.citedLine;
+    var snipStart = snip.startLine;
+    var snipEnd = snip.startLine + snip.lines.length - 1;
+    if (reqStart == null || reqEnd == null || reqStart > reqEnd || reqStart < snipStart || reqEnd > snipEnd) {
+      return { ok: false, reason: 'range_out_of_bounds' };
+    }
+    return {
+      ok: true,
+      snip: snip,
+      side: targetSide,
+      citeStart: reqStart,
+      citeEnd: reqEnd,
+    };
   }
 
   function renderBadge(epistemic, stale, tr) {
@@ -962,16 +1078,18 @@
     return '<span class="badge badge-inference">' + esc(tr.badges.inference) + '</span>';
   }
 
-  function renderMembershipBadge(epistemic, stale, tr) {
+  function renderMembershipBadge(epistemic, stale, tr, isMixed) {
     if (stale) return '<span class="badge badge-stale">' + esc(tr.badges.stale) + '</span>';
+    if (isMixed) return '<span class="badge badge-inference">' + esc(tr.badges.membershipMixed) + '</span>';
     if (epistemic === 'evidenced') return '<span class="badge badge-evidence">' + esc(tr.badges.membershipEv) + '</span>';
     if (epistemic === 'missing_data') return '<span class="badge badge-missing">' + esc(tr.badges.membershipMiss) + '</span>';
     return '<span class="badge badge-inference">' + esc(tr.badges.membershipInf) + '</span>';
   }
 
-  function renderOpenBtn(itemId, target, tr, labelOverride, sourceTag) {
+  function renderOpenBtn(itemId, target, tr, labelOverride, sourceTag, sideOverride) {
     if (!target || target.kind !== 'code') return '';
     var label = target.isOldSnapshot ? tr.actions.viewOldSnapshot : labelOverride || tr.actions.openDiff;
+    var sideVal = sideOverride || target.side || '';
     return (
       '<button type="button" class="btn ' +
       (target.isOldSnapshot ? '' : 'btn-strong ') +
@@ -979,7 +1097,9 @@
       esc(itemId) +
       '" data-source="' +
       esc(sourceTag || 'item') +
-      '">' +
+      '"' +
+      (sideVal ? ' data-side="' + esc(sideVal) + '"' : '') +
+      '>' +
       esc(label) +
       '</button>'
     );
@@ -988,12 +1108,78 @@
   function renderInspector(state, flowGroups, overview, data, tr) {
     if (!state.activeCodeRef) return '';
     var found = findCodeTargetById(state.activeCodeRef.itemId, flowGroups, overview);
-    if (!found || !found.target || !found.target.snippetKey) return '';
-    var snip = data.snippets[found.target.snippetKey];
-    if (!snip) return '';
+    if (!found) return '';
 
-    var cStart = snip.citedStart != null ? snip.citedStart : snip.citedLine;
-    var cEnd = snip.citedEnd != null ? snip.citedEnd : snip.citedLine;
+    var requestedSide = state.activeCodeRef.side || '';
+    var activeTarget =
+      requestedSide === 'old' && found.altTarget
+        ? found.altTarget
+        : requestedSide === 'current' && found.target
+          ? found.target
+          : found.target || found.altTarget;
+    if (!activeTarget) return '';
+
+    var curTarget = found.target && (found.target.side || 'current') === 'current' ? found.target : null;
+    var oldTarget =
+      found.altTarget && found.altTarget.side === 'old'
+        ? found.altTarget
+        : found.target && found.target.side === 'old'
+          ? found.target
+          : null;
+
+    var sideTabsHtml = '';
+    if (curTarget && oldTarget) {
+      var curRange = curTarget.line === curTarget.endLine ? 'L' + curTarget.line : 'L' + curTarget.line + '–L' + curTarget.endLine;
+      var oldRange = oldTarget.line === oldTarget.endLine ? 'L' + oldTarget.line : 'L' + oldTarget.line + '–L' + oldTarget.endLine;
+      var isOldActive = (activeTarget.side || 'current') === 'old';
+      sideTabsHtml =
+        '<div class="inspector-side-tabs">' +
+        '<button type="button" class="sub-btn' +
+        (!isOldActive ? ' active' : '') +
+        '" data-action="switch-code-side" data-side="current">' +
+        esc(tr.inspector.sideCurrent + ' ' + curRange) +
+        '</button>' +
+        '<button type="button" class="sub-btn' +
+        (isOldActive ? ' active' : '') +
+        '" data-action="switch-code-side" data-side="old">' +
+        esc(tr.inspector.sideOld + ' ' + oldRange) +
+        '</button></div>';
+    }
+
+    var res = resolveValidatedSnippet(activeTarget, data);
+    var headFile =
+      activeTarget.path +
+      ':' +
+      (activeTarget.side === 'old' ? tr.inspector.sideOld + ' ' : '') +
+      (activeTarget.line === activeTarget.endLine ? 'L' + activeTarget.line : 'L' + activeTarget.line + '–L' + activeTarget.endLine);
+
+    if (!res.ok) {
+      return (
+        '<div class="inspector-backdrop" data-action="close-code" aria-hidden="true"></div>' +
+        '<aside class="inspector-card inspector-mismatch" id="code-inspector" tabindex="-1" aria-label="Code Inspector">' +
+        '<div class="inspector-head"><div class="inspector-file">' +
+        esc(headFile) +
+        '</div><button type="button" class="btn btn-tiny" data-action="close-code">' +
+        esc(tr.actions.closeInspector) +
+        '</button></div>' +
+        sideTabsHtml +
+        '<div class="inspector-mismatch-body"><div class="item-top-row">' +
+        renderBadge('missing_data', false, tr) +
+        '</div><div class="item-title">' +
+        esc(tr.inspector.mismatchTitle) +
+        '</div><div class="item-reason">' +
+        esc(tr.inspector.mismatchSub) +
+        ' (' +
+        esc(res.reason) +
+        ')</div></div><div class="inspector-foot"><span>' +
+        esc(tr.inspector.footerMode) +
+        '</span></div></aside>'
+      );
+    }
+
+    var snip = res.snip;
+    var cStart = res.citeStart;
+    var cEnd = res.citeEnd;
     var linesHtml = '';
     for (var i = 0; i < snip.lines.length; i++) {
       var lineNo = snip.startLine + i;
@@ -1008,19 +1194,22 @@
         '</span></div>';
     }
     var rangeStr = cStart === cEnd ? 'L' + cStart : 'L' + cStart + '–L' + cEnd;
-    var oldBanner = found.target.isOldSnapshot
+    var sideLabel = res.side === 'old' ? tr.inspector.sideOld : tr.inspector.sideCurrent;
+    var oldBanner = activeTarget.isOldSnapshot
       ? '<div class="inspector-old-banner">' +
-        esc(fmt(tr.inspector.oldBanner, { oldSha: found.target.oldHeadSha || '', newSha: found.target.newHeadSha || '' })) +
+        esc(fmt(tr.inspector.oldBanner, { oldSha: activeTarget.oldHeadSha || '', newSha: activeTarget.newHeadSha || '' })) +
         '</div>'
       : '';
 
     return (
-      '<aside class="inspector-card" id="code-inspector" aria-label="Code Inspector">' +
+      '<div class="inspector-backdrop" data-action="close-code" aria-hidden="true"></div>' +
+      '<aside class="inspector-card" id="code-inspector" tabindex="-1" aria-label="Code Inspector">' +
       '<div class="inspector-head"><div class="inspector-file">' +
-      esc(snip.path + ':' + rangeStr) +
+      esc(snip.path + ':' + rangeStr + ' (' + sideLabel + ')') +
       '</div><button type="button" class="btn btn-tiny" data-action="close-code">' +
       esc(tr.actions.closeInspector) +
       '</button></div>' +
+      sideTabsHtml +
       oldBanner +
       '<div class="code-view">' +
       linesHtml +
@@ -1290,7 +1479,7 @@
       '"><span class="fg-axis-label">' +
       esc(tr.fgAxisMembership) +
       '</span><div>' +
-      renderMembershipBadge(fl.membershipEpistemic, fl.stale, tr) +
+      renderMembershipBadge(fl.membershipEpistemic, fl.stale, tr, fl.membershipMixed) +
       '</div></div><div class="fg-axis-box ep-' +
       esc(fl.signalEpistemic) +
       '"><span class="fg-axis-label">' +
@@ -1497,7 +1686,17 @@
                 esc(ua.reason) +
                 '</div></div><div class="item-actions">' +
                 (ua.target
-                  ? renderOpenBtn(ua.id, ua.target, tr, tr.actions.openDiff, 'unassigned')
+                  ? renderOpenBtn(
+                      ua.id,
+                      ua.target,
+                      tr,
+                      ua.altTarget ? fmt(tr.actions.openCurrentSide, { span: ua.spanText }) : ua.side === 'old' ? fmt(tr.actions.openOldSide, { span: ua.spanText }) : tr.actions.openDiff,
+                      'unassigned',
+                      ua.side,
+                    ) +
+                    (ua.altTarget
+                      ? renderOpenBtn(ua.id, ua.altTarget, tr, fmt(tr.actions.openOldSide, { span: ua.oldSpanText }), 'unassigned', 'old')
+                      : '')
                   : '<button type="button" class="btn btn-tiny" data-action="open-scope">' + esc(tr.actions.viewScope) + '</button>') +
                 '</div></div>'
               );
@@ -1698,6 +1897,60 @@
       container.innerHTML = renderApp(state, data);
     }
 
+    function focusAndRevealInspector() {
+      var inspector = document.getElementById('code-inspector');
+      if (!inspector) return;
+      var cited = inspector.querySelector ? inspector.querySelector('.code-line.cited') : null;
+      if (cited && cited.scrollIntoView) {
+        cited.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
+      } else if (inspector.scrollIntoView) {
+        inspector.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
+      }
+      var closeBtn = inspector.querySelector ? inspector.querySelector('[data-action="close-code"]') : null;
+      var focusTarget = closeBtn || inspector;
+      if (focusTarget && focusTarget.focus) {
+        try {
+          focusTarget.focus({ preventScroll: true });
+        } catch (err) {
+          focusTarget.focus();
+        }
+      }
+    }
+
+    function restoreAnchorFocusAndScroll(anchor) {
+      if (!anchor) return;
+      if (typeof root.scrollTo === 'function') {
+        root.scrollTo(0, anchor.scrollY || 0);
+      }
+      var tk = anchor.triggerKey;
+      if (!tk || !container.querySelectorAll) return;
+      var buttons = container.querySelectorAll('[data-action="open-code"]');
+      var match = null;
+      for (var i = 0; i < buttons.length; i++) {
+        var b = buttons[i];
+        if (b.getAttribute('data-id') !== tk.itemId) continue;
+        if (tk.source && b.getAttribute('data-source') !== tk.source) continue;
+        if (tk.side && (b.getAttribute('data-side') || '') !== tk.side) continue;
+        match = b;
+        break;
+      }
+      if (!match) {
+        for (var j = 0; j < buttons.length; j++) {
+          if (buttons[j].getAttribute('data-id') === tk.itemId) {
+            match = buttons[j];
+            break;
+          }
+        }
+      }
+      if (match && match.focus) {
+        try {
+          match.focus({ preventScroll: true });
+        } catch (err) {
+          match.focus();
+        }
+      }
+    }
+
     container.addEventListener('click', function (ev) {
       var target = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null;
       if (!target) return;
@@ -1730,15 +1983,22 @@
             type: 'OPEN_CODE',
             itemId: target.getAttribute('data-id'),
             source: target.getAttribute('data-source') || 'item',
+            side: target.getAttribute('data-side') || '',
             scrollY: typeof root.scrollY === 'number' ? root.scrollY : 0,
           },
           data,
         );
         draw();
+        focusAndRevealInspector();
+      } else if (action === 'switch-code-side') {
+        state = reduce(state, { type: 'SWITCH_CODE_SIDE', side: target.getAttribute('data-side') }, data);
+        draw();
+        focusAndRevealInspector();
       } else if (action === 'close-code') {
+        var anchorBtn = state.returnAnchor;
         state = reduce(state, { type: 'CLOSE_CODE' }, data);
         draw();
-        if (typeof root.scrollTo === 'function' && state.returnAnchor) root.scrollTo(0, state.returnAnchor.scrollY || 0);
+        restoreAnchorFocusAndScroll(anchorBtn);
       } else if (action === 'reload-latest') {
         state = reduce(state, { type: 'RELOAD_LATEST' }, data);
         draw();
@@ -1772,9 +2032,10 @@
 
     document.addEventListener('keydown', function (ev) {
       if (ev.key === 'Escape' && state.activeCodeRef) {
+        var anchorEsc = state.returnAnchor;
         state = reduce(state, { type: 'CLOSE_CODE' }, data);
         draw();
-        if (typeof root.scrollTo === 'function' && state.returnAnchor) root.scrollTo(0, state.returnAnchor.scrollY || 0);
+        restoreAnchorFocusAndScroll(anchorEsc);
       }
     });
 
@@ -1791,6 +2052,7 @@
     computeFlowGroups: computeFlowGroups,
     computeSummary: computeSummary,
     computeOverview: computeOverview,
+    resolveValidatedSnippet: resolveValidatedSnippet,
     getVisibleFlows: getVisibleFlows,
     compareFlows: compareFlows,
     compareMembers: compareMembers,
