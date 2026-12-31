@@ -2435,3 +2435,293 @@ test('PR #56 Round 5 #4 (AC1/AC3): unit signal matching by ID or bare name witho
   assert.equal(fgWrongFlow.flows.find((f) => f.entryNodeId === 'src/svc.ts::addedFn')?.riskCount, 0);
   assert.equal(fgWrongFlow.flows.find((f) => f.entryNodeId === 'src/svc.ts::removedFn')?.riskCount, 0);
 });
+
+test('PR #56 Round 6 #1 (AC5/AC6): excluded viaPath stays blocked after sanitizeReportForOutput() and portable() -> importSession() without storing excluded filename', () => {
+  const makeTwoSiteModel = (viaPathsSite0) => ({
+    schema: 1,
+    metadata: { title: 'r6-via-persist', repo: 'acme/r6-via', base: 'main', head: 'feat', baseSha: MERGE_BASE_SHA, headSha: HEAD_SHA, task: '' },
+    stats: { baseFiles: 2, headFiles: 2, total: 2, diagnostics: [] },
+    files: [
+      { path: 'src/mod.ts', added: 0, removed: 0, hunks: [], old: 'target();\n\n\n\n\n\ntarget();\n', current: 'target();\n\n\n\n\n\ntarget();\n', test: false, source: true },
+      { path: 'src/v2.ts', added: 1, removed: 1, old: 'export function target() { return 1; }\n', current: 'export function target() { return 2; }\n', test: false, source: true },
+    ],
+    nodes: [
+      {
+        id: 'src/mod.ts::<module>',
+        name: '<module>',
+        path: 'src/mod.ts',
+        kind: 'module',
+        state: 'same',
+        rewired: true,
+        test: false,
+        old: { line: 1, code: 'target();\ntarget();', statementSpans: [{ line: 1, endLine: 1 }, { line: 7, endLine: 7 }], steps: [], examples: [] },
+        current: { line: 1, code: 'target();\ntarget();', statementSpans: [{ line: 1, endLine: 1 }, { line: 7, endLine: 7 }], steps: [], examples: [] },
+      },
+      {
+        id: 'src/v2.ts::target',
+        name: 'target',
+        path: 'src/v2.ts',
+        kind: 'function',
+        state: 'modified',
+        test: false,
+        old: { line: 1, code: 'export function target() { return 1; }', steps: [], examples: [] },
+        current: { line: 1, code: 'export function target() { return 2; }', steps: [], examples: [] },
+      },
+    ],
+    edges: [
+      {
+        from: 'src/mod.ts::<module>',
+        to: 'src/v2.ts::target',
+        kind: 'call',
+        state: 'added',
+        old: null,
+        current: [
+          { line: 1, endLine: 1, expr: 'target', invocation: 'target()', awaited: false },
+          { line: 7, endLine: 7, expr: 'target', invocation: 'target()', awaited: false },
+        ],
+      },
+    ],
+    contextMeta: {
+      edgeSiteViaPaths: {
+        current: [
+          {
+            from: 'src/mod.ts::<module>',
+            to: 'src/v2.ts::target',
+            kind: 'call',
+            sites: [
+              { siteIndex: 0, viaPaths: viaPathsSite0, resolved: true },
+              { siteIndex: 1, viaPaths: [], resolved: true },
+            ],
+          },
+        ],
+      },
+    },
+    impacts: [],
+  });
+
+  const rev2s = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: ['src/excluded-barrel.ts'],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [{ path: 'src/mod.ts', side: 'current', startLine: 7, endLine: 7 }],
+    },
+  };
+
+  // 1a. sanitizeReportForOutput() strips excluded-barrel.ts AND keeps site 0 blocked across buildFlowGroups
+  const mTwoSites = makeTwoSiteModel(['src/excluded-barrel.ts']);
+  const sanitized = sanitizeReportForOutput(mTwoSites, { revokedScope: { excludedPaths: ['src/excluded-barrel.ts'] } });
+  assert.doesNotMatch(JSON.stringify(sanitized), /excluded-barrel\.ts/, 'sanitized report must not store excluded filename');
+  const fgSan = buildFlowGroups(sanitized, [], rev2s, null, null, { lang: 'en' });
+  assert.equal(fgSan.flows.find((f) => f.entryNodeId === 'src/mod.ts::<module>'), undefined, 'sanitized report must NOT recreate flow via excluded barrel');
+  assert.equal(
+    [...fgSan.flows.flatMap((f) => f.members), ...fgSan.unassigned].find((x) => x.path === 'src/mod.ts'),
+    undefined,
+    'sanitized report must NOT recreate L1 target',
+  );
+
+  // 1b. portable() -> importSession() preserves blocked state WITHOUT excluded filename
+  const exported = portable(mTwoSites, rev2s, { items: [], cases: [] }, true);
+  assert.doesNotMatch(JSON.stringify(exported), /excluded-barrel\.ts/, 'exported JSON must not store excluded filename');
+  const reimp = importSession(exported);
+  assert.doesNotMatch(JSON.stringify(reimp.model), /excluded-barrel\.ts/, 're-imported model must not store excluded filename');
+  const fgReimp = buildFlowGroups(reimp.model, [], rev2s, null, null, { lang: 'en' });
+  assert.equal(fgReimp.flows.find((f) => f.entryNodeId === 'src/mod.ts::<module>'), undefined, 're-imported model must NOT recreate flow via excluded barrel');
+  assert.equal(
+    [...fgReimp.flows.flatMap((f) => f.members), ...fgReimp.unassigned].find((x) => x.path === 'src/mod.ts'),
+    undefined,
+    're-imported model must NOT recreate L1 target',
+  );
+
+  // 1c. Control: direct permitted call at L1 (viaPaths: []) survives BOTH sanitizeReportForOutput & portable->importSession
+  const mDirect = makeTwoSiteModel([]);
+  const sanDirect = sanitizeReportForOutput(mDirect, { revokedScope: { excludedPaths: ['src/excluded-barrel.ts'] } });
+  const fgSanDirect = buildFlowGroups(sanDirect, [], rev2s, null, null, { lang: 'en' });
+  assert.ok(fgSanDirect.flows.find((f) => f.entryNodeId === 'src/mod.ts::<module>'), 'direct control must survive sanitizeReportForOutput');
+
+  const expDirect = portable(mDirect, rev2s, { items: [], cases: [] }, true);
+  const reimpDirect = importSession(expDirect);
+  const fgReimpDirect = buildFlowGroups(reimpDirect.model, [], rev2s, null, null, { lang: 'en' });
+  assert.ok(fgReimpDirect.flows.find((f) => f.entryNodeId === 'src/mod.ts::<module>'), 'direct control must survive portable -> importSession');
+});
+
+test('PR #56 Round 6 #2 (AC2/AC4): site-by-site comparison on modified rewired edge opens changed L7 instead of unchanged L1', () => {
+  const base = new Map([
+    ['src/v1.ts', 'export function target() { return 1; }\n'],
+    ['src/v2.ts', 'export function target() { return 2; }\n'],
+    [
+      'src/mod.ts',
+      [
+        'a();', // L1: always calls v1::target
+        '',
+        'export function mid() {',
+        '  return 42;',
+        '}',
+        '',
+        'b();', // L7: calls v2::target before PR
+        '',
+        "import { target as a } from './v1';",
+        "import { target as b } from './v2';",
+      ].join('\n'),
+    ],
+  ]);
+  const head = new Map([
+    ['src/v1.ts', 'export function target() { return 1; }\n'],
+    ['src/v2.ts', 'export function target() { return 2; }\n'],
+    [
+      'src/mod.ts',
+      [
+        'a();', // L1: still calls v1::target (UNCHANGED site)
+        '',
+        'export function mid() {',
+        '  return 42;',
+        '}',
+        '',
+        'b();', // L7: rewired from v2::target to v1::target (CHANGED site on SAME edge!)
+        '',
+        "import { target as a } from './v1';",
+        "import { target as b } from './v1';",
+      ].join('\n'),
+    ],
+  ]);
+  const m = analyze(base, head, {
+    repo: 'acme/r6-alias-rewire',
+    pr: '962',
+    base: 'main',
+    head: 'feat/r6-alias',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  const modNode = m.nodes.find((n) => n.kind === 'module');
+  assert.ok(modNode?.rewired, 'module must be marked rewired');
+  const v1Edge = m.edges.find((e) => e.from === modNode.id && e.to === 'src/v1.ts::target');
+  assert.equal(v1Edge?.state, 'modified', 'edge to v1::target must be modified containing both L1 and L7');
+  assert.equal(v1Edge?.current?.length, 2);
+
+  // Strip import hunk at L10 so we specifically exercise rewired edge site-by-site matching
+  const mNoHunk = structuredClone(m);
+  mNoHunk.files[0].hunks = [];
+
+  const fgOk = buildFlowGroups(mNoHunk, checklist(mNoHunk, '', {}), { results: {}, findings: {} }, null, null, { lang: 'en' });
+  const modItem = [...fgOk.flows.flatMap((f) => f.members), ...fgOk.unassigned].find(
+    (x) => x.unitId === modNode.id || x.id === `unassigned::${modNode.id}`,
+  );
+  assert.ok(modItem, 'rewired module must appear when L7 is permitted');
+  assert.equal(modItem.line, 7, 'must open changed L7, NOT unchanged L1');
+  assert.equal(modItem.target.line, 7);
+
+  // Revoke L7 on both sides -> must NOT create target at unchanged L1!
+  const revL7 = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: [],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [
+        { path: 'src/mod.ts', side: 'old', startLine: 7, endLine: 7 },
+        { path: 'src/mod.ts', side: 'current', startLine: 7, endLine: 7 },
+      ],
+    },
+  };
+  const fgRev = buildFlowGroups(mNoHunk, checklist(mNoHunk, '', {}), revL7, null, null, { lang: 'en' });
+  const modAtL1 = [...fgRev.flows.flatMap((f) => f.members), ...fgRev.unassigned].find(
+    (x) => x.path === 'src/mod.ts' && (x.unitId === modNode.id || x.id === `unassigned::${modNode.id}`),
+  );
+  assert.equal(modAtL1, undefined, 'revoking L7 on both sides must NOT create a target at unchanged L1');
+});
+
+test('PR #56 Round 6 #3 (AC1/AC3): flow-scoped checks on wrong side (entryNodeId or bare symbol) never create fake P0 or evidenced badge', () => {
+  const makeFlowCheckModel = (checks) => ({
+    schema: 1,
+    metadata: {
+      title: 'r6-flow-side',
+      repo: 'acme/r6-flow-side',
+      base: 'main',
+      head: 'feat',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      task: '',
+      checks,
+    },
+    stats: { baseFiles: 1, headFiles: 1, total: 1, diagnostics: [] },
+    files: [
+      { path: 'src/svc.ts', added: 1, removed: 1, old: 'export function removedFn() { return 1; }\n', current: 'export function addedFn() { return 2; }\n', test: false, source: true },
+    ],
+    nodes: [
+      {
+        id: 'src/svc.ts::addedFn',
+        name: 'addedFn',
+        path: 'src/svc.ts',
+        kind: 'function',
+        state: 'added',
+        test: false,
+        old: null,
+        current: { line: 1, code: 'export function addedFn() { return 2; }', steps: [], examples: [] },
+      },
+      {
+        id: 'src/svc.ts::removedFn',
+        name: 'removedFn',
+        path: 'src/svc.ts',
+        kind: 'function',
+        state: 'removed',
+        test: false,
+        old: { line: 1, code: 'export function removedFn() { return 1; }', steps: [], examples: [] },
+        current: null,
+      },
+    ],
+    edges: [
+      { from: 'src/svc.ts::addedFn', to: 'src/svc.ts::addedFn', kind: 'call', state: 'added', old: null, current: [{ line: 1, endLine: 1, expr: 'addedFn', invocation: 'addedFn()', awaited: false }] },
+      { from: 'src/svc.ts::removedFn', to: 'src/svc.ts::removedFn', kind: 'call', state: 'removed', old: [{ line: 1, endLine: 1, expr: 'removedFn', invocation: 'removedFn()', awaited: false }], current: null },
+    ],
+    impacts: [
+      { id: 'src/svc.ts::addedFn', test: false, old: [], current: ['src/svc.ts::addedFn'] },
+      { id: 'src/svc.ts::removedFn', test: false, old: ['src/svc.ts::removedFn'], current: [] },
+    ],
+  });
+
+  // Wrong side via entryNodeId AND via bare symbol (signalScope: 'flow')
+  const fgWrong = buildFlowGroups(
+    makeFlowCheckModel([
+      { name: 'wrong-old-entry', status: 'failed', entryNodeId: 'src/svc.ts::addedFn', side: 'old' },
+      { name: 'wrong-cur-entry', status: 'failed', entryNodeId: 'src/svc.ts::removedFn', side: 'current' },
+      { name: 'wrong-old-sym', status: 'failed', path: 'src/svc.ts', symbol: 'addedFn', signalScope: 'flow', side: 'old' },
+      { name: 'wrong-cur-sym', status: 'failed', path: 'src/svc.ts', symbol: 'removedFn', signalScope: 'flow', side: 'current' },
+    ]),
+    [],
+    { results: {}, findings: {} },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  for (const nid of ['src/svc.ts::addedFn', 'src/svc.ts::removedFn']) {
+    const fl = fgWrong.flows.find((f) => f.entryNodeId === nid);
+    assert.ok(fl, `${nid} flow must exist`);
+    assert.equal(fl.blockerCount, 0, `${nid} wrong-side flow check must NOT add blocker`);
+    assert.notEqual(fl.priorityRank, 0, `${nid} wrong-side flow check must NOT become P0`);
+    assert.notEqual(fl.signalEpistemic, 'evidenced', `${nid} wrong-side flow check must NOT mark signal evidenced`);
+    assert.notEqual(fl.membershipEpistemic, 'evidenced', `${nid} wrong-side flow check must NOT mark membership evidenced`);
+  }
+
+  // Right-side controls MUST create P0 evidenced blockers
+  const fgRight = buildFlowGroups(
+    makeFlowCheckModel([
+      { name: 'ok-cur-entry', status: 'failed', entryNodeId: 'src/svc.ts::addedFn', side: 'current' },
+      { name: 'ok-old-entry', status: 'failed', entryNodeId: 'src/svc.ts::removedFn', side: 'old' },
+    ]),
+    [],
+    { results: {}, findings: {} },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  for (const nid of ['src/svc.ts::addedFn', 'src/svc.ts::removedFn']) {
+    const fl = fgRight.flows.find((f) => f.entryNodeId === nid);
+    assert.ok(fl, `${nid} control flow must exist`);
+    assert.equal(fl.blockerCount, 1, `${nid} right-side flow check must add 1 blocker`);
+    assert.equal(fl.priorityRank, 0, `${nid} right-side flow check must be P0`);
+    assert.equal(fl.signalEpistemic, 'evidenced', `${nid} right-side flow check must be evidenced`);
+  }
+});

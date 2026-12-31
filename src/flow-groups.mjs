@@ -295,6 +295,7 @@ function hasActiveRevocation(scopeCtx, model) {
 // (2) all `viaPaths` on that exact same call site (when edgeSiteViaPaths is present).
 function isEdgeCallSitePermitted(model, snapshot, edge, site, siteIndex, fromMeta, scopeCtx) {
   if (!site || typeof site !== 'object') return false;
+  if (site.viaRevoked === true || site.invocation === '[REDACTED]') return false;
   const fromPath = fromMeta?.path || '';
   const entries = model?.contextMeta?.edgeSiteViaPaths?.[snapshot];
   const match = Array.isArray(entries)
@@ -344,6 +345,7 @@ function isEdgeCallSitePermitted(model, snapshot, edge, site, siteIndex, fromMet
       (siteStart > 0 ? viaSites.find((v) => v && v.line === siteStart) : null) ||
       viaSites[siteIndex] ||
       null;
+    if (vs?.viaRevoked === true) return false;
     if (vs && Array.isArray(vs.viaPaths)) {
       for (const vp of vs.viaPaths) {
         const norm = normalizeRelativePath(vp || '');
@@ -715,18 +717,66 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
           if (matched) break;
         }
       }
-      // 3. If no hunk matched and module is rewired, inspect ONLY changed edges (state !== 'same')
-      // and keep each call site's ORIGINAL siteIndex when checking line span + viaPaths jointly.
+      // 3. If no hunk matched and module is rewired, compare changed edges (state !== 'same')
+      // SITE-BY-SITE across old vs current using two-pass multiset cancellation while keeping each
+      // call site's ORIGINAL siteIndex for joint (line span, viaPaths) permission checks.
       if (!matched && node.rewired) {
+        const exactLineSig = (s) =>
+          JSON.stringify([
+            s?.line || 0,
+            s?.endLine || s?.line || 0,
+            s?.expr || '',
+            s?.guard || '',
+            s?.invocation || '',
+            Boolean(s?.awaited),
+          ]);
+        const textSig = (s) =>
+          JSON.stringify([
+            s?.expr || '',
+            s?.guard || '',
+            s?.invocation || '',
+            Boolean(s?.awaited),
+          ]);
+        const changedSiteIndices = (sites, otherSites) => {
+          const indices = sites.map((_, i) => i);
+          if (!Array.isArray(otherSites) || otherSites.length === 0) return indices;
+          const afterExact = [];
+          const usedExactOther = new Set();
+          for (const i of indices) {
+            const k = exactLineSig(sites[i]);
+            const oIdx = otherSites.findIndex((o, idx) => !usedExactOther.has(idx) && exactLineSig(o) === k);
+            if (oIdx >= 0) {
+              usedExactOther.add(oIdx);
+            } else {
+              afterExact.push(i);
+            }
+          }
+          const usedTextOther = new Set(usedExactOther);
+          const surviving = [];
+          for (const i of afterExact) {
+            const tk = textSig(sites[i]);
+            const oIdx = otherSites.findIndex((o, idx) => !usedTextOther.has(idx) && textSig(o) === tk);
+            if (oIdx >= 0) {
+              usedTextOther.add(oIdx);
+            } else {
+              surviving.push(i);
+            }
+          }
+          return surviving;
+        };
+
         const modEdges = (model?.edges || []).filter(
           (e) => e && e.kind !== 'ref' && e.from === node.id && e.state !== 'same',
         );
         for (const snap of ['current', 'old']) {
+          const otherSnap = snap === 'current' ? 'old' : 'current';
           const spans = snap === 'current' ? curSpans : oldSpans;
           if (spans.length === 0) continue;
           for (const e of modEdges) {
             const sites = Array.isArray(e[snap]) ? e[snap] : [];
-            for (let siteIdx = 0; siteIdx < sites.length; siteIdx++) {
+            const otherSites = Array.isArray(e[otherSnap]) ? e[otherSnap] : [];
+            const candIndices = changedSiteIndices(sites, otherSites);
+            for (const siteIdx of candIndices) {
               const stSite = sites[siteIdx];
               const sLine = Number.isSafeInteger(stSite?.line) && stSite.line > 0 ? stSite.line : 0;
               const sEnd = Number.isSafeInteger(stSite?.endLine) && stSite.endLine >= sLine ? stSite.endLine : sLine;
@@ -1074,7 +1124,12 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
   const prLevelSignals = [];
   const flowSignalsByEntryId = new Map();
   const flowSignalsByFlowId = new Map();
-  const directEntryProofIds = new Set();
+  const directEntryProofBySnap = { current: new Set(), old: new Set() };
+  const isNodePermittedOnSnap = (nid, snap) => {
+    const meta = permittedNodesById.get(nid);
+    if (!meta) return false;
+    return snap === 'current' ? meta.curOk : meta.oldOk;
+  };
 
   const addFlowSignal = (map, key, sig) => {
     if (!key) return;
@@ -1231,29 +1286,36 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     if (c.flowId || c.entryNodeId || c.signalScope === 'flow') {
       const sig = {
         sigKey: `check:${i}`,
+        side: cSide,
         epistemic: failed ? 'evidenced' : 'missing_data',
         label: c.name || t(lang, failed ? 'fg.signal.flowFailed' : 'fg.signal.flowPending'),
         blockerCount: failed ? 1 : 0,
         riskCount: failed ? 0 : 1,
       };
       // Strict single-destination precedence: flowId > entryNodeId > exact/unambiguous symbol.
-      // Never double-count the same check under both flowId and entryNodeId.
+      // Verify the target entry exists and is permitted on `cSide` before attaching flow evidence.
       if (c.flowId) {
-        addFlowSignal(flowSignalsByFlowId, c.flowId, sig);
-        if (failed && c.entryNodeId && permittedNodesById.has(c.entryNodeId)) {
-          directEntryProofIds.add(c.entryNodeId);
+        if (!c.entryNodeId || isNodePermittedOnSnap(c.entryNodeId, cSide)) {
+          addFlowSignal(flowSignalsByFlowId, c.flowId, sig);
+          if (failed && c.entryNodeId && isNodePermittedOnSnap(c.entryNodeId, cSide)) {
+            directEntryProofBySnap[cSide].add(c.entryNodeId);
+          }
         }
       } else if (c.entryNodeId) {
-        if (permittedNodesById.has(c.entryNodeId)) {
+        if (isNodePermittedOnSnap(c.entryNodeId, cSide)) {
           addFlowSignal(flowSignalsByEntryId, c.entryNodeId, sig);
-          if (failed) directEntryProofIds.add(c.entryNodeId);
+          if (failed) directEntryProofBySnap[cSide].add(c.entryNodeId);
         }
       } else if (c.symbol) {
         if (permittedNodesById.has(c.symbol)) {
-          addFlowSignal(flowSignalsByEntryId, c.symbol, sig);
-          if (failed) directEntryProofIds.add(c.symbol);
+          if (isNodePermittedOnSnap(c.symbol, cSide)) {
+            addFlowSignal(flowSignalsByEntryId, c.symbol, sig);
+            if (failed) directEntryProofBySnap[cSide].add(c.symbol);
+          }
         } else {
-          const candidates = permittedNodeByName.get(c.symbol) || [];
+          const candidates = (permittedNodeByName.get(c.symbol) || []).filter((nid) =>
+            isNodePermittedOnSnap(nid, cSide),
+          );
           const normPath = normalizeRelativePath(c.path || '');
           // Always verify path even when only a single name candidate exists (prevents renamed A leaking to B).
           const narrowed = normPath
@@ -1261,7 +1323,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
             : candidates;
           if (narrowed.length === 1) {
             addFlowSignal(flowSignalsByEntryId, narrowed[0], sig);
-            if (failed) directEntryProofIds.add(narrowed[0]);
+            if (failed) directEntryProofBySnap[cSide].add(narrowed[0]);
           }
         }
       }
@@ -1313,6 +1375,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     const sigKey = `case:${c.key || sc.id || sc.testId || ''}:${c.row?.requirementId || ''}`;
     const caseSig = {
       sigKey,
+      side: scSide,
       epistemic: 'evidenced',
       label: t(lang, c.state === 'fail' ? 'fg.signal.caseFailed' : 'fg.signal.casePassed', {
         req: c.row?.requirementId || sc.id || 'case',
@@ -1327,8 +1390,8 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       if (c.state === 'fail' || c.state === 'pass') {
         addFlowSignal(flowSignalsByFlowId, sc.flowId, caseSig);
       }
-      if ((c.state === 'fail' || c.state === 'pass') && sc.entryNodeId && permittedNodesById.has(sc.entryNodeId)) {
-        directEntryProofIds.add(sc.entryNodeId);
+      if ((c.state === 'fail' || c.state === 'pass') && sc.entryNodeId && isNodePermittedOnSnap(sc.entryNodeId, scSide)) {
+        directEntryProofBySnap[scSide].add(sc.entryNodeId);
       }
       continue;
     }
@@ -1418,13 +1481,13 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       }
     }
 
-    if (!resolvedEntryId) continue;
+    if (!resolvedEntryId || !isNodePermittedOnSnap(resolvedEntryId, scSide)) continue;
     if (c.state === 'fail') {
-      directEntryProofIds.add(resolvedEntryId);
+      directEntryProofBySnap[scSide].add(resolvedEntryId);
       addFlowSignal(flowSignalsByEntryId, resolvedEntryId, caseSig);
     } else if (c.state === 'pass') {
       // Direct passing proof marks entry node as evidenced membership (still 0 blocker).
-      directEntryProofIds.add(resolvedEntryId);
+      directEntryProofBySnap[scSide].add(resolvedEntryId);
     }
   }
 
@@ -1444,9 +1507,12 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
           blockerCount: 0,
         });
       } else {
-        directEntryProofIds.add(nid);
+        const meta = permittedNodesById.get(nid);
+        const rowSnap = meta?.curOk ? 'current' : 'old';
+        directEntryProofBySnap[rowSnap].add(nid);
         addFlowSignal(flowSignalsByEntryId, nid, {
           sigKey: `row-fail:${sha256Hex16(String(r.key))}:${nid}`,
+          side: rowSnap,
           epistemic: 'evidenced',
           label: t(lang, 'fg.signal.reviewerRowFail'),
           blockerCount: 1,
@@ -1542,9 +1608,12 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       const hasRemainingProdCaller = (inDegreeProd[snapshot].get(onlyId) || 0) > 0;
       const hasChangedDownstream = (adj[snapshot].get(onlyId) || []).some((cid) => astUnitsById.has(cid));
       const hasDirectProof =
-        directEntryProofIds.has(onlyId) ||
-        flowSignalsByEntryId.has(onlyId) ||
-        Boolean(imp.flowId && flowSignalsByFlowId.has(imp.flowId));
+        directEntryProofBySnap[snapshot].has(onlyId) ||
+        (flowSignalsByEntryId.get(onlyId) || []).some((s) => !s.side || s.side === snapshot) ||
+        Boolean(
+          imp.flowId &&
+            (flowSignalsByFlowId.get(imp.flowId) || []).some((s) => !s.side || s.side === snapshot),
+        );
       if (hasRemainingProdCaller || (!hasChangedDownstream && !hasDirectProof)) {
         continue;
       }
@@ -1640,7 +1709,9 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     const snap = unit.side === 'old' ? 'old' : 'current';
     if ((inDegreeProd[snap].get(unit.id) || 0) > 0) continue;
     const callees = (adj[snap].get(unit.id) || []).filter((cid) => astUnitsById.has(cid));
-    const hasDirectProof = directEntryProofIds.has(unit.id) || flowSignalsByEntryId.has(unit.id);
+    const hasDirectProof =
+      directEntryProofBySnap[snap].has(unit.id) ||
+      (flowSignalsByEntryId.get(unit.id) || []).some((s) => !s.side || s.side === snap);
     if (callees.length === 0 && !hasDirectProof) continue;
 
     const memberHopMap = new Map([[unit.id, 0]]);
@@ -1693,11 +1764,14 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     const entryMeta = permittedNodesById.get(spec.entryId);
     const entryLabel = entryMeta?.node?.name || entryMeta?.path || spec.entryId;
 
-    // Deduplicate combined signals by sigKey so one signal is never counted twice across flowId & entryNodeId.
-    const rawFlowSigList = [
-      ...(flowSignalsByEntryId.get(spec.entryId) || []),
-      ...(spec.explicitFlowId ? flowSignalsByFlowId.get(spec.explicitFlowId) || [] : []),
-    ];
+    // Deduplicate combined signals by sigKey and keep ONLY signals matching spec.snapshot (when entry is permitted on that side).
+    const entryPermittedOnSnap = isNodePermittedOnSnap(spec.entryId, spec.snapshot);
+    const rawFlowSigList = entryPermittedOnSnap
+      ? [
+          ...(flowSignalsByEntryId.get(spec.entryId) || []),
+          ...(spec.explicitFlowId ? flowSignalsByFlowId.get(spec.explicitFlowId) || [] : []),
+        ].filter((sig) => !sig?.side || sig.side === spec.snapshot)
+      : [];
     const flowSigList = [];
     const seenSigKeys = new Set();
     for (const sig of rawFlowSigList) {
@@ -1707,7 +1781,11 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       flowSigList.push(sig);
     }
     const hasDirectEntryProof =
-      !flowStale && !spec.chainInterrupted && (directEntryProofIds.has(spec.entryId) || flowSigList.some((s) => s.epistemic === 'evidenced'));
+      !flowStale &&
+      !spec.chainInterrupted &&
+      entryPermittedOnSnap &&
+      (directEntryProofBySnap[spec.snapshot].has(spec.entryId) ||
+        flowSigList.some((s) => s.epistemic === 'evidenced'));
 
     const primarySegmentSet = new Set(spec.segments[0] || []);
     const members = [];

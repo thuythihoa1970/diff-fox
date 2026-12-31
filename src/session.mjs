@@ -337,11 +337,13 @@ function sanitizeContextMeta(contextMeta, effectiveScope, redactedNodeIds, revok
               const rawVia = Array.isArray(site.viaPaths) ? site.viaPaths : [];
               const filteredVia = rawVia.filter((vp) => !isPathInRevokedScope(vp, effectiveScope));
               const removedVia = filteredVia.length !== rawVia.length;
+              const viaRevoked = Boolean(site.viaRevoked || removedVia);
               if (removedVia) changed = true;
               return {
                 ...site,
                 viaPaths: filteredVia,
-                resolved: removedVia ? false : Boolean(site.resolved),
+                resolved: viaRevoked ? false : Boolean(site.resolved),
+                ...(viaRevoked ? { viaRevoked: true } : {}),
               };
             })
           : [];
@@ -1572,7 +1574,7 @@ function sanitizeModelCore(
   effectiveScope,
   redactOpts,
   redactions,
-  { includeSpans = false, priorTokens = null } = {},
+  { includeSpans = false, priorTokens = null, contextMeta = null } = {},
 ) {
   // 1. Redact revoked files and spans in files[]. Check excluded scope BEFORE recognizing prior tokens.
   for (const file of target.files || []) {
@@ -1808,13 +1810,40 @@ function sanitizeModelCore(
               return true;
             })
           : [];
-      for (const site of edge[side]) {
+      const viaSource = contextMeta || target.contextMeta;
+      const viaList = viaSource?.edgeSiteViaPaths?.[side];
+      const viaMatch = Array.isArray(viaList)
+        ? viaList.find(
+            (ve) =>
+              ve &&
+              ve.from === edge.from &&
+              ve.to === edge.to &&
+              (edge.kind ? ve.kind === edge.kind : ve.kind !== 'ref'),
+          )
+        : null;
+      const viaSites = Array.isArray(viaMatch?.sites) ? viaMatch.sites : null;
+      for (let siteIdx = 0; siteIdx < edge[side].length; siteIdx++) {
+        const site = edge[side][siteIdx];
         if (!site || typeof site !== 'object') continue;
         const siteStart = Number.isSafeInteger(site.line) && site.line > 0 ? site.line : 0;
         const hasSiteEnd = Number.isSafeInteger(site.endLine) && site.endLine >= siteStart && siteStart > 0;
         const siteEnd = hasSiteEnd ? site.endLine : siteStart;
+        const vs = viaSites
+          ? viaSites.find((v) => v && v.siteIndex === siteIdx) ||
+            (siteStart > 0 ? viaSites.find((v) => v && v.line === siteStart) : null) ||
+            viaSites[siteIdx] ||
+            null
+          : null;
+        // Persist boolean blocked marker when any intermediate viaPath is excluded so both
+        // sanitizeReportForOutput() and portable() -> importSession() stay fail-closed without storing excluded paths.
+        const siteViaRevoked = Boolean(
+          site.viaRevoked ||
+            vs?.viaRevoked ||
+            (Array.isArray(vs?.viaPaths) && vs.viaPaths.some((vp) => isPathInRevokedScope(vp, effectiveScope))),
+        );
         let siteRevoked =
           edgeRevoked ||
+          siteViaRevoked ||
           (includeSpans &&
             fromNode &&
             isSpanInRevokedScope(
@@ -1854,6 +1883,7 @@ function sanitizeModelCore(
           }
         }
         if (siteRevoked) {
+          if (siteViaRevoked) site.viaRevoked = true;
           site.invocation = '[REDACTED]';
           site.guard = '';
           if (Array.isArray(site.guardSpans)) site.guardSpans = [];
@@ -2188,7 +2218,7 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
     effectiveScope,
     redactOpts,
     redactions,
-    { includeSpans: true, priorTokens },
+    { includeSpans: true, priorTokens, contextMeta: model.contextMeta || null },
   );
 
   // DF-605: persist non-verified localGit freshness status in both metadata and session decisions.
