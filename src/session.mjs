@@ -1452,6 +1452,7 @@ function anySpanOverlaps(startLine, endLine, spans) {
 function redactModuleCodeBySpans(code, statementSpans, spans) {
   if (typeof code !== 'string') return { code: '', statementSpans: [], touched: spans.length > 0 };
   const lines = code.replace(/\r\n/g, '\n').split('\n');
+  const survivingLines = [];
   const survivingSpans = [];
   let cursor = 0;
   let touched = false;
@@ -1463,35 +1464,31 @@ function redactModuleCodeBySpans(code, statementSpans, spans) {
       // Unaligned statement metadata cannot be safely verified line-by-line; fail closed.
       return { code: '', statementSpans: [], touched: true };
     }
-    let stTouched = false;
     let curRunStart = null;
     for (let offset = 0; offset < spanLen; offset++) {
       const realLn = s + offset;
       if (anySpanOverlaps(realLn, realLn, spans)) {
-        lines[cursor + offset] = '';
+        // Drop both the code line and its coordinate so survivingLines and survivingSpans stay 1-to-1 aligned.
         touched = true;
-        stTouched = true;
         if (curRunStart !== null) {
           survivingSpans.push({ line: curRunStart, endLine: realLn - 1 });
           curRunStart = null;
         }
-      } else if (curRunStart === null) {
-        curRunStart = realLn;
+      } else {
+        survivingLines.push(lines[cursor + offset]);
+        if (curRunStart === null) curRunStart = realLn;
       }
     }
     if (curRunStart !== null) {
       survivingSpans.push({ line: curRunStart, endLine: e });
-    } else if (!stTouched) {
-      survivingSpans.push({ line: s, endLine: e });
     }
     cursor += spanLen;
   }
-  // Trailing unmapped lines (if any) cannot be verified against coordinates; clear when redaction is active.
+  // Trailing unmapped lines (if any) cannot be verified against coordinates; drop when redaction is active.
   if (cursor < lines.length && spans.length > 0) {
-    for (let i = cursor; i < lines.length; i++) lines[i] = '';
     touched = true;
   }
-  return { code: lines.join('\n'), statementSpans: survivingSpans, touched };
+  return { code: survivingLines.join('\n'), statementSpans: survivingSpans, touched };
 }
 
 function getSafeSingleLineText(rawCode, startLine, targetLine, statementSpans = null) {
@@ -1691,6 +1688,9 @@ function sanitizeModelCore(
                 const modRed = redactModuleCodeBySpans(v.code, origStatementSpans, matchingSpans);
                 v.code = modRed.code;
                 v.statementSpans = modRed.statementSpans;
+                if (modRed.statementSpans.length > 0) {
+                  v.line = modRed.statementSpans[0].line;
+                }
                 anyRedactedOnSide = modRed.touched;
               } else {
                 // Legacy module node without statementSpans cannot prove which lines belong to matchingSpans: fail closed.
@@ -1708,6 +1708,7 @@ function sanitizeModelCore(
                 }
               }
             }
+            const activeSpans = isModule ? v.statementSpans : null;
 
             if (Array.isArray(v.steps)) {
               v.steps = v.steps
@@ -1720,7 +1721,7 @@ function sanitizeModelCore(
                   // Legacy step without endLine: allow only if full normalized text verifies on the surviving single line.
                   const normText = String(st.text || '').replace(/\s+/g, ' ').trim();
                   if (!normText) return false;
-                  const single = getSafeSingleLineText(v.code, startLine, st.line, origStatementSpans);
+                  const single = getSafeSingleLineText(v.code, startLine, st.line, activeSpans);
                   return typeof single === 'string' && single.replace(/\s+/g, ' ').includes(normText);
                 })
                 .map((st) => {
@@ -1749,7 +1750,7 @@ function sanitizeModelCore(
                 // Legacy example without endLine: allow only if full name verifies on the surviving single line.
                 const normName = String(ex.name || '').replace(/\s+/g, ' ').trim();
                 if (!normName) return false;
-                const single = getSafeSingleLineText(v.code, startLine, ex.line, origStatementSpans);
+                const single = getSafeSingleLineText(v.code, startLine, ex.line, activeSpans);
                 return typeof single === 'string' && single.replace(/\s+/g, ' ').includes(normName);
               });
               if (v.unresolved !== undefined && (anyRedactedOnSide || v.examples.length < prevCount)) {
@@ -1810,8 +1811,9 @@ function sanitizeModelCore(
       for (const site of edge[side]) {
         if (!site || typeof site !== 'object') continue;
         const siteStart = Number.isSafeInteger(site.line) && site.line > 0 ? site.line : 0;
-        const siteEnd = Number.isSafeInteger(site.endLine) && site.endLine >= siteStart ? site.endLine : siteStart;
-        const siteRevoked =
+        const hasSiteEnd = Number.isSafeInteger(site.endLine) && site.endLine >= siteStart && siteStart > 0;
+        const siteEnd = hasSiteEnd ? site.endLine : siteStart;
+        let siteRevoked =
           edgeRevoked ||
           (includeSpans &&
             fromNode &&
@@ -1825,6 +1827,32 @@ function sanitizeModelCore(
               },
               effectiveScope,
             ));
+        // Legacy call sites without endLine: when revocation touches the caller side, fail closed
+        // unless the full invocation (and expr) can be verified on the single surviving line.
+        if (!siteRevoked && includeSpans && fromNode && fromSideSpans.length > 0 && !hasSiteEnd) {
+          const fromSide = fromNode[side];
+          const normInvocation = String(site.invocation || '').replace(/\s+/g, ' ').trim();
+          const normExpr = String(site.expr || '').replace(/\s+/g, ' ').trim();
+          if (!fromSide || !siteStart || !normInvocation) {
+            siteRevoked = true;
+          } else {
+            const fromStart = Number.isSafeInteger(fromSide.line) && fromSide.line > 0 ? fromSide.line : 1;
+            const singleLine = getSafeSingleLineText(
+              fromSide.code,
+              fromStart,
+              siteStart,
+              fromNode.kind === 'module' ? fromSide.statementSpans : null,
+            );
+            const normSingle = typeof singleLine === 'string' ? singleLine.replace(/\s+/g, ' ') : '';
+            if (
+              !normSingle ||
+              !normSingle.includes(normInvocation) ||
+              (normExpr && !normSingle.includes(normExpr))
+            ) {
+              siteRevoked = true;
+            }
+          }
+        }
         if (siteRevoked) {
           site.invocation = '[REDACTED]';
           site.guard = '';

@@ -290,12 +290,11 @@ function hasActiveRevocation(scopeCtx, model) {
   return false;
 }
 
-// Jointly verify that AT LEAST ONE single call site passes BOTH:
+// Jointly verify that ONE call site (at its ORIGINAL `siteIndex`) passes BOTH:
 // (1) full call-site line span permission in `snapshot`, and
 // (2) all `viaPaths` on that exact same call site (when edgeSiteViaPaths is present).
-function hasPermittedEdgeCallSite(model, snapshot, edge, fromMeta, scopeCtx) {
-  const sites = Array.isArray(edge?.[snapshot]) ? edge[snapshot] : [];
-  if (sites.length === 0) return false;
+function isEdgeCallSitePermitted(model, snapshot, edge, site, siteIndex, fromMeta, scopeCtx) {
+  if (!site || typeof site !== 'object') return false;
   const fromPath = fromMeta?.path || '';
   const entries = model?.contextMeta?.edgeSiteViaPaths?.[snapshot];
   const match = Array.isArray(entries)
@@ -309,58 +308,60 @@ function hasPermittedEdgeCallSite(model, snapshot, edge, fromMeta, scopeCtx) {
     : null;
   const viaSites = Array.isArray(match?.sites) ? match.sites : null;
 
-  for (let idx = 0; idx < sites.length; idx++) {
-    const site = sites[idx];
-    if (!site || typeof site !== 'object') continue;
-    const siteStart = Number.isSafeInteger(site.line) && site.line > 0 ? site.line : 0;
-    const siteEnd =
-      Number.isSafeInteger(site.endLine) && site.endLine >= siteStart ? site.endLine : siteStart;
-    if (siteStart > 0) {
-      const lineOk = isSourcePermitted(
-        {
-          kind: 'ast',
-          nodeId: edge.from,
-          path: fromPath,
-          side: snapshot,
-          line: siteStart,
-          span: { startLine: siteStart, endLine: siteEnd },
-        },
-        scopeCtx,
-      );
-      if (!lineOk) continue;
-    } else if (
-      scopeCtx.contentsRevoked ||
-      isPathInRevokedScope(fromPath, scopeCtx.revokedScope) ||
-      (Array.isArray(scopeCtx.revokedScope?.revokedSpans) &&
-        scopeCtx.revokedScope.revokedSpans.some(
-          (rs) =>
-            (!rs.path || normalizeRelativePath(rs.path) === fromPath) &&
-            (!rs.side || rs.side === snapshot),
-        ))
-    ) {
-      // Missing site line under active revocation on caller side: fail closed.
-      continue;
-    }
+  const siteStart = Number.isSafeInteger(site.line) && site.line > 0 ? site.line : 0;
+  const siteEnd =
+    Number.isSafeInteger(site.endLine) && site.endLine >= siteStart ? site.endLine : siteStart;
+  if (siteStart > 0) {
+    const lineOk = isSourcePermitted(
+      {
+        kind: 'ast',
+        nodeId: edge.from,
+        path: fromPath,
+        side: snapshot,
+        line: siteStart,
+        span: { startLine: siteStart, endLine: siteEnd },
+      },
+      scopeCtx,
+    );
+    if (!lineOk) return false;
+  } else if (
+    scopeCtx.contentsRevoked ||
+    isPathInRevokedScope(fromPath, scopeCtx.revokedScope) ||
+    (Array.isArray(scopeCtx.revokedScope?.revokedSpans) &&
+      scopeCtx.revokedScope.revokedSpans.some(
+        (rs) =>
+          (!rs.path || normalizeRelativePath(rs.path) === fromPath) &&
+          (!rs.side || rs.side === snapshot),
+      ))
+  ) {
+    // Missing site line under active revocation on caller side: fail closed.
+    return false;
+  }
 
-    if (viaSites && viaSites.length > 0) {
-      const vs =
-        viaSites.find((v) => v && v.siteIndex === idx) ||
-        (siteStart > 0 ? viaSites.find((v) => v && v.line === siteStart) : null) ||
-        viaSites[idx] ||
-        null;
-      let viaOk = true;
-      if (vs && Array.isArray(vs.viaPaths)) {
-        for (const vp of vs.viaPaths) {
-          const norm = normalizeRelativePath(vp || '');
-          if (norm && (ignored(norm) || isPathInRevokedScope(norm, scopeCtx.revokedScope))) {
-            viaOk = false;
-            break;
-          }
+  if (viaSites && viaSites.length > 0) {
+    const vs =
+      viaSites.find((v) => v && v.siteIndex === siteIndex) ||
+      (siteStart > 0 ? viaSites.find((v) => v && v.line === siteStart) : null) ||
+      viaSites[siteIndex] ||
+      null;
+    if (vs && Array.isArray(vs.viaPaths)) {
+      for (const vp of vs.viaPaths) {
+        const norm = normalizeRelativePath(vp || '');
+        if (norm && (ignored(norm) || isPathInRevokedScope(norm, scopeCtx.revokedScope))) {
+          return false;
         }
       }
-      if (!viaOk) continue;
     }
-    return true;
+  }
+  return true;
+}
+
+function hasPermittedEdgeCallSite(model, snapshot, edge, fromMeta, scopeCtx) {
+  const sites = Array.isArray(edge?.[snapshot]) ? edge[snapshot] : [];
+  for (let idx = 0; idx < sites.length; idx++) {
+    if (isEdgeCallSitePermitted(model, snapshot, edge, sites[idx], idx, fromMeta, scopeCtx)) {
+      return true;
+    }
   }
   return false;
 }
@@ -714,25 +715,31 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
           if (matched) break;
         }
       }
-      // 3. If no hunk matched and module is rewired, check if a permitted outgoing call site changed inside a statement span.
+      // 3. If no hunk matched and module is rewired, inspect ONLY changed edges (state !== 'same')
+      // and keep each call site's ORIGINAL siteIndex when checking line span + viaPaths jointly.
       if (!matched && node.rewired) {
-        const modEdges = (model?.edges || []).filter((e) => e && e.kind !== 'ref' && e.from === node.id);
+        const modEdges = (model?.edges || []).filter(
+          (e) => e && e.kind !== 'ref' && e.from === node.id && e.state !== 'same',
+        );
         for (const snap of ['current', 'old']) {
           const spans = snap === 'current' ? curSpans : oldSpans;
           if (spans.length === 0) continue;
           for (const e of modEdges) {
             const sites = Array.isArray(e[snap]) ? e[snap] : [];
-            for (const stSite of sites) {
+            for (let siteIdx = 0; siteIdx < sites.length; siteIdx++) {
+              const stSite = sites[siteIdx];
               const sLine = Number.isSafeInteger(stSite?.line) && stSite.line > 0 ? stSite.line : 0;
               const sEnd = Number.isSafeInteger(stSite?.endLine) && stSite.endLine >= sLine ? stSite.endLine : sLine;
               if (!sLine) continue;
               const hitSpan = spans.find((sp) => intersectSpanPair([sLine, sEnd], [sp.line, sp.endLine]));
               if (
                 hitSpan &&
-                hasPermittedEdgeCallSite(
+                isEdgeCallSitePermitted(
                   model,
                   snap,
-                  { ...e, [snap]: [stSite] },
+                  e,
+                  stSite,
+                  siteIdx,
                   permittedNodesById.get(node.id),
                   scopeCtx,
                 )
@@ -1076,36 +1083,42 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
   };
 
   // Helper to resolve an AST unit strictly by exact ID or matching span inside the SAME snapshot side.
-  // Never falls back to candidates[0] when line is outside all units or when target is ambiguous.
+  // Never falls back to candidates[0] and never assigns when the requested side is missing or revoked.
+  const isUnitPermittedOnSnap = (u, snap) => {
+    const meta = permittedNodesById.get(u?.id);
+    if (!meta) return false;
+    return snap === 'current' ? meta.curOk : meta.oldOk;
+  };
+  const unitMatchesLineOnSnap = (u, snap, line) => {
+    const meta = permittedNodesById.get(u?.id);
+    if (!meta || !(snap === 'current' ? meta.curOk : meta.oldOk)) return false;
+    if (meta.node?.kind === 'module') {
+      const spans = snap === 'current' ? meta.curSpans : meta.oldSpans;
+      if (Array.isArray(spans) && spans.length > 0) {
+        return spans.some((sp) => line >= sp.line && line <= sp.endLine);
+      }
+      return false;
+    }
+    const ext = snap === 'current' ? meta.curExt : meta.oldExt;
+    if (ext) return line >= ext.line && line <= ext.endLine;
+    const sideObj = meta.node?.[snap];
+    return Boolean(Number.isSafeInteger(sideObj?.line) && sideObj.line > 0 && sideObj.line === line);
+  };
   const findAstUnitForLocation = (path, line, symbolOrNodeId, side = 'current') => {
     const snap = side === 'old' ? 'old' : 'current';
     const norm = normalizeRelativePath(path || '');
     if (symbolOrNodeId && astUnitsById.has(symbolOrNodeId)) {
       const exactUnit = astUnitsById.get(symbolOrNodeId);
       if (norm && exactUnit.path !== norm) return null;
+      if (!isUnitPermittedOnSnap(exactUnit, snap)) return null;
+      if (line > 0 && !unitMatchesLineOnSnap(exactUnit, snap, line)) return null;
       return exactUnit;
     }
     if (!norm) return null;
     const candidates = astUnits.filter((u) => u.path === norm);
     if (candidates.length === 0) return null;
     if (line > 0) {
-      const exactMatches = candidates.filter((u) => {
-        const meta = permittedNodesById.get(u.id);
-        if (!meta) return false;
-        const sideOk = snap === 'current' ? meta.curOk : meta.oldOk;
-        if (!sideOk) return false;
-        if (meta.node?.kind === 'module') {
-          const spans = snap === 'current' ? meta.curSpans : meta.oldSpans;
-          if (Array.isArray(spans) && spans.length > 0) {
-            return spans.some((sp) => line >= sp.line && line <= sp.endLine);
-          }
-          return false;
-        }
-        const ext = snap === 'current' ? meta.curExt : meta.oldExt;
-        if (ext) return line >= ext.line && line <= ext.endLine;
-        const sideObj = meta.node?.[snap];
-        return Boolean(Number.isSafeInteger(sideObj?.line) && sideObj.line > 0 && sideObj.line === line);
-      });
+      const exactMatches = candidates.filter((u) => unitMatchesLineOnSnap(u, snap, line));
       if (exactMatches.length === 1) return exactMatches[0];
       if (exactMatches.length > 1 && symbolOrNodeId) {
         const narrowed = exactMatches.filter((u) => u.id === symbolOrNodeId || u.symbol === symbolOrNodeId);
@@ -1114,7 +1127,9 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       return null;
     }
     if (symbolOrNodeId) {
-      const byName = candidates.filter((u) => u.symbol === symbolOrNodeId);
+      const byName = candidates.filter(
+        (u) => u.symbol === symbolOrNodeId && isUnitPermittedOnSnap(u, snap),
+      );
       return byName.length === 1 ? byName[0] : null;
     }
     return null;

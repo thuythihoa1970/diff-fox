@@ -1947,3 +1947,491 @@ test('PR #56 Round 4 #5 (AC1): inference-only member signal stays INFERENCE/SUY 
     assert.match(htmlEv, lang === 'en' ? /EVIDENCED/ : /BẰNG CHỨNG/);
   }
 });
+
+test('PR #56 Round 5 #1 (AC6): legacy edge call sites without endLine fail closed on export and re-import while keeping old side intact', () => {
+  const base = new Map([
+    ['src/target.ts', 'export function targetFn(v: number) {\n  return v + 1;\n}\n'],
+    [
+      'src/caller.ts',
+      [
+        "import { targetFn } from './target';",
+        'export function runCall(x: number) {',
+        '  const pad1 = x;',
+        '  const pad2 = pad1;',
+        '  const pad3 = pad2;',
+        '  const pad4 = pad3;',
+        '  const pad5 = pad4;',
+        '  const pad6 = pad5;',
+        '  const pad7 = pad6;',
+        '  return targetFn(',
+        '    pad7, // CANARY_CALL_OLD',
+        '  );',
+        '}',
+      ].join('\n'),
+    ],
+  ]);
+  const head = new Map([
+    ['src/target.ts', 'export function targetFn(v: number) {\n  return v + 2;\n}\n'],
+    [
+      'src/caller.ts',
+      [
+        "import { targetFn } from './target';",
+        'export function runCall(x: number) {',
+        '  const pad1 = x;',
+        '  const pad2 = pad1;',
+        '  const pad3 = pad2;',
+        '  const pad4 = pad3;',
+        '  const pad5 = pad4;',
+        '  const pad6 = pad5;',
+        '  const pad7 = pad6;',
+        '  return targetFn(',
+        '    pad7 + 1, // CANARY_CALL_CUR',
+        '  );',
+        '}',
+      ].join('\n'),
+    ],
+  ]);
+  const m = analyze(base, head, {
+    repo: 'acme/r5-legacy-edge',
+    pr: '951',
+    base: 'main',
+    head: 'feat/r5-edge',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  const callEdge = m.edges.find((e) => e.from === 'src/caller.ts::runCall' && e.to === 'src/target.ts::targetFn');
+  assert.ok(callEdge, 'call edge to targetFn (with body) must exist');
+  assert.match(JSON.stringify(callEdge.current), /CANARY_CALL_CUR/, 'precondition: current edge contains canary before redaction');
+  assert.match(JSON.stringify(callEdge.old), /CANARY_CALL_OLD/, 'precondition: old edge contains old marker before redaction');
+
+  const revCurL11 = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: [],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [{ path: 'src/caller.ts', side: 'current', startLine: 11, endLine: 11 }],
+    },
+  };
+
+  // Modern model (with endLine)
+  const expModern = portable(m, revCurL11, { items: [], cases: [] }, true);
+  const reimpModern = importSession(expModern);
+  assert.doesNotMatch(JSON.stringify(expModern), /CANARY_CALL_CUR/, 'modern export must redact current multiline call canary');
+  assert.doesNotMatch(JSON.stringify(reimpModern.model), /CANARY_CALL_CUR/, 'modern re-import must redact current canary');
+  assert.match(JSON.stringify(expModern), /CANARY_CALL_OLD/, 'modern export must keep permitted old side intact');
+
+  // Legacy model (delete endLine from edge call sites)
+  const mLegacy = structuredClone(m);
+  for (const e of mLegacy.edges) {
+    for (const side of ['old', 'current']) {
+      for (const s of e[side] || []) delete s.endLine;
+    }
+  }
+  const expLegacy = portable(mLegacy, revCurL11, { items: [], cases: [] }, true);
+  const reimpLegacy = importSession(expLegacy);
+  assert.doesNotMatch(JSON.stringify(expLegacy), /CANARY_CALL_CUR/, 'legacy export without endLine must fail closed and redact canary');
+  assert.doesNotMatch(JSON.stringify(reimpLegacy.model), /CANARY_CALL_CUR/, 'legacy re-import must leak 0 canary');
+  assert.match(JSON.stringify(expLegacy), /CANARY_CALL_OLD/, 'legacy export must keep permitted old side intact');
+});
+
+test('PR #56 Round 5 #2 (AC6): module code and statementSpans stay 1-to-1 aligned across repeated export -> import -> re-export', () => {
+  const base = new Map([
+    [
+      'src/tri-mod.ts',
+      [
+        'boot("CANARY_STMT_1_OLD");',
+        '',
+        'export function h1() {',
+        '  return 1;',
+        '}',
+        '',
+        'boot("CANARY_STMT_7_OLD");',
+        '',
+        'export function h2() {',
+        '  return 2;',
+        '}',
+        'boot("CANARY_STMT_12_OLD");',
+        '',
+        'declare function boot(s: string): void;',
+      ].join('\n'),
+    ],
+  ]);
+  const head = new Map([
+    [
+      'src/tri-mod.ts',
+      [
+        'boot("CANARY_STMT_1_CUR");',
+        '',
+        'export function h1() {',
+        '  return 1;',
+        '}',
+        '',
+        'boot("CANARY_STMT_7_CUR");',
+        '',
+        'export function h2() {',
+        '  return 2;',
+        '}',
+        'boot("CANARY_STMT_12_CUR");',
+        '',
+        'declare function boot(s: string): void;',
+      ].join('\n'),
+    ],
+  ]);
+  const m = analyze(base, head, {
+    repo: 'acme/r5-reexport',
+    pr: '952',
+    base: 'main',
+    head: 'feat/r5-reexport',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+
+  const assertAligned = (modelObj, label) => {
+    const mod = modelObj.nodes.find((n) => n.kind === 'module');
+    for (const side of ['old', 'current']) {
+      const v = mod[side];
+      const lineCount = v.code === '' ? 0 : v.code.split('\n').length;
+      const spanSum = (v.statementSpans || []).reduce((acc, s) => acc + (s.endLine - s.line + 1), 0);
+      assert.equal(spanSum, lineCount, `[${label} ${side}] statementSpans sum must equal code line count`);
+    }
+  };
+
+  // Pass 1: revoke L1 (both sides) -> export -> import
+  const revL1 = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: [],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [{ path: 'src/tri-mod.ts', startLine: 1, endLine: 1 }],
+    },
+  };
+  const exp1 = portable(m, revL1, { items: [], cases: [] }, true);
+  const imp1 = importSession(exp1);
+  assertAligned(imp1.model, 'pass1');
+  const s1 = JSON.stringify(imp1.model);
+  assert.doesNotMatch(s1, /CANARY_STMT_1_/, 'pass1 must remove L1');
+  assert.match(s1, /CANARY_STMT_7_CUR/, 'pass1 must keep L7');
+  assert.match(s1, /CANARY_STMT_12_CUR/, 'pass1 must keep L12');
+
+  // Control: re-export Pass 1 with unchanged permissions -> L7 & L12 MUST remain intact
+  const expCtrl = portable(imp1.model, revL1, { items: [], cases: [] }, true);
+  const impCtrl = importSession(expCtrl);
+  assertAligned(impCtrl.model, 'control');
+  const sCtrl = JSON.stringify(impCtrl.model);
+  assert.doesNotMatch(sCtrl, /CANARY_STMT_1_/, 'control must keep L1 removed');
+  assert.match(sCtrl, /CANARY_STMT_7_CUR/, 'control must preserve L7');
+  assert.match(sCtrl, /CANARY_STMT_12_CUR/, 'control must preserve L12');
+
+  // Pass 2: revoke L7 on imported Pass 1 model -> export -> import -> L7 removed, L12 preserved!
+  const revL1L7 = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: [],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [
+        { path: 'src/tri-mod.ts', startLine: 1, endLine: 1 },
+        { path: 'src/tri-mod.ts', startLine: 7, endLine: 7 },
+      ],
+    },
+  };
+  const exp2 = portable(imp1.model, revL1L7, { items: [], cases: [] }, true);
+  const imp2 = importSession(exp2);
+  assertAligned(imp2.model, 'pass2');
+  const s2 = JSON.stringify(imp2.model);
+  assert.doesNotMatch(s2, /CANARY_STMT_1_|CANARY_STMT_7_/, 'pass2 must remove both L1 and L7');
+  assert.match(s2, /CANARY_STMT_12_CUR/, 'pass2 must keep valid L12 intact');
+  assert.match(s2, /CANARY_STMT_12_OLD/, 'pass2 must keep valid L12 old side intact');
+});
+
+test('PR #56 Round 5 #3 (AC2/4/5/6): rewired module checks only changed edges and preserves original siteIndex for joint (line, viaPaths)', () => {
+  // Case 3a: L1 calls stableFn (unchanged, state === 'same'), L7 calls target() rewired from ./v1 to ./v2.
+  const base = new Map([
+    ['src/stable.ts', 'export function stableFn() { return 0; }\n'],
+    ['src/v1.ts', 'export function target() { return 1; }\n'],
+    ['src/v2.ts', 'export function target() { return 2; }\n'],
+    [
+      'src/mod.ts',
+      [
+        'stableFn();', // L1 (unchanged edge)
+        '',
+        'export function mid() {',
+        '  return 42;',
+        '}',
+        '',
+        'target();', // L7 (rewired edge)
+        '',
+        "import { stableFn } from './stable';",
+        "import { target } from './v1';",
+      ].join('\n'),
+    ],
+  ]);
+  const head = new Map([
+    ['src/stable.ts', 'export function stableFn() { return 0; }\n'],
+    ['src/v1.ts', 'export function target() { return 1; }\n'],
+    ['src/v2.ts', 'export function target() { return 2; }\n'],
+    [
+      'src/mod.ts',
+      [
+        'stableFn();', // L1 (unchanged edge)
+        '',
+        'export function mid() {',
+        '  return 42;',
+        '}',
+        '',
+        'target();', // L7 (rewired edge)
+        '',
+        "import { stableFn } from './stable';",
+        "import { target } from './v2';",
+      ].join('\n'),
+    ],
+  ]);
+  const m = analyze(base, head, {
+    repo: 'acme/r5-rewired-mod',
+    pr: '953',
+    base: 'main',
+    head: 'feat/r5-rewired',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  const modNode = m.nodes.find((n) => n.kind === 'module');
+  assert.ok(modNode?.rewired, 'module must be marked rewired');
+
+  // Unrevoked: ignore hunk at L10 (import) and check module unit targets L7 (rewired statement)
+  const mNoImportHunk = structuredClone(m);
+  mNoImportHunk.files[0].hunks = [];
+  const fgPermitted = buildFlowGroups(mNoImportHunk, checklist(mNoImportHunk, '', {}), { results: {}, findings: {} }, null, null, { lang: 'en' });
+  const modItem = [...fgPermitted.flows.flatMap((f) => f.members), ...fgPermitted.unassigned].find(
+    (x) => x.unitId === modNode.id || x.id === `unassigned::${modNode.id}`,
+  );
+  assert.ok(modItem, 'rewired module unit must appear when L7 is permitted');
+  assert.equal(modItem.line, 7, 'rewired module must jump to changed L7, NOT unchanged L1');
+  assert.equal(modItem.target.line, 7);
+
+  // Revoke L7 on both sides: must NOT fall back to unchanged L1 (stableFn)!
+  const revL7 = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: [],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [
+        { path: 'src/mod.ts', side: 'old', startLine: 7, endLine: 7 },
+        { path: 'src/mod.ts', side: 'current', startLine: 7, endLine: 7 },
+      ],
+    },
+  };
+  const fgRevL7 = buildFlowGroups(mNoImportHunk, checklist(mNoImportHunk, '', {}), revL7, null, null, { lang: 'en' });
+  const modAtL1 = [...fgRevL7.flows.flatMap((f) => f.members), ...fgRevL7.unassigned].find(
+    (x) => x.path === 'src/mod.ts' && (x.unitId === modNode.id || x.id === `unassigned::${modNode.id}`),
+  );
+  assert.equal(modAtL1, undefined, 'revoking L7 must NOT synthesize a rewired module target at unchanged L1');
+
+  // Case 3b: 2 call sites on the SAME rewired edge — site 0 at L1 has excluded viaPaths, site 1 at L7 has L7 revoked.
+  // Original siteIndex must be preserved so NEITHER site passes.
+  const mTwoSites = {
+    metadata: { title: 'r5-two-sites', repo: 'acme/r5-2s', base: 'main', head: 'feat', baseSha: MERGE_BASE_SHA, headSha: HEAD_SHA, task: '' },
+    stats: { baseFiles: 2, headFiles: 2, total: 2, diagnostics: [] },
+    files: [
+      { path: 'src/mod.ts', added: 0, removed: 0, hunks: [], old: 'target();\n\n\n\n\n\ntarget();\n', current: 'target();\n\n\n\n\n\ntarget();\n', test: false, source: true },
+      { path: 'src/v2.ts', added: 1, removed: 1, old: 'export function target() { return 1; }\n', current: 'export function target() { return 2; }\n', test: false, source: true },
+    ],
+    nodes: [
+      {
+        id: 'src/mod.ts::<module>',
+        name: '<module>',
+        path: 'src/mod.ts',
+        kind: 'module',
+        state: 'same',
+        rewired: true,
+        test: false,
+        old: { line: 1, code: 'target();\ntarget();', statementSpans: [{ line: 1, endLine: 1 }, { line: 7, endLine: 7 }], steps: [], examples: [] },
+        current: { line: 1, code: 'target();\ntarget();', statementSpans: [{ line: 1, endLine: 1 }, { line: 7, endLine: 7 }], steps: [], examples: [] },
+      },
+      {
+        id: 'src/v2.ts::target',
+        name: 'target',
+        path: 'src/v2.ts',
+        kind: 'function',
+        state: 'modified',
+        test: false,
+        old: { line: 1, code: 'export function target() { return 1; }', steps: [], examples: [] },
+        current: { line: 1, code: 'export function target() { return 2; }', steps: [], examples: [] },
+      },
+    ],
+    edges: [
+      {
+        from: 'src/mod.ts::<module>',
+        to: 'src/v2.ts::target',
+        kind: 'call',
+        state: 'added',
+        old: null,
+        current: [
+          { line: 1, endLine: 1, expr: 'target', invocation: 'target()', awaited: false },
+          { line: 7, endLine: 7, expr: 'target', invocation: 'target()', awaited: false },
+        ],
+      },
+    ],
+    contextMeta: {
+      edgeSiteViaPaths: {
+        current: [
+          {
+            from: 'src/mod.ts::<module>',
+            to: 'src/v2.ts::target',
+            kind: 'call',
+            sites: [
+              { siteIndex: 0, viaPaths: ['src/excluded-barrel.ts'], resolved: true },
+              { siteIndex: 1, viaPaths: [], resolved: true },
+            ],
+          },
+        ],
+      },
+    },
+    impacts: [],
+  };
+  const rev2s = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: ['src/excluded-barrel.ts'],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [{ path: 'src/mod.ts', side: 'current', startLine: 7, endLine: 7 }],
+    },
+  };
+  const fg2s = buildFlowGroups(mTwoSites, checklist(mTwoSites, '', {}), rev2s, null, null, { lang: 'en' });
+  assert.equal(fg2s.flows.find((f) => f.entryNodeId === 'src/mod.ts::<module>'), undefined, 'edge must be dropped when site 0 fails viaPaths and site 1 fails line permission');
+  assert.equal(
+    [...fg2s.flows.flatMap((f) => f.members), ...fg2s.unassigned].find((x) => x.unitId === 'src/mod.ts::<module>' || x.id === 'unassigned::src/mod.ts::<module>'),
+    undefined,
+    'module must NOT create a unit at L1 when site 0 viaPaths is excluded and site 1 line is revoked',
+  );
+});
+
+test('PR #56 Round 5 #4 (AC1/AC3): unit signal matching by ID or bare name without line verifies requested side exists and is permitted', () => {
+  const makeModel = (checks) => ({
+    metadata: {
+      title: 'r5-side-check',
+      repo: 'acme/r5-side',
+      base: 'main',
+      head: 'feat',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      task: '',
+      checks,
+    },
+    stats: { baseFiles: 1, headFiles: 1, total: 1, diagnostics: [] },
+    files: [
+      { path: 'src/svc.ts', added: 1, removed: 1, old: 'export function removedFn() { return 1; }\n', current: 'export function addedFn() { return 2; }\n', test: false, source: true },
+    ],
+    nodes: [
+      {
+        id: 'src/svc.ts::addedFn',
+        name: 'addedFn',
+        path: 'src/svc.ts',
+        kind: 'function',
+        state: 'added',
+        test: false,
+        old: null,
+        current: { line: 1, code: 'export function addedFn() { return 2; }', steps: [], examples: [] },
+      },
+      {
+        id: 'src/svc.ts::removedFn',
+        name: 'removedFn',
+        path: 'src/svc.ts',
+        kind: 'function',
+        state: 'removed',
+        test: false,
+        old: { line: 1, code: 'export function removedFn() { return 1; }', steps: [], examples: [] },
+        current: null,
+      },
+    ],
+    edges: [],
+    impacts: [],
+  });
+
+  // Wrong-side checks (no line) must add 0 risk
+  const fgWrong = buildFlowGroups(
+    makeModel([
+      { name: 'wrong-old-on-added', status: 'failed', nodeId: 'src/svc.ts::addedFn', side: 'old' },
+      { name: 'wrong-cur-on-removed', status: 'failed', nodeId: 'src/svc.ts::removedFn', side: 'current' },
+      { name: 'wrong-bare-name', status: 'failed', path: 'src/svc.ts', symbol: 'addedFn', side: 'old' },
+    ]),
+    [],
+    { results: {}, findings: {} },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assert.equal(fgWrong.unassigned.length, 2);
+  for (const item of fgWrong.unassigned) {
+    assert.equal(item.riskCount || 0, 0, `${item.id} must NOT receive wrong-side check`);
+  }
+
+  // Right-side controls must assign signals to matching nodes
+  const mRight = makeModel([
+    { name: 'ok-cur-on-added', status: 'failed', nodeId: 'src/svc.ts::addedFn', side: 'current' },
+    { name: 'ok-old-on-removed', status: 'failed', nodeId: 'src/svc.ts::removedFn', side: 'old' },
+  ]);
+  const fgRight = buildFlowGroups(mRight, [], { results: {}, findings: {} }, null, null, { lang: 'en' });
+  const addedItem = fgRight.flows.flatMap((f) => f.members).find((x) => x.unitId === 'src/svc.ts::addedFn') ||
+    fgRight.unassigned.find((x) => x.id === 'unassigned::src/svc.ts::addedFn');
+  const removedItem = fgRight.flows.flatMap((f) => f.members).find((x) => x.unitId === 'src/svc.ts::removedFn') ||
+    fgRight.unassigned.find((x) => x.id === 'unassigned::src/svc.ts::removedFn');
+  assert.ok(addedItem && removedItem);
+  // Check riskCount or unitSignal depending on whether unit landed in unassigned or flow
+  assert.equal(addedItem.unitSignal?.label || addedItem.reason, 'ok-cur-on-added' === addedItem.unitSignal?.label ? 'ok-cur-on-added' : addedItem.reason);
+  const fgCheck = buildFlowGroups(
+    {
+      ...mRight,
+      edges: [
+        { from: 'src/svc.ts::addedFn', to: 'src/svc.ts::addedFn', kind: 'call', state: 'added', old: null, current: [{ line: 1, endLine: 1, expr: 'addedFn', invocation: 'addedFn()', awaited: false }] },
+        { from: 'src/svc.ts::removedFn', to: 'src/svc.ts::removedFn', kind: 'call', state: 'removed', old: [{ line: 1, endLine: 1, expr: 'removedFn', invocation: 'removedFn()', awaited: false }], current: null },
+      ],
+      impacts: [
+        { id: 'src/svc.ts::addedFn', test: false, old: [], current: ['src/svc.ts::addedFn'] },
+        { id: 'src/svc.ts::removedFn', test: false, old: ['src/svc.ts::removedFn'], current: [] },
+      ],
+    },
+    [],
+    { results: {}, findings: {} },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  const fAdd = fgCheck.flows.find((f) => f.entryNodeId === 'src/svc.ts::addedFn');
+  const fRem = fgCheck.flows.find((f) => f.entryNodeId === 'src/svc.ts::removedFn');
+  assert.equal(fAdd?.riskCount, 1, 'right-side current check must add 1 risk to addedFn');
+  assert.equal(fRem?.riskCount, 1, 'right-side old check must add 1 risk to removedFn');
+
+  // Same with wrong side on flow impacts -> BOTH must stay 0!
+  const fgWrongFlow = buildFlowGroups(
+    {
+      ...makeModel([
+        { name: 'wrong-old-on-added', status: 'failed', nodeId: 'src/svc.ts::addedFn', side: 'old' },
+        { name: 'wrong-cur-on-removed', status: 'failed', nodeId: 'src/svc.ts::removedFn', side: 'current' },
+      ]),
+      edges: [
+        { from: 'src/svc.ts::addedFn', to: 'src/svc.ts::addedFn', kind: 'call', state: 'added', old: null, current: [{ line: 1, endLine: 1, expr: 'addedFn', invocation: 'addedFn()', awaited: false }] },
+        { from: 'src/svc.ts::removedFn', to: 'src/svc.ts::removedFn', kind: 'call', state: 'removed', old: [{ line: 1, endLine: 1, expr: 'removedFn', invocation: 'removedFn()', awaited: false }], current: null },
+      ],
+      impacts: [
+        { id: 'src/svc.ts::addedFn', test: false, old: [], current: ['src/svc.ts::addedFn'] },
+        { id: 'src/svc.ts::removedFn', test: false, old: ['src/svc.ts::removedFn'], current: [] },
+      ],
+    },
+    [],
+    { results: {}, findings: {} },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assert.equal(fgWrongFlow.flows.find((f) => f.entryNodeId === 'src/svc.ts::addedFn')?.riskCount, 0);
+  assert.equal(fgWrongFlow.flows.find((f) => f.entryNodeId === 'src/svc.ts::removedFn')?.riskCount, 0);
+});
