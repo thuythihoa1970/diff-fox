@@ -35,6 +35,13 @@ const EPISTEMIC_RANK = Object.freeze({
 
 const CONFIG_EXT_RE = /\.(?:json|ya?ml|toml|ini|conf|env|cfg|xml|properties)$/i;
 const BINARY_EXT_RE = /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|pdf|zip|gz|tar|wasm|bin|exe|dll|so|dylib|woff2?|ttf|eot|otf|mp[34]|mov|avi|sqlite3?|db)$/i;
+const REDACTED_PATH_TOKEN_RE = /^redacted:path:[a-f0-9]{16}$/i;
+const REDACTED_NODE_TOKEN_RE = /^redacted:node:[a-f0-9]{16}$/i;
+
+function isRedactedToken(val) {
+  if (typeof val !== 'string' || !val) return false;
+  return val === '[REDACTED]' || REDACTED_PATH_TOKEN_RE.test(val) || REDACTED_NODE_TOKEN_RE.test(val);
+}
 
 function compareStr(a, b) {
   const x = String(a ?? '');
@@ -606,16 +613,34 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
 
   // --- 1. Permitted nodes & changed AST units (fail-closed per side) ---
   const permittedNodesById = new Map();
+  const allModelNodeByName = new Map();
   const astUnitsById = new Map();
   const astUnits = [];
   const coveredByPathCurrent = new Map();
   const coveredByPathOld = new Map();
+  let hasRedactedOrExcludedNodes = Boolean(
+    (Array.isArray(scopeCtx.revokedScope?.excludedPaths) && scopeCtx.revokedScope.excludedPaths.length > 0) ||
+      (Array.isArray(scopeCtx.revokedScope?.revokedPaths) && scopeCtx.revokedScope.revokedPaths.length > 0) ||
+      (Array.isArray(model?.session?.redactions) &&
+        model.session.redactions.some((r) => r && (r.kind === 'node' || r.kind === 'file' || r.kind === 'scope'))),
+  );
 
   for (const node of model?.nodes || []) {
     if (!node || typeof node !== 'object' || !node.id) continue;
+    if (node.name && node.name !== '[REDACTED]') {
+      if (!allModelNodeByName.has(node.name)) allModelNodeByName.set(node.name, []);
+      allModelNodeByName.get(node.name).push(node);
+    }
     const path = normalizeRelativePath(node.path || '');
+    if (isRedactedToken(node.id) || isRedactedToken(node.path) || isRedactedToken(path) || node.name === '[REDACTED]') {
+      hasRedactedOrExcludedNodes = true;
+      continue;
+    }
     if (!path || ignored(path) || scopeCtx.contentsRevoked) continue;
-    if (isPathInRevokedScope(path, scopeCtx.revokedScope)) continue;
+    if (isPathInRevokedScope(path, scopeCtx.revokedScope)) {
+      hasRedactedOrExcludedNodes = true;
+      continue;
+    }
 
     const curCheck = node.current
       ? isAstNodeSpanPermitted(node, 'current', scopeCtx)
@@ -623,7 +648,10 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     const oldCheck = node.old
       ? isAstNodeSpanPermitted(node, 'old', scopeCtx)
       : { ok: false, ext: null, statementSpans: null };
-    if (!curCheck.ok && !oldCheck.ok) continue;
+    if (!curCheck.ok && !oldCheck.ok) {
+      hasRedactedOrExcludedNodes = true;
+      continue;
+    }
 
     permittedNodesById.set(node.id, {
       node,
@@ -872,7 +900,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     const file = fileList[fileIndex];
     if (!file || typeof file !== 'object') continue;
     const path = normalizeRelativePath(file.path || '');
-    if (!path || ignored(path) || scopeCtx.contentsRevoked) continue;
+    if (!path || isRedactedToken(file.path) || isRedactedToken(path) || ignored(path) || scopeCtx.contentsRevoked) continue;
     if (isPathInRevokedScope(path, scopeCtx.revokedScope)) continue;
 
     const isBinOrTrunc = Boolean(
@@ -1062,7 +1090,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
   }
   for (const cand of coverageCandidates) {
     const path = normalizeRelativePath(cand.path || '');
-    if (!path || ignored(path) || scopeCtx.contentsRevoked) continue;
+    if (!path || isRedactedToken(cand.path) || isRedactedToken(path) || ignored(path) || scopeCtx.contentsRevoked) continue;
     if (isPathInRevokedScope(path, scopeCtx.revokedScope)) continue;
     if (seenTextFilePaths.has(path) || seenFileUnitPaths.has(path)) continue;
     seenFileUnitPaths.add(path);
@@ -1313,17 +1341,23 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
             if (failed) directEntryProofBySnap[cSide].add(c.symbol);
           }
         } else {
+          const allByName = allModelNodeByName.get(c.symbol) || [];
           const candidates = (permittedNodeByName.get(c.symbol) || []).filter((nid) =>
             isNodePermittedOnSnap(nid, cSide),
           );
           const normPath = normalizeRelativePath(c.path || '');
-          // Always verify path even when only a single name candidate exists (prevents renamed A leaking to B).
-          const narrowed = normPath
-            ? candidates.filter((nid) => permittedNodesById.get(nid)?.path === normPath)
-            : candidates;
-          if (narrowed.length === 1) {
-            addFlowSignal(flowSignalsByEntryId, narrowed[0], sig);
-            if (failed) directEntryProofBySnap[cSide].add(narrowed[0]);
+          if (normPath) {
+            // Verify path against ALL model nodes too so excluding A never narrows ambiguity onto B.
+            const allInPath = allByName.filter((n) => normalizeRelativePath(n.path || '') === normPath);
+            const narrowed = candidates.filter((nid) => permittedNodesById.get(nid)?.path === normPath);
+            if (allInPath.length === 1 && narrowed.length === 1) {
+              addFlowSignal(flowSignalsByEntryId, narrowed[0], sig);
+              if (failed) directEntryProofBySnap[cSide].add(narrowed[0]);
+            }
+          } else if (allByName.length <= 1 && !hasRedactedOrExcludedNodes && candidates.length === 1) {
+            // Never let revocation or redaction collapse a pathless bare-name check onto a sole survivor.
+            addFlowSignal(flowSignalsByEntryId, candidates[0], sig);
+            if (failed) directEntryProofBySnap[cSide].add(candidates[0]);
           }
         }
       }
@@ -1464,7 +1498,8 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
           resolvedEntryId = byReach.length === 1 ? byReach[0] : null;
           break;
         }
-        if (candidates.length === 1) {
+        const allByName = allModelNodeByName.get(candidateName) || [];
+        if (allByName.length <= 1 && !hasRedactedOrExcludedNodes && candidates.length === 1) {
           resolvedEntryId = candidates[0];
           break;
         }
@@ -1475,7 +1510,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
           resolvedEntryId = byRow[0];
           break;
         }
-        // Ambiguous (>1 match with no unique disambiguator): do NOT guess across flows.
+        // Ambiguous (>1 match or prior redaction/exclusion with no unique disambiguator): do NOT guess across flows.
         resolvedEntryId = null;
         break;
       }
@@ -1730,16 +1765,21 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
           queue.push({ id: nextId, hop: hop + 1 });
         }
       }
-      // Include removed old-side AST callees reachable on the 'old' snapshot (never stitched into 'current' chain).
-      if (snapshot === 'current' && Array.isArray(imp.old) && imp.old.length > 0) {
-        for (const oldId of imp.old) {
-          if (permittedNodesById.has(oldId) && permittedNodesById.get(oldId).oldOk) {
-            for (const nextId of adj.old.get(oldId) || []) {
-              const unit = astUnitsById.get(nextId);
-              if (unit && unit.state === 'removed' && !memberHopMap.has(nextId)) {
-                memberHopMap.set(nextId, effectiveChainIds.length);
-              }
+      // Include removed old-side AST callees strictly reachable from entryId over permitted old edges
+      // (never jump into mid-chain imp.old nodes when an upstream old edge such as A->C was revoked).
+      if (snapshot === 'current' && permittedNodesById.get(entryId)?.oldOk) {
+        const oldVisited = new Set([entryId]);
+        const oldQueue = [{ id: entryId, hop: 0 }];
+        for (let q = 0; q < oldQueue.length; q++) {
+          const { id, hop } = oldQueue[q];
+          for (const nextId of adj.old.get(id) || []) {
+            if (oldVisited.has(nextId)) continue;
+            oldVisited.add(nextId);
+            const unit = astUnitsById.get(nextId);
+            if (unit && unit.state === 'removed' && !memberHopMap.has(nextId)) {
+              memberHopMap.set(nextId, hop + 1);
             }
+            oldQueue.push({ id: nextId, hop: hop + 1 });
           }
         }
       }
@@ -1762,40 +1802,64 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     });
   }
 
-  // Source B: production AST changed entries not covered by model.impacts roots with in-degree 0 calling changed AST nodes.
+  // Source B: production AST changed entries not covered by model.impacts roots with in-degree 0
+  // reaching changed AST nodes (including transitively via unchanged intermediates like A->B->C).
   for (const unit of astUnits) {
     if (unit.test || usedImpactRoots.has(unit.id)) continue;
     const snap = unit.side === 'old' ? 'old' : 'current';
     if ((inDegreeProd[snap].get(unit.id) || 0) > 0) continue;
-    const callees = (adj[snap].get(unit.id) || []).filter((cid) => astUnitsById.has(cid));
-    const hasDirectProof =
-      directEntryProofBySnap[snap].has(unit.id) ||
-      (flowSignalsByEntryId.get(unit.id) || []).some((s) => !s.side || s.side === snap);
-    if (callees.length === 0 && !hasDirectProof) continue;
 
     const memberHopMap = new Map([[unit.id, 0]]);
+    const parent = new Map([[unit.id, null]]);
     const visited = new Set([unit.id]);
     const queue = [{ id: unit.id, hop: 0 }];
+    let firstChangedCallee = null;
     for (let q = 0; q < queue.length; q++) {
       const { id, hop } = queue[q];
       for (const nextId of adj[snap].get(id) || []) {
         if (visited.has(nextId)) continue;
         visited.add(nextId);
-        if (astUnitsById.has(nextId)) memberHopMap.set(nextId, hop + 1);
+        parent.set(nextId, id);
+        if (astUnitsById.has(nextId)) {
+          memberHopMap.set(nextId, hop + 1);
+          if (!firstChangedCallee) firstChangedCallee = nextId;
+        }
         queue.push({ id: nextId, hop: hop + 1 });
       }
     }
-    if (snap === 'current') {
-      for (const nextId of adj.old.get(unit.id) || []) {
-        const calUnit = astUnitsById.get(nextId);
-        if (calUnit && calUnit.state === 'removed' && !memberHopMap.has(nextId)) {
-          memberHopMap.set(nextId, 1);
+    let hasRemovedOldCallee = false;
+    if (snap === 'current' && permittedNodesById.get(unit.id)?.oldOk) {
+      const oldVisited = new Set([unit.id]);
+      const oldQueue = [{ id: unit.id, hop: 0 }];
+      for (let q = 0; q < oldQueue.length; q++) {
+        const { id, hop } = oldQueue[q];
+        for (const nextId of adj.old.get(id) || []) {
+          if (oldVisited.has(nextId)) continue;
+          oldVisited.add(nextId);
+          const calUnit = astUnitsById.get(nextId);
+          if (calUnit && calUnit.state === 'removed' && !memberHopMap.has(nextId)) {
+            memberHopMap.set(nextId, hop + 1);
+            hasRemovedOldCallee = true;
+          }
+          oldQueue.push({ id: nextId, hop: hop + 1 });
         }
       }
     }
+    const hasDirectProof =
+      directEntryProofBySnap[snap].has(unit.id) ||
+      (flowSignalsByEntryId.get(unit.id) || []).some((s) => !s.side || s.side === snap);
+    if (!firstChangedCallee && !hasRemovedOldCallee && !hasDirectProof) continue;
 
-    const firstCallee = callees[0];
-    const chainIds = firstCallee ? [unit.id, firstCallee] : [unit.id];
+    let chainIds = [unit.id];
+    if (firstChangedCallee) {
+      const revPath = [];
+      let cur = firstChangedCallee;
+      while (cur) {
+        revPath.push(cur);
+        cur = parent.get(cur) || null;
+      }
+      chainIds = revPath.reverse();
+    }
     rawFlowSpecs.push({
       explicitFlowId: null,
       snapshot: snap,

@@ -1576,8 +1576,10 @@ function sanitizeModelCore(
   redactions,
   { includeSpans = false, priorTokens = null, contextMeta = null } = {},
 ) {
-  // Capture original per-side line spans before nodes[] are mutated, for checks lacking explicit line numbers.
+  // Capture original per-side line spans before nodes[] are mutated, for checks lacking explicit line numbers or full node IDs.
   const origNodeSideSpans = new Map();
+  const origNodesByPathName = new Map();
+  const origNodesByName = new Map();
   if (includeSpans && Array.isArray(target.nodes)) {
     for (const node of target.nodes) {
       if (!node || typeof node.id !== 'string' || !node.id) continue;
@@ -1601,6 +1603,16 @@ function sanitizeModelCore(
         }
       }
       origNodeSideSpans.set(node.id, entry);
+      const normNodePath = normalizeRelativePath(node.path || '');
+      if (typeof node.name === 'string' && node.name && node.name !== '[REDACTED]') {
+        if (normNodePath) {
+          const pnKey = `${normNodePath}\0${node.name}`;
+          if (!origNodesByPathName.has(pnKey)) origNodesByPathName.set(pnKey, []);
+          origNodesByPathName.get(pnKey).push({ id: node.id, path: normNodePath, spans: entry });
+        }
+        if (!origNodesByName.has(node.name)) origNodesByName.set(node.name, []);
+        origNodesByName.get(node.name).push({ id: node.id, path: normNodePath, spans: entry });
+      }
     }
   }
   // 1. Redact revoked files and spans in files[]. Check excluded scope BEFORE recognizing prior tokens.
@@ -1994,29 +2006,56 @@ function sanitizeModelCore(
           ch.suggestion = '';
           redactions.push({ kind: 'check', ...(anonPath ? { path: anonPath } : {}), reason: 'revoked_scope' });
         } else {
-          const effectivePath =
+          const effectivePath = normalizeRelativePath(
             ch.path ||
-            inferPathFromNodeId(ch.entryNodeId) ||
-            inferPathFromNodeId(ch.nodeId) ||
-            inferPathFromNodeId(ch.symbol);
+              inferPathFromNodeId(ch.entryNodeId) ||
+              inferPathFromNodeId(ch.nodeId) ||
+              inferPathFromNodeId(ch.symbol) ||
+              '',
+          );
           const chSide =
             ch.side === 'old' || ch.snapshot === 'old'
               ? 'old'
               : ch.side === 'current' || ch.snapshot === 'current'
                 ? 'current'
                 : null;
+          const sidesToCheck = chSide ? [chSide] : ['old', 'current'];
           const checkNodeIds = [ch.entryNodeId, ch.nodeId, ch.symbol].filter(
             (id) => typeof id === 'string' && id.length > 0,
           );
+          const resolvedCandidates = [];
+          for (const nid of checkNodeIds) {
+            if (origNodeSideSpans.has(nid)) {
+              resolvedCandidates.push({
+                id: nid,
+                path: inferPathFromNodeId(nid) || effectivePath,
+                spans: origNodeSideSpans.get(nid),
+              });
+            } else if (effectivePath && origNodesByPathName.has(`${effectivePath}\0${nid}`)) {
+              for (const m of origNodesByPathName.get(`${effectivePath}\0${nid}`)) {
+                resolvedCandidates.push(m);
+              }
+            } else if (!effectivePath && origNodesByName.has(nid)) {
+              for (const m of origNodesByName.get(nid)) {
+                resolvedCandidates.push(m);
+              }
+            } else {
+              resolvedCandidates.push({
+                id: effectivePath && !nid.includes('::') ? `${effectivePath}::${nid}` : nid,
+                path: effectivePath || inferPathFromNodeId(nid),
+                spans: null,
+              });
+            }
+          }
           let spanRevoked = false;
           if (Number.isSafeInteger(ch.line) && ch.line > 0) {
             if (effectivePath && isSpanInRevokedScope({ path: effectivePath, side: chSide, line: ch.line }, effectiveScope)) {
               spanRevoked = true;
             } else {
-              for (const nid of checkNodeIds) {
+              for (const cand of resolvedCandidates) {
                 if (
                   isSpanInRevokedScope(
-                    { path: effectivePath || inferPathFromNodeId(nid), nodeId: nid, side: chSide, line: ch.line },
+                    { path: cand.path || effectivePath, nodeId: cand.id, side: chSide, line: ch.line },
                     effectiveScope,
                   )
                 ) {
@@ -2025,20 +2064,18 @@ function sanitizeModelCore(
                 }
               }
             }
-          } else if (checkNodeIds.length > 0) {
-            const sidesToCheck = chSide ? [chSide] : ['old', 'current'];
-            for (const nid of checkNodeIds) {
-              const nidPath = effectivePath || inferPathFromNodeId(nid);
-              if (isSpanInRevokedScope({ path: nidPath, nodeId: nid, side: chSide }, effectiveScope)) {
+          } else {
+            for (const cand of resolvedCandidates) {
+              const candPath = cand.path || effectivePath;
+              if (isSpanInRevokedScope({ path: candPath, nodeId: cand.id, side: chSide }, effectiveScope)) {
                 spanRevoked = true;
                 break;
               }
-              const sideSpans = origNodeSideSpans.get(nid);
-              if (sideSpans) {
+              if (cand.spans) {
                 for (const sd of sidesToCheck) {
                   if (
-                    sideSpans[sd].some((sp) =>
-                      isSpanInRevokedScope({ path: nidPath, nodeId: nid, side: sd, span: sp }, effectiveScope),
+                    cand.spans[sd].some((sp) =>
+                      isSpanInRevokedScope({ path: candPath, nodeId: cand.id, side: sd, span: sp }, effectiveScope),
                     )
                   ) {
                     spanRevoked = true;
@@ -2047,6 +2084,22 @@ function sanitizeModelCore(
                 }
               }
               if (spanRevoked) break;
+            }
+            // Fail closed when the check lacks line/resolvable spans on a file+side that has revoked spans.
+            if (!spanRevoked && effectivePath) {
+              const hasFileSideRevSpan = effectiveScope.revokedSpans.some(
+                (rs) =>
+                  (!rs.path || rs.path === effectivePath) &&
+                  (!rs.side || !chSide || rs.side === chSide),
+              );
+              if (hasFileSideRevSpan) {
+                const provenSafe =
+                  resolvedCandidates.length > 0 &&
+                  resolvedCandidates.every(
+                    (c) => c.spans && sidesToCheck.some((sd) => c.spans[sd].length > 0),
+                  );
+                if (!provenSafe) spanRevoked = true;
+              }
             }
           }
           if (spanRevoked) {
