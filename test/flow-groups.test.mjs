@@ -3028,3 +3028,342 @@ test('PR #56 Round 7 #3 (AC1/AC3): revoking entry A/B never transfers flow-A flo
   assert.equal(fgCtrl.flows[0].signalEpistemic, 'evidenced');
   assert.equal(fgCtrl.flows[0].flowId === 'flow-A', false, 'C must NOT inherit flow-A id');
 });
+
+test('PR #56 Round 8 #1 (AC6): span-revoked current check without line is redacted across portable(), sanitizeReportForOutput(), and importSession() while keeping old side intact', () => {
+  const base = new Map([
+    ['src/svc.ts', 'export function targetFn(x: number) {\n  return x + 1;\n}\n'],
+  ]);
+  const head = new Map([
+    ['src/svc.ts', 'export function targetFn(x: number) {\n  return x + 2;\n}\n'],
+  ]);
+  const m = analyze(base, head, {
+    repo: 'acme/r8-check-span',
+    pr: '981',
+    base: 'main',
+    head: 'feat/r8-span',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  m.metadata.checks = [
+    {
+      name: 'cur-nodeid-no-line',
+      status: 'failed',
+      nodeId: 'src/svc.ts::targetFn',
+      side: 'current',
+      detail: 'CANARY_CUR_DETAIL_NODEID',
+      suggestion: 'CANARY_CUR_SUGG_NODEID',
+    },
+    {
+      name: 'cur-entry-no-line',
+      status: 'failed',
+      entryNodeId: 'src/svc.ts::targetFn',
+      side: 'current',
+      detail: 'CANARY_CUR_DETAIL_ENTRY',
+      suggestion: 'CANARY_CUR_SUGG_ENTRY',
+    },
+    {
+      name: 'old-nodeid-no-line',
+      status: 'failed',
+      nodeId: 'src/svc.ts::targetFn',
+      side: 'old',
+      detail: 'CANARY_OLD_DETAIL_KEEP',
+      suggestion: 'CANARY_OLD_SUGG_KEEP',
+    },
+  ];
+  const rev = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: [],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [
+        {
+          path: 'src/svc.ts',
+          nodeId: 'src/svc.ts::targetFn',
+          side: 'current',
+          startLine: 1,
+          endLine: 2,
+        },
+      ],
+    },
+  };
+
+  const assertChecks = (checks, label) => {
+    assert.equal(checks.length, 3, `[${label}] check count intact`);
+    for (const idx of [0, 1]) {
+      assert.equal(checks[idx].status, 'failed', `[${label}] check ${idx} keeps neutral failed status`);
+      assert.doesNotMatch(checks[idx].detail, /CANARY_CUR_/, `[${label}] check ${idx} detail redacted`);
+      assert.equal(checks[idx].suggestion, '', `[${label}] check ${idx} suggestion cleared`);
+    }
+    assert.equal(checks[2].status, 'failed', `[${label}] old check keeps status`);
+    assert.equal(checks[2].detail, 'CANARY_OLD_DETAIL_KEEP', `[${label}] permitted old detail intact`);
+    assert.equal(checks[2].suggestion, 'CANARY_OLD_SUGG_KEEP', `[${label}] permitted old suggestion intact`);
+  };
+
+  const exp = portable(m, rev, { items: [], cases: [] }, true);
+  assert.doesNotMatch(JSON.stringify(exp), /CANARY_CUR_/, 'portable() must leak 0 current canary');
+  assertChecks(exp.metadata.checks, 'portable');
+
+  const san = sanitizeReportForOutput(m, { revokedScope: rev.revokedScope });
+  assert.doesNotMatch(JSON.stringify(san), /CANARY_CUR_/, 'sanitizeReportForOutput() must leak 0 current canary');
+  assertChecks(san.metadata.checks, 'sanitizeReportForOutput');
+
+  const reimp = importSession(exp);
+  assert.doesNotMatch(JSON.stringify(reimp.model), /CANARY_CUR_/, 'importSession() must leak 0 current canary');
+  assertChecks(reimp.model.metadata.checks, 'importSession');
+});
+
+test('PR #56 Round 8 #2 (AC1/AC3): manual FAIL on impact row A never leaks blocker, risk, or EVIDENCED to sibling flow B via shared C', () => {
+  const base = new Map([
+    ['src/caller-a.ts', "import { sharedC } from './shared-c';\nexport function callerA(x: number) { return sharedC(x); }\n"],
+    ['src/caller-b.ts', "import { sharedC } from './shared-c';\nexport function callerB(x: number) { return sharedC(x); }\n"],
+    ['src/shared-c.ts', 'export function sharedC(x: number) { return x + 1; }\n'],
+  ]);
+  const head = new Map([
+    ['src/caller-a.ts', "import { sharedC } from './shared-c';\nexport function callerA(x: number) { return sharedC(x); }\n"],
+    ['src/caller-b.ts', "import { sharedC } from './shared-c';\nexport function callerB(x: number) { return sharedC(x); }\n"],
+    ['src/shared-c.ts', 'export function sharedC(x: number) { return x + 2; }\n'],
+  ]);
+  const m = analyze(base, head, {
+    repo: 'acme/r8-manual-impact-fail',
+    pr: '982',
+    base: 'main',
+    head: 'feat/r8-impact-fail',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  const rows = checklist(m, '', {});
+  const fgClean = buildFlowGroups(m, rows, { results: {}, findings: {} }, null, null, { lang: 'en' });
+  const cleanB = fgClean.flows.find((f) => f.entryNodeId === 'src/caller-b.ts::callerB');
+  assert.ok(cleanB);
+
+  const revFailA = {
+    results: { 'impact:src/caller-a.ts::callerA': { status: 'fail', note: 'manual fail A' } },
+    findings: {},
+  };
+
+  // Unrevoked: ONLY A gets P0 / blockerCount=1 / evidenced; B stays strictly unchanged vs baseline (0 blocker, not evidenced)
+  const fgAll = buildFlowGroups(m, rows, revFailA, null, null, { lang: 'en' });
+  assertCountInvariants(fgAll, 'r8-failA-all');
+  const flowA = fgAll.flows.find((f) => f.entryNodeId === 'src/caller-a.ts::callerA');
+  const flowB = fgAll.flows.find((f) => f.entryNodeId === 'src/caller-b.ts::callerB');
+  assert.ok(flowA && flowB);
+  assert.equal(flowA.priorityRank, 0);
+  assert.equal(flowA.blockerCount, 1);
+  assert.equal(flowA.signalEpistemic, 'evidenced');
+  assert.equal(flowB.blockerCount, 0, 'manual FAIL on impact A must NOT add blocker to B');
+  assert.equal(flowB.riskCount, cleanB.riskCount, 'manual FAIL on impact A must NOT add extra risk to B via shared C');
+  assert.equal(flowB.priorityRank, cleanB.priorityRank, 'B priority must stay unchanged when only A impact is marked FAIL');
+  assert.equal(flowB.signalEpistemic, cleanB.signalEpistemic, 'B signalEpistemic must stay unchanged when only A impact is marked FAIL');
+  assert.notEqual(flowB.signalEpistemic, 'evidenced', 'B must NOT receive EVIDENCED from A impact FAIL');
+
+  // Exclude A: B must STILL keep exact baseline signals (0 blocker, not evidenced)
+  const fgNoA = buildFlowGroups(
+    m,
+    rows,
+    { ...revFailA, revokedScope: { excludedPaths: ['src/caller-a.ts'] } },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assertCountInvariants(fgNoA, 'r8-failA-noA');
+  assert.equal(fgNoA.counts.flows, 1);
+  assert.equal(fgNoA.flows[0].entryNodeId, 'src/caller-b.ts::callerB');
+  assert.equal(fgNoA.flows[0].blockerCount, 0);
+  assert.equal(fgNoA.flows[0].riskCount, cleanB.riskCount);
+  assert.equal(fgNoA.flows[0].priorityRank, cleanB.priorityRank);
+  assert.equal(fgNoA.flows[0].signalEpistemic, cleanB.signalEpistemic);
+  assert.notEqual(fgNoA.flows[0].signalEpistemic, 'evidenced');
+});
+
+test('PR #56 Round 8 #3 (AC2): unchanged A and B fanning out to changed C and D include both branches regardless of input order and when one edge is revoked', () => {
+  const buildFanoutModel = (order) => {
+    const entries = {
+      a: [
+        'src/caller-a.ts',
+        "import { fnC } from './c';\nimport { fnD } from './d';\nexport function callerA(x: number) {\n  return fnC(x) + fnD(x);\n}\n",
+      ],
+      b: [
+        'src/caller-b.ts',
+        "import { fnC } from './c';\nimport { fnD } from './d';\nexport function callerB(x: number) {\n  return fnC(x) + fnD(x);\n}\n",
+      ],
+      c: ['src/c.ts', 'export function fnC(x: number) { return x + 1; }\n'],
+      d: ['src/d.ts', 'export function fnD(x: number) { return x + 10; }\n'],
+    };
+    const base = new Map(order.map((k) => entries[k]));
+    const head = new Map(
+      order.map((k) => {
+        if (k === 'c') return ['src/c.ts', 'export function fnC(x: number) { return x + 2; }\n'];
+        if (k === 'd') return ['src/d.ts', 'export function fnD(x: number) { return x + 20; }\n'];
+        return entries[k];
+      }),
+    );
+    return analyze(base, head, {
+      repo: 'acme/r8-fanout',
+      pr: '983',
+      base: 'main',
+      head: 'feat/r8-fanout',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+    });
+  };
+
+  for (const [label, order] of [
+    ['C-then-D', ['a', 'b', 'c', 'd']],
+    ['D-then-C', ['a', 'b', 'd', 'c']],
+  ]) {
+    const m = buildFanoutModel(order);
+    const rows = checklist(m, '', {});
+    const fg = buildFlowGroups(m, rows, { results: {}, findings: {} }, null, null, { lang: 'en' });
+    assertCountInvariants(fg, `r8-fanout-${label}`);
+    assert.equal(fg.counts.flows, 2, `[${label}] both A and B flows present`);
+    assert.equal(fg.counts.unique, 2, `[${label}] Unique=2`);
+    assert.equal(fg.counts.shared, 2, `[${label}] Shared=2`);
+    assert.equal(fg.counts.assignedUnique, 2, `[${label}] Assigned=2`);
+    assert.equal(fg.counts.unassigned, 0, `[${label}] Unassigned=0`);
+    const flowA = fg.flows.find((f) => f.entryNodeId === 'src/caller-a.ts::callerA');
+    const flowB = fg.flows.find((f) => f.entryNodeId === 'src/caller-b.ts::callerB');
+    const idsOf = (fl) => fl.members.map((mem) => mem.unitId).sort();
+    assert.deepEqual(idsOf(flowA), ['src/c.ts::fnC', 'src/d.ts::fnD'], `[${label}] Flow A has C and D`);
+    assert.deepEqual(idsOf(flowB), ['src/c.ts::fnC', 'src/d.ts::fnD'], `[${label}] Flow B has C and D`);
+
+    // Revoke ONLY edge A -> C via excluded barrel in edgeSiteViaPaths (keeping node A and edge A -> D permitted).
+    // Even though impacts[0] holds the single representative path [A, C], Flow A must drop C and still keep branch D!
+    const mEdgeRev = structuredClone(m);
+    const viaSiteAC = {
+      from: 'src/caller-a.ts::callerA',
+      to: 'src/c.ts::fnC',
+      kind: 'call',
+      sites: [{ siteIndex: 0, viaPaths: ['src/excluded-barrel-ac.ts'], resolved: true }],
+    };
+    mEdgeRev.contextMeta = {
+      ...(mEdgeRev.contextMeta || {}),
+      edgeSiteViaPaths: {
+        current: [viaSiteAC],
+        old: [viaSiteAC],
+      },
+    };
+    const revAC = {
+      results: {},
+      findings: {},
+      revokedScope: {
+        excludedPaths: ['src/excluded-barrel-ac.ts'],
+        revokedPaths: [],
+        revokedSnippetIds: [],
+        revokedSpans: [],
+      },
+    };
+    const fgRev = buildFlowGroups(mEdgeRev, checklist(mEdgeRev, '', {}), revAC, null, null, { lang: 'en' });
+    assertCountInvariants(fgRev, `r8-fanout-rev-${label}`);
+    assert.equal(fgRev.counts.flows, 2, `[${label}] both A and B flows remain when A->C edge is revoked`);
+    assert.equal(fgRev.counts.unique, 2);
+    assert.equal(fgRev.counts.shared, 1, `[${label}] only D is shared after revoking A->C`);
+    assert.equal(fgRev.counts.unassigned, 0);
+    const fARev = fgRev.flows.find((f) => f.entryNodeId === 'src/caller-a.ts::callerA');
+    const fBRev = fgRev.flows.find((f) => f.entryNodeId === 'src/caller-b.ts::callerB');
+    assert.deepEqual(idsOf(fARev), ['src/d.ts::fnD'], `[${label}] Flow A keeps only D after revoking A->C`);
+    assert.deepEqual(idsOf(fBRev), ['src/c.ts::fnC', 'src/d.ts::fnD'], `[${label}] Flow B keeps C and D`);
+  }
+});
+
+test('PR #56 Round 8 #4 (AC4/AC6): module statementSpans keeps L7 directCall() permitted when L1-L2 current is revoked (before & after export/import)', () => {
+  const m = {
+    schema: 1,
+    metadata: { title: 'r8-mod-spans', repo: 'acme/r8-mod', base: 'main', head: 'feat', baseSha: MERGE_BASE_SHA, headSha: HEAD_SHA, task: '' },
+    stats: { baseFiles: 2, headFiles: 2, total: 2, diagnostics: [] },
+    files: [
+      { path: 'src/mod.ts', added: 0, removed: 0, hunks: [], old: 'viaBarrel();\n\n\n\n\n\ndirectCall();\n', current: 'viaBarrel();\n\n\n\n\n\ndirectCall();\n', test: false, source: true },
+      { path: 'src/target.ts', added: 1, removed: 1, old: 'export function targetFn() { return 1; }\n', current: 'export function targetFn() { return 2; }\n', test: false, source: true },
+    ],
+    nodes: [
+      {
+        id: 'src/mod.ts::<module>',
+        name: '<module>',
+        path: 'src/mod.ts',
+        kind: 'module',
+        state: 'same',
+        rewired: true,
+        test: false,
+        old: { line: 1, code: 'viaBarrel();\ndirectCall();', statementSpans: [{ line: 1, endLine: 1 }, { line: 7, endLine: 7 }], steps: [], examples: [] },
+        current: { line: 1, code: 'viaBarrel();\ndirectCall();', statementSpans: [{ line: 1, endLine: 1 }, { line: 7, endLine: 7 }], steps: [], examples: [] },
+      },
+      {
+        id: 'src/target.ts::targetFn',
+        name: 'targetFn',
+        path: 'src/target.ts',
+        kind: 'function',
+        state: 'modified',
+        test: false,
+        old: { line: 1, code: 'export function targetFn() { return 1; }', steps: [], examples: [] },
+        current: { line: 1, code: 'export function targetFn() { return 2; }', steps: [], examples: [] },
+      },
+    ],
+    edges: [
+      {
+        from: 'src/mod.ts::<module>',
+        to: 'src/target.ts::targetFn',
+        kind: 'call',
+        state: 'added',
+        old: null,
+        current: [
+          { line: 1, endLine: 1, expr: 'viaBarrel', invocation: 'viaBarrel()', awaited: false },
+          { line: 7, endLine: 7, expr: 'directCall', invocation: 'directCall()', awaited: false },
+        ],
+      },
+    ],
+    contextMeta: {
+      edgeSiteViaPaths: {
+        current: [
+          {
+            from: 'src/mod.ts::<module>',
+            to: 'src/target.ts::targetFn',
+            kind: 'call',
+            sites: [
+              { siteIndex: 0, line: 1, viaPaths: ['src/excluded-barrel.ts'], resolved: true },
+              { siteIndex: 1, line: 7, viaPaths: [], resolved: true },
+            ],
+          },
+        ],
+      },
+    },
+    impacts: [],
+  };
+  const rev = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: ['src/excluded-barrel.ts'],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [{ path: 'src/mod.ts', side: 'current', startLine: 1, endLine: 2 }],
+    },
+  };
+
+  const checkModel = (modelObj, label) => {
+    const modNode = modelObj.nodes.find((n) => n.id === 'src/mod.ts::<module>');
+    const idx = buildFlowContextIndex(modelObj, rev);
+    const san = idx.sanitizeSideCode(modNode.current.code, 'src/mod.ts', 'current', modNode.current.line, modNode.id, {
+      statementSpans: modNode.current.statementSpans,
+      isModule: true,
+    });
+    assert.equal(san.hasSide, true, `[${label}] module current side must stay visible for L7`);
+    assert.equal(
+      idx.isSideFullyRevoked('src/mod.ts', 'current', {
+        startLine: modNode.current.line,
+        endLine: modNode.current.line + 1,
+        nodeId: modNode.id,
+        statementSpans: modNode.current.statementSpans,
+      }),
+      false,
+      `[${label}] L1-L2 revocation must NOT mark module with L7 as fully revoked`,
+    );
+    assert.equal(idx.isLineRevoked('src/mod.ts', 'current', 7, modNode.id), false, `[${label}] L7 must stay permitted`);
+    assert.match(san.code, /directCall\(\)/, `[${label}] sanitized code keeps L7 directCall()`);
+    assert.doesNotMatch(san.code, /viaBarrel/, `[${label}] sanitized code masks L1 viaBarrel`);
+  };
+
+  checkModel(m, 'raw');
+  checkModel(sanitizeReportForOutput(m, { revokedScope: rev.revokedScope }), 'sanitizeReportForOutput');
+  checkModel(importSession(portable(m, rev, { items: [], cases: [] }, true)).model, 'portable->importSession');
+});

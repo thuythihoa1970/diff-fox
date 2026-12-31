@@ -25,6 +25,8 @@ export function sanitizeSideCodeForRevokedScope(
     revokedScope = null,
     hardExcludedPaths = [],
     contentsRevoked = false,
+    statementSpans = null,
+    isModule = false,
   } = {},
 ) {
   const normPath = normalizeRelativePath(path || '');
@@ -43,6 +45,7 @@ export function sanitizeSideCodeForRevokedScope(
       allRevoked: pathBlocked,
       anyRevoked: pathBlocked,
       revokedLines: new Set(),
+      lineNumbers: [],
     };
   }
 
@@ -51,12 +54,43 @@ export function sanitizeSideCodeForRevokedScope(
   const rawLines = normalizedText.split('\n');
   if (hadTrailingNewline) rawLines.pop();
 
+  let expanded = [];
+  if (Array.isArray(statementSpans) && statementSpans.length > 0) {
+    for (const sp of statementSpans) {
+      if (!sp || !Number.isSafeInteger(sp.line) || sp.line < 1) continue;
+      const end = Number.isSafeInteger(sp.endLine) && sp.endLine >= sp.line ? sp.endLine : sp.line;
+      for (let ln = sp.line; ln <= end; ln++) expanded.push(ln);
+    }
+  }
+  const hasAlignedSpans = expanded.length > 0 && expanded.length === rawLines.length;
+  if (isModule && !hasAlignedSpans) {
+    const hasMatchingSpanRev = scope.revokedSpans.some(
+      (rs) =>
+        (!rs.path || !normPath || rs.path === normPath) &&
+        (!rs.side || rs.side === side) &&
+        (!rs.nodeId || !nodeId || rs.nodeId === nodeId),
+    );
+    if (hasMatchingSpanRev) {
+      return {
+        code: '',
+        hasSide: false,
+        allRevoked: true,
+        anyRevoked: true,
+        revokedLines: new Set(),
+        lineNumbers: [],
+      };
+    }
+  }
+  const lineNumbers = hasAlignedSpans
+    ? expanded
+    : Array.from({ length: rawLines.length }, (_, i) => lineStart + i);
+
   const revokedLines = new Set();
   const maskedLines = [];
   let keptCount = 0;
 
   for (let i = 0; i < rawLines.length; i++) {
-    const lineNo = lineStart + i;
+    const lineNo = lineNumbers[i];
     const lineRevoked =
       pathBlocked ||
       isSpanInRevokedScope(
@@ -84,6 +118,7 @@ export function sanitizeSideCodeForRevokedScope(
       allRevoked: true,
       anyRevoked: true,
       revokedLines,
+      lineNumbers,
     };
   }
 
@@ -93,6 +128,7 @@ export function sanitizeSideCodeForRevokedScope(
     allRevoked: false,
     anyRevoked: revokedLines.size > 0,
     revokedLines,
+    lineNumbers,
   };
 }
 
@@ -787,11 +823,27 @@ export function buildFlowContextIndex(model, review = {}) {
     );
   }
 
-  function isSideFullyRevoked(filePath, side, { startLine = 1, endLine = null, nodeId = null } = {}) {
+  function isSideFullyRevoked(
+    filePath,
+    side,
+    { startLine = 1, endLine = null, nodeId = null, statementSpans = null } = {},
+  ) {
     if (contentsRevoked) return true;
     const normPath = normalizeRelativePath(filePath || '');
     if (normPath && (ignored(normPath) || isPathHardExcluded(normPath, hardExcludedPaths))) return true;
     if (normPath && isPathInRevokedScope(normPath, effectiveRevoked)) return true;
+    if (Array.isArray(statementSpans) && statementSpans.length > 0) {
+      let checked = 0;
+      for (const sp of statementSpans) {
+        if (!sp || !Number.isSafeInteger(sp.line) || sp.line < 1) continue;
+        const e = Number.isSafeInteger(sp.endLine) && sp.endLine >= sp.line ? sp.endLine : sp.line;
+        for (let ln = sp.line; ln <= e; ln++) {
+          checked++;
+          if (!isLineRevoked(normPath, side, ln, nodeId)) return false;
+        }
+      }
+      if (checked > 0) return true;
+    }
     const s = Number.isSafeInteger(startLine) && startLine > 0 ? startLine : 1;
     const e = Number.isSafeInteger(endLine) && endLine >= s ? endLine : null;
     if (e === null) return false;
@@ -801,7 +853,7 @@ export function buildFlowContextIndex(model, review = {}) {
     return true;
   }
 
-  function sanitizeSideCode(code, filePath, side, startLine = 1, nodeId = null) {
+  function sanitizeSideCode(code, filePath, side, startLine = 1, nodeId = null, opts = null) {
     return sanitizeSideCodeForRevokedScope(code, {
       path: filePath,
       side,
@@ -810,6 +862,8 @@ export function buildFlowContextIndex(model, review = {}) {
       revokedScope: effectiveRevoked,
       hardExcludedPaths,
       contentsRevoked,
+      statementSpans: opts?.statementSpans || null,
+      isModule: Boolean(opts?.isModule),
     });
   }
 

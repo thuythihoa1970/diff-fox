@@ -1576,6 +1576,33 @@ function sanitizeModelCore(
   redactions,
   { includeSpans = false, priorTokens = null, contextMeta = null } = {},
 ) {
+  // Capture original per-side line spans before nodes[] are mutated, for checks lacking explicit line numbers.
+  const origNodeSideSpans = new Map();
+  if (includeSpans && Array.isArray(target.nodes)) {
+    for (const node of target.nodes) {
+      if (!node || typeof node.id !== 'string' || !node.id) continue;
+      const entry = { old: [], current: [] };
+      for (const side of ['old', 'current']) {
+        const v = node[side];
+        if (!v) continue;
+        if (node.kind === 'module' && Array.isArray(v.statementSpans) && v.statementSpans.length > 0) {
+          for (const sp of v.statementSpans) {
+            if (sp && Number.isSafeInteger(sp.line) && sp.line > 0) {
+              const endLine = Number.isSafeInteger(sp.endLine) && sp.endLine >= sp.line ? sp.endLine : sp.line;
+              entry[side].push({ startLine: sp.line, endLine });
+            }
+          }
+        } else if (Number.isSafeInteger(v.line) && v.line > 0) {
+          const lineCount =
+            typeof v.code === 'string' && v.code.length > 0
+              ? v.code.replace(/\r\n/g, '\n').split('\n').length
+              : 1;
+          entry[side].push({ startLine: v.line, endLine: v.line + Math.max(lineCount - 1, 0) });
+        }
+      }
+      origNodeSideSpans.set(node.id, entry);
+    }
+  }
   // 1. Redact revoked files and spans in files[]. Check excluded scope BEFORE recognizing prior tokens.
   for (const file of target.files || []) {
     if (!file || typeof file.path !== 'string') continue;
@@ -1972,10 +1999,60 @@ function sanitizeModelCore(
             inferPathFromNodeId(ch.entryNodeId) ||
             inferPathFromNodeId(ch.nodeId) ||
             inferPathFromNodeId(ch.symbol);
-          if (effectivePath && isSpanInRevokedScope({ path: effectivePath, line: ch.line }, effectiveScope)) {
+          const chSide =
+            ch.side === 'old' || ch.snapshot === 'old'
+              ? 'old'
+              : ch.side === 'current' || ch.snapshot === 'current'
+                ? 'current'
+                : null;
+          const checkNodeIds = [ch.entryNodeId, ch.nodeId, ch.symbol].filter(
+            (id) => typeof id === 'string' && id.length > 0,
+          );
+          let spanRevoked = false;
+          if (Number.isSafeInteger(ch.line) && ch.line > 0) {
+            if (effectivePath && isSpanInRevokedScope({ path: effectivePath, side: chSide, line: ch.line }, effectiveScope)) {
+              spanRevoked = true;
+            } else {
+              for (const nid of checkNodeIds) {
+                if (
+                  isSpanInRevokedScope(
+                    { path: effectivePath || inferPathFromNodeId(nid), nodeId: nid, side: chSide, line: ch.line },
+                    effectiveScope,
+                  )
+                ) {
+                  spanRevoked = true;
+                  break;
+                }
+              }
+            }
+          } else if (checkNodeIds.length > 0) {
+            const sidesToCheck = chSide ? [chSide] : ['old', 'current'];
+            for (const nid of checkNodeIds) {
+              const nidPath = effectivePath || inferPathFromNodeId(nid);
+              if (isSpanInRevokedScope({ path: nidPath, nodeId: nid, side: chSide }, effectiveScope)) {
+                spanRevoked = true;
+                break;
+              }
+              const sideSpans = origNodeSideSpans.get(nid);
+              if (sideSpans) {
+                for (const sd of sidesToCheck) {
+                  if (
+                    sideSpans[sd].some((sp) =>
+                      isSpanInRevokedScope({ path: nidPath, nodeId: nid, side: sd, span: sp }, effectiveScope),
+                    )
+                  ) {
+                    spanRevoked = true;
+                    break;
+                  }
+                }
+              }
+              if (spanRevoked) break;
+            }
+          }
+          if (spanRevoked) {
             ch.detail = 'Đã lược nội dung do thu hồi phạm vi.';
             ch.suggestion = '';
-            redactions.push({ kind: 'check', path: effectivePath, reason: 'revoked_scope' });
+            redactions.push({ kind: 'check', ...(effectivePath ? { path: effectivePath } : {}), reason: 'revoked_scope' });
           } else {
             if (typeof ch.detail === 'string') ch.detail = redactSecrets(ch.detail, redactOpts);
             if (typeof ch.suggestion === 'string') ch.suggestion = redactSecrets(ch.suggestion, redactOpts);
@@ -2636,7 +2713,7 @@ export function sanitizeReportForOutput(model, opts = {}) {
     effectiveScope,
     redactOpts,
     redactions,
-    { includeSpans: false, priorTokens },
+    { includeSpans: true, priorTokens },
   );
 
   if (isPlainObject(clean.contextMeta)) {

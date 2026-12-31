@@ -203,6 +203,7 @@ const safeLocation = (n, idx = flowIndex()) => {
       startLine: Number.isSafeInteger(n.current.line) && n.current.line > 0 ? n.current.line : 1,
       endLine: sideEnd(n.current),
       nodeId: n.id,
+      statementSpans: n.kind === 'module' ? n.current.statementSpans : null,
     });
   const oldRevoked =
     !n.old ||
@@ -210,6 +211,7 @@ const safeLocation = (n, idx = flowIndex()) => {
       startLine: Number.isSafeInteger(n.old.line) && n.old.line > 0 ? n.old.line : 1,
       endLine: sideEnd(n.old),
       nodeId: n.id,
+      statementSpans: n.kind === 'module' ? n.old.statementSpans : null,
     });
   if (curRevoked && oldRevoked) return L('common.maskedPath');
   if (curRevoked && n.old) {
@@ -2241,7 +2243,10 @@ function isEntryRevoked(idx, filePath, side, entry, nodeId, san, textValue = '')
   if (!normSingle) return true;
   const lineStart = Number.isSafeInteger(san.startLine) && san.startLine > 0 ? san.startLine : 1;
   const rawLines = String(san.code || '').replace(/\r\n/g, '\n').split('\n');
-  const singleLine = rawLines[entry.line - lineStart];
+  const lineIdx = Array.isArray(san.lineNumbers)
+    ? san.lineNumbers.indexOf(entry.line)
+    : entry.line - lineStart;
+  const singleLine = lineIdx >= 0 ? rawLines[lineIdx] : undefined;
   if (typeof singleLine !== 'string' || singleLine.startsWith(REVOKED_LINE_SENTINEL)) return true;
   return !singleLine.replace(/\s+/g, ' ').includes(normSingle);
 }
@@ -2253,7 +2258,10 @@ function logic(n) {
       const v = n[side];
       if (!v) return null;
       const startLine = Number.isSafeInteger(v.line) && v.line > 0 ? v.line : 1;
-      const san = idx.sanitizeSideCode(v.code, n.path, side, startLine, n.id);
+      const san = idx.sanitizeSideCode(v.code, n.path, side, startLine, n.id, {
+        statementSpans: v.statementSpans,
+        isModule: n.kind === 'module',
+      });
       if (!san.hasSide) return null;
       san.startLine = startLine;
       const safeSteps = (v.steps || []).filter(
@@ -2295,8 +2303,11 @@ function connections(n) {
         const fromSideObj = fromNode?.[side];
         const fromStart = Number.isSafeInteger(fromSideObj?.line) && fromSideObj.line > 0 ? fromSideObj.line : 1;
         const fromSan = fromSideObj
-          ? idx.sanitizeSideCode(fromSideObj.code, fromNode.path, side, fromStart, fromNode.id)
-          : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '' };
+          ? idx.sanitizeSideCode(fromSideObj.code, fromNode.path, side, fromStart, fromNode.id, {
+              statementSpans: fromSideObj.statementSpans,
+              isModule: fromNode.kind === 'module',
+            })
+          : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '', lineNumbers: [] };
         fromSan.startLine = fromStart;
         const targetSideObj = targetNode?.[side];
         const targetStart = Number.isSafeInteger(targetSideObj?.line) && targetSideObj.line > 0 ? targetSideObj.line : 1;
@@ -2312,6 +2323,7 @@ function connections(n) {
                   startLine: targetStart,
                   endLine: targetEnd,
                   nodeId: targetNode.id,
+                  statementSpans: targetNode.kind === 'module' ? targetSideObj.statementSpans : null,
                 }))),
         );
         // Never emit masked rows or keep a target card alive for a revoked target side.
@@ -2422,12 +2434,18 @@ function inspector() {
       const curStart = Number.isSafeInteger(n.current?.line) && n.current.line > 0 ? n.current.line : 1;
       const oldStart = Number.isSafeInteger(n.old?.line) && n.old.line > 0 ? n.old.line : 1;
       const sanCur = n.current
-        ? idx.sanitizeSideCode(n.current.code, n.path, 'current', curStart, n.id)
-        : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '' };
+        ? idx.sanitizeSideCode(n.current.code, n.path, 'current', curStart, n.id, {
+            statementSpans: n.current.statementSpans,
+            isModule: n.kind === 'module',
+          })
+        : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '', lineNumbers: [] };
       sanCur.startLine = curStart;
       const sanOld = n.old
-        ? idx.sanitizeSideCode(n.old.code, n.path, 'old', oldStart, n.id)
-        : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '' };
+        ? idx.sanitizeSideCode(n.old.code, n.path, 'old', oldStart, n.id, {
+            statementSpans: n.old.statementSpans,
+            isModule: n.kind === 'module',
+          })
+        : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '', lineNumbers: [] };
       sanOld.startLine = oldStart;
       const activeSide = sanCur.hasSide ? 'current' : sanOld.hasSide ? 'old' : null;
       if (!activeSide) return '';

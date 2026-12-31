@@ -1494,6 +1494,39 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
   // 4e. Reviewer-marked FAIL checklist rows bound to permitted entry nodes.
   for (const r of safeRows) {
     if (safeReview.results?.[r.key]?.status !== 'fail') continue;
+    const isImpactRow =
+      r.kind === 'impact' || Boolean(r.impact) || String(r.key || '').startsWith('impact:');
+    if (isImpactRow) {
+      const impObj = r.impact;
+      const impSnap =
+        Array.isArray(impObj?.current) && impObj.current.length > 0
+          ? 'current'
+          : Array.isArray(impObj?.old) && impObj.old.length > 0
+            ? 'old'
+            : null;
+      const impactEntryId =
+        impObj?.id ||
+        (impSnap === 'current' ? impObj?.current?.[0] : impSnap === 'old' ? impObj?.old?.[0] : null) ||
+        (typeof r.key === 'string' && r.key.startsWith('impact:') ? r.key.slice('impact:'.length) : null);
+      if (!impactEntryId || !permittedNodesById.has(impactEntryId)) continue;
+      const rowSnap = impSnap || (permittedNodesById.get(impactEntryId)?.curOk ? 'current' : 'old');
+      if (!isNodePermittedOnSnap(impactEntryId, rowSnap)) continue;
+      directEntryProofBySnap[rowSnap].add(impactEntryId);
+      const rowSig = {
+        sigKey: `row-fail:${sha256Hex16(String(r.key))}:${impactEntryId}`,
+        side: rowSnap,
+        epistemic: 'evidenced',
+        label: t(lang, 'fg.signal.reviewerRowFail'),
+        blockerCount: 1,
+        riskCount: 0,
+      };
+      if (impObj?.flowId) {
+        addFlowSignal(flowSignalsByFlowId, impObj.flowId, rowSig);
+      } else {
+        addFlowSignal(flowSignalsByEntryId, impactEntryId, rowSig);
+      }
+      continue;
+    }
     const ids = Array.isArray(r.ids) ? r.ids.filter(Boolean) : [];
     const permittedIds = ids.filter((nid) => permittedNodesById.has(nid));
     if (permittedIds.length === 0) continue;
@@ -1589,6 +1622,20 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     }
     segments.push(curSeg);
 
+    const canReachChangedAst = (snap, seeds) => {
+      const visited = new Set(seeds);
+      const queue = [...seeds];
+      for (let q = 0; q < queue.length; q++) {
+        for (const nextId of adj[snap].get(queue[q]) || []) {
+          if (visited.has(nextId)) continue;
+          if (astUnitsById.has(nextId)) return true;
+          visited.add(nextId);
+          queue.push(nextId);
+        }
+      }
+      return false;
+    };
+
     const removedAny = permittedChainIds.length < rawIds.length;
     const entryRemoved = rawIds[0] !== permittedChainIds[0];
     const effectiveFlowId = entryRemoved ? null : imp.flowId || null;
@@ -1596,17 +1643,26 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     const directEdgeControl = Boolean(removedAny && !chainInterrupted && permittedChainIds.length >= 2);
     const entryId = permittedChainIds[0];
 
-    // If revocation dropped an edge's only call site (leaving no removed node in rawIds)
-    // and the entry segment itself has no changed AST unit, do NOT frame the disconnected
-    // callee as a flow rooted at the unchanged entry node.
-    if (chainInterrupted && !removedAny && !segments[0].some((id) => astUnitsById.has(id))) {
-      continue;
+    let effectiveChainIds = permittedChainIds;
+    let effectiveSegments = segments;
+    let effectiveChainInterrupted = chainInterrupted;
+
+    // If revocation dropped an edge's only call site (leaving no removed node in rawIds):
+    // drop the disconnected tail segment, and skip the impact only when the entry segment
+    // has neither a changed AST unit nor any surviving permitted branch to changed AST units.
+    if (chainInterrupted && !removedAny) {
+      if (!segments[0].some((id) => astUnitsById.has(id)) && !canReachChangedAst(snapshot, segments[0])) {
+        continue;
+      }
+      effectiveChainIds = segments[0];
+      effectiveSegments = [segments[0]];
+      effectiveChainInterrupted = false;
     }
 
     // If revocation dropped callers and left only 1 node, do NOT promote it into a spurious standalone flow
     // unless it is an independent root (no remaining production caller) with downstream changed callees or direct proof.
-    if (removedAny && permittedChainIds.length === 1) {
-      const onlyId = permittedChainIds[0];
+    if (removedAny && effectiveChainIds.length === 1) {
+      const onlyId = effectiveChainIds[0];
       const hasRemainingProdCaller = (inDegreeProd[snapshot].get(onlyId) || 0) > 0;
       const hasChangedDownstream = (adj[snapshot].get(onlyId) || []).some((cid) => astUnitsById.has(cid));
       const hasDirectProof =
@@ -1623,7 +1679,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
 
     const specKey =
       effectiveFlowId ||
-      `flow:${sha256Hex16(`${snapshot}:${permittedChainIds.join('|')}`)}`;
+      `flow:${sha256Hex16(`${snapshot}:${effectiveChainIds.join('|')}`)}`;
     if (seenFlowSpecKeys.has(specKey)) continue;
     seenFlowSpecKeys.add(specKey);
 
@@ -1649,20 +1705,20 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       }
     };
 
-    if (chainInterrupted) {
+    if (effectiveChainInterrupted) {
       // Keep members per contiguous segment, marking disconnected members as interrupted.
-      for (const seg of segments) {
-        visitReachable(snapshot, seg, seg === segments[0] ? 0 : 1);
+      for (const seg of effectiveSegments) {
+        visitReachable(snapshot, seg, seg === effectiveSegments[0] ? 0 : 1);
       }
     } else {
-      // Preserve hop order from the impact chain first, then downstream changed AST helpers.
-      for (let i = 0; i < permittedChainIds.length; i++) {
-        const nid = permittedChainIds[i];
+      // Preserve hop order from the impact chain first, then expand BFS from ALL chain nodes
+      // so fan-out branches from the entry (A->C, A->D) are never dropped when only one representative path is stored.
+      for (let i = 0; i < effectiveChainIds.length; i++) {
+        const nid = effectiveChainIds[i];
         if (astUnitsById.has(nid)) memberHopMap.set(nid, i);
       }
-      const tailId = permittedChainIds[permittedChainIds.length - 1];
-      const visited = new Set(permittedChainIds);
-      const queue = [{ id: tailId, hop: permittedChainIds.length - 1 }];
+      const visited = new Set(effectiveChainIds);
+      const queue = effectiveChainIds.map((id, i) => ({ id, hop: i }));
       for (let q = 0; q < queue.length; q++) {
         const { id, hop } = queue[q];
         for (const nextId of adj[snapshot].get(id) || []) {
@@ -1676,12 +1732,13 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       }
       // Include removed old-side AST callees reachable on the 'old' snapshot (never stitched into 'current' chain).
       if (snapshot === 'current' && Array.isArray(imp.old) && imp.old.length > 0) {
-        const oldTail = imp.old[imp.old.length - 1];
-        if (permittedNodesById.has(oldTail) && permittedNodesById.get(oldTail).oldOk) {
-          for (const nextId of adj.old.get(oldTail) || []) {
-            const unit = astUnitsById.get(nextId);
-            if (unit && unit.state === 'removed' && !memberHopMap.has(nextId)) {
-              memberHopMap.set(nextId, permittedChainIds.length);
+        for (const oldId of imp.old) {
+          if (permittedNodesById.has(oldId) && permittedNodesById.get(oldId).oldOk) {
+            for (const nextId of adj.old.get(oldId) || []) {
+              const unit = astUnitsById.get(nextId);
+              if (unit && unit.state === 'removed' && !memberHopMap.has(nextId)) {
+                memberHopMap.set(nextId, effectiveChainIds.length);
+              }
             }
           }
         }
@@ -1694,9 +1751,9 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
       explicitFlowId: effectiveFlowId,
       snapshot,
       entryId,
-      permittedChainIds,
-      segments,
-      chainInterrupted,
+      permittedChainIds: effectiveChainIds,
+      segments: effectiveSegments,
+      chainInterrupted: effectiveChainInterrupted,
       directEdgeControl,
       removedAny,
       fromOldHead: !imp.isLatestHead,
