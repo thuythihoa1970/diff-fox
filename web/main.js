@@ -20,7 +20,9 @@ import { replaceAI, importReview } from '../src/ai.mjs';
 import { banner, board } from './advice.js';
 import { buildBusinessSummary } from '../src/business-summary.mjs';
 import { renderBusinessSummary } from './business-summary.js';
-import { buildRiskOverview } from '../src/risk-overview.mjs';
+import { buildFlowGroups } from '../src/flow-groups.mjs';
+import { renderFlowGroups } from './flow-groups.js';
+import { buildRiskOverview, createRevocationContext, isSourcePermitted } from '../src/risk-overview.mjs';
 import { renderOldSnapshotBanner, renderRiskOverview } from './risk-overview.js';
 import { assess, findings, commentFor } from '../src/advice.mjs';
 import { coverage } from '../src/coverage.mjs';
@@ -84,11 +86,12 @@ import {
 import { esc as h, $, ico, btn, ib, basename, getStates, logo } from './ui.js';
 import { draw, bindStage, fit, zoom, getViewport } from './graph.js';
 import { checklist, locationOf, markdown } from '../src/review.mjs';
-import { fileDiff } from '../src/shared.mjs';
+import { fileDiff, sha256Hex16 } from '../src/shared.mjs';
 import {
   MASKED_NAME,
   MASKED_NOTE,
   MASKED_PATH,
+  REVOKED_LINE_SENTINEL,
   buildFlowContextIndex,
   captureReturnAnchor,
   clampScrollPosition,
@@ -126,7 +129,12 @@ let noteDraft = null,
   summaryTab = 'behavior',
   summaryExpanded = false,
   summaryCollapsed = false,
-  latestSummary = null;
+  latestSummary = null,
+  flowGroupsTab = 'priority',
+  flowGroupsExpanded = false,
+  flowGroupsCollapsed = false,
+  latestFlowGroups = null,
+  fgReturnAnchor = null;
 let activeFetchAbort = null;
 let ghProgress = null;
 let lastStageSize = '';
@@ -179,8 +187,38 @@ function renderLangSwitch() {
 const flowIndex = () => buildFlowContextIndex(model, review);
 const safeNodeName = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? L('common.masked') : n.name);
 const safeNodePath = (n, idx = flowIndex()) => (!n ? '' : idx.isNodeExcluded(n) ? L('common.maskedPath') : n.path);
-const safeLocation = (n, idx = flowIndex()) =>
-  !n ? '' : idx.isNodeExcluded(n) ? L('common.maskedPath') : formatLocationLabel(locationOf(n), currentLang);
+const safeLocation = (n, idx = flowIndex()) => {
+  if (!n) return '';
+  if (idx.isNodeExcluded(n)) return L('common.maskedPath');
+  const sideEnd = (v) => {
+    const start = Number.isSafeInteger(v?.line) && v.line > 0 ? v.line : 1;
+    if (typeof v?.code === 'string' && v.code.length > 0) {
+      return start + v.code.replace(/\r\n/g, '\n').split('\n').length - 1;
+    }
+    return start;
+  };
+  const curRevoked =
+    !n.current ||
+    idx.isSideFullyRevoked(n.path, 'current', {
+      startLine: Number.isSafeInteger(n.current.line) && n.current.line > 0 ? n.current.line : 1,
+      endLine: sideEnd(n.current),
+      nodeId: n.id,
+      statementSpans: n.kind === 'module' ? n.current.statementSpans : null,
+    });
+  const oldRevoked =
+    !n.old ||
+    idx.isSideFullyRevoked(n.path, 'old', {
+      startLine: Number.isSafeInteger(n.old.line) && n.old.line > 0 ? n.old.line : 1,
+      endLine: sideEnd(n.old),
+      nodeId: n.id,
+      statementSpans: n.kind === 'module' ? n.old.statementSpans : null,
+    });
+  if (curRevoked && oldRevoked) return L('common.maskedPath');
+  if (curRevoked && n.old) {
+    return formatLocationLabel(`${n.path}:${n.old.line || 1} (trước PR)`, currentLang);
+  }
+  return formatLocationLabel(locationOf(n), currentLang);
+};
 const safeRowText = (r, idx = flowIndex()) =>
   r?.kind === 'impact' && idx.isNodeExcluded(r.impact?.id) ? L('common.masked') : r?.text || '';
 const redactedBox = (msg = L('review.redactedDefault')) =>
@@ -353,6 +391,11 @@ function load(input, fixture = input === initial && !!initial.metadata.demo, { t
   summaryExpanded = false;
   summaryCollapsed = false;
   latestSummary = null;
+  flowGroupsTab = 'priority';
+  flowGroupsExpanded = false;
+  flowGroupsCollapsed = false;
+  latestFlowGroups = null;
+  fgReturnAnchor = null;
   document.title = formatDocumentTitle('review', nextModel, nextReview.importMeta, currentLang);
   render();
   return true;
@@ -1514,7 +1557,7 @@ function renderGitHubScopeStrip(scopeOpen = false) {
   const reasonLabel = (entry) =>
     L(`ghScope.reason.${entry.reason}`, { cap: entry.cap ?? gh.maxSourceFiles ?? 150, status: entry.httpStatus ?? 'error' });
 
-  return `<section class="card gh-scope-bar ${incomplete ? 'is-incomplete' : ''}" aria-label="${h(L('md.githubScopeTitle'))}">
+  return `<section class="card gh-scope-bar ${incomplete ? 'is-incomplete' : ''}" id="gh-scope-bar" aria-label="${h(L('md.githubScopeTitle'))}">
     <div class="gh-scope-row">
       <span class="gh-scope-badge ${incomplete ? 'is-incomplete' : ''}">${h(badgeText)}</span>
       <strong>${h(line)}</strong>
@@ -1571,6 +1614,7 @@ function render(opts = {}) {
     <div id="verdict" aria-live="polite"></div>
     <section class="card" id="business-summary" aria-label="${h(L('bsum.aria'))}"></section>
     <section class="card" id="risk-overview" aria-label="${h(L('overview.aria'))}"></section>
+    <section class="card" id="flow-groups" aria-label="${h(L('fg.aria'))}"></section>
     <section class="card" id="cases" aria-label="${h(L('ev.title'))}"></section>
     <div id="lg-scope-slot">${renderLocalGitScopeStrip(Boolean(opts.scopeOpen))}</div>
     <div id="ghpriv-scope-slot">${renderPrivateGitHubScopeStrip()}</div>
@@ -1712,12 +1756,47 @@ function renderGitHubSideContext() {
   // 1. HEAD CI card (immediately visible beside the flow diagram)
   if (gh.ci) {
     const ci = gh.ci;
+    const scopeCtx = createRevocationContext(model, review);
+    const ciAllRevoked = Boolean(
+      scopeCtx.ciChecksRevoked && scopeCtx.ciStatusesRevoked && scopeCtx.ciActionsRevoked,
+    );
     const shaShort = String(ci.headSha || meta.headSha || '').slice(0, 8);
-    const totalChecks = (ci.checkRuns?.length || 0) + (ci.statuses?.length || 0);
-    const badgeCls =
-      ci.rollup === 'passed' ? 'is-pass' : ci.rollup === 'failed' || ci.rollup === 'sha_mismatch' ? 'is-fail' : 'is-warn';
-    const anomalyList = (ci.incompleteReasons || []).map((r) => L(`ci.reason.${r}`) || r).join(', ');
-    parts.push(`<section class="gh-side-card gh-ci-card ${badgeCls}" aria-label="${h(L('ci.title'))}">
+    if (ciAllRevoked) {
+      parts.push(`<section class="gh-side-card gh-ci-card is-warn" id="gh-ci-card" data-ci-revoked="true" aria-label="${h(L('ci.title'))}">
+        <div class="gh-card-head">
+          <span class="gh-ci-badge is-warn">${h(L('fg.badge.missing_data'))}</span>
+          <code>${h(shaShort)}</code>
+          <div class="grow"></div>
+        </div>
+        <p class="gh-inline-warn">${h(L('fg.fullRevoked.reason'))}</p>
+      </section>`);
+    } else {
+      const visibleCheckRuns = scopeCtx.ciChecksRevoked
+        ? []
+        : (ci.checkRuns || [])
+            .map((cr, i) => ({
+              cr,
+              ciId: `pr-ci-cr:${Number.isSafeInteger(cr?.id) ? cr.id : sha256Hex16(String(cr?.id ?? i))}`,
+            }))
+            .filter(({ cr }) =>
+              cr && isSourcePermitted({ kind: 'ci_check', checkName: cr.name, sha: shaShort }, scopeCtx),
+            );
+      const visibleStatuses = scopeCtx.ciStatusesRevoked
+        ? []
+        : (ci.statuses || [])
+            .map((st, i) => ({
+              st,
+              ciId: `pr-ci-st:${sha256Hex16(String(st?.context || i))}`,
+            }))
+            .filter(({ st }) =>
+              st && isSourcePermitted({ kind: 'ci_status', checkName: st.context, sha: shaShort }, scopeCtx),
+            );
+      const totalChecks = visibleCheckRuns.length + visibleStatuses.length;
+      const badgeCls =
+        ci.rollup === 'passed' ? 'is-pass' : ci.rollup === 'failed' || ci.rollup === 'sha_mismatch' ? 'is-fail' : 'is-warn';
+      const anomalyList = (ci.incompleteReasons || []).map((r) => L(`ci.reason.${r}`) || r).join(', ');
+      const anyCiPartialRevoked = Boolean(scopeCtx.ciChecksRevoked || scopeCtx.ciStatusesRevoked);
+      parts.push(`<section class="gh-side-card gh-ci-card ${badgeCls}" id="gh-ci-card" aria-label="${h(L('ci.title'))}">
       <div class="gh-card-head">
         <span class="gh-ci-badge ${badgeCls}">${h(L(`ci.rollup.${ci.rollup}`))}</span>
         <code>${h(shaShort)}</code>
@@ -1725,6 +1804,7 @@ function renderGitHubSideContext() {
         ${btn('retry-github-pr', h(L('ci.retryBtn')), 'RotateCcw', 'outline tiny')}
       </div>
       <div class="gh-card-meta">${h(L('ci.countsLine', { passed: ci.counts?.passed ?? 0, failed: ci.counts?.failed ?? 0, pending: ci.counts?.pending ?? 0, skipped: ci.counts?.skipped ?? 0 }))}</div>
+      ${anyCiPartialRevoked ? `<p class="gh-inline-warn">${h(L('overview.item.privatePermReason'))}</p>` : ''}
       ${ci.incompleteReasons?.length ? `<p class="gh-inline-warn">${h(L('ci.anomaliesLabel', { list: anomalyList }))}</p>` : ''}
       ${ci.rerunVerification?.budgetExhausted ? `<p class="gh-inline-warn">${h(L('ci.rerunBudgetWarn', { reason: L(`ci.reason.${ci.rerunVerification.budgetReason}`) || ci.rerunVerification.budgetReason }))}</p>` : ''}
       ${ci.shaMismatchItems?.length ? `<p class="gh-inline-warn">${h(L('ci.shaMismatchLabel', { count: ci.shaMismatchItems.length }))}</p>` : ''}
@@ -1732,8 +1812,8 @@ function renderGitHubSideContext() {
         totalChecks > 0
           ? `<details class="gh-side-details" data-detail-id="ci-list"><summary>${h(L('ci.detailsSummary', { total: totalChecks }))}</summary>
               <ul class="gh-ci-list">
-                ${(ci.checkRuns || [])
-                  .map((cr) => {
+                ${visibleCheckRuns
+                  .map(({ cr, ciId }) => {
                     const tags = [
                       cr.checkSuiteId ? `suite #${cr.checkSuiteId}` : '',
                       cr.attemptCount > 1
@@ -1744,18 +1824,19 @@ function renderGitHubSideContext() {
                     ]
                       .filter(Boolean)
                       .join(' · ');
-                    return `<li class="gh-ci-item is-${h(cr.state)}"><strong>${h(cr.name)}</strong> <span class="gh-ci-state">${h(cr.state)}</span>${tags ? `<small>${h(tags)}</small>` : ''}</li>`;
+                    return `<li class="gh-ci-item is-${h(cr.state)}" data-ci-id="${h(ciId)}"><strong>${h(cr.name)}</strong> <span class="gh-ci-state">${h(cr.state)}</span>${tags ? `<small>${h(tags)}</small>` : ''}</li>`;
                   })
                   .join('')}
-                ${(ci.statuses || []).length ? `<li class="gh-ci-note">${h(L('ci.latestPerContextOnly'))}</li>` : ''}
-                ${(ci.statuses || [])
-                  .map((st) => `<li class="gh-ci-item is-${h(st.state)}"><strong>${h(st.context)}</strong> <span class="gh-ci-state">${h(st.state)}</span>${st.description ? `<small>${h(st.description)}</small>` : ''}</li>`)
+                ${visibleStatuses.length ? `<li class="gh-ci-note">${h(L('ci.latestPerContextOnly'))}</li>` : ''}
+                ${visibleStatuses
+                  .map(({ st, ciId }) => `<li class="gh-ci-item is-${h(st.state)}" data-ci-id="${h(ciId)}"><strong>${h(st.context)}</strong> <span class="gh-ci-state">${h(st.state)}</span>${st.description ? `<small>${h(st.description)}</small>` : ''}</li>`)
                   .join('')}
               </ul>
             </details>`
           : ''
       }
     </section>`);
+    }
   }
 
   // 2. Conflicts & missing evidence card (uses unified reconcileConflictDecisions)
@@ -1975,38 +2056,127 @@ function sourceLines(
   full = false,
   citation = null,
   sidePresence = { hasOld: true, hasCurrent: true },
+  opts = {},
 ) {
+  const MAX_LINES = 2800;
+  const HEAD_PREVIEW = 40;
+  const CITE_PAD = 40;
+  const revokedOldLines = opts?.revokedOldLines || null;
+  const revokedCurLines = opts?.revokedCurLines || null;
   const { chunks } = fileDiff(before, after);
-  let text = '',
-    count = 0;
+  const citeStart =
+    citation && Number.isSafeInteger(citation.line) && citation.line > 0 ? citation.line : null;
+  const citeEnd =
+    citeStart !== null
+      ? Number.isSafeInteger(citation?.endLine) && citation.endLine >= citeStart
+        ? citation.endLine
+        : citeStart
+      : null;
+
+  // Build visible diff entries with exact 1-based line numbers while stripping revoked lines/sentinels.
+  const entries = [];
+  let oa = a;
+  let ob = b;
+  let firstCitedIdx = -1;
+  let lastCitedIdx = -1;
+
   for (const c of chunks) {
     const lines = c.value.split('\n');
     if (lines.at(-1) === '') lines.pop();
-    const start = citation?.side === 'old' ? a : b;
-    const citedChunk = citation && citation.line >= start && citation.line < start + lines.length;
+    const start = citation?.side === 'old' ? oa : ob;
+    const citedChunk =
+      citeStart !== null && citeStart < start + lines.length && citeEnd >= start;
     const skip = full && !citedChunk && !c.added && !c.removed && lines.length > 16;
     for (let i = 0; i < lines.length; i++) {
       if (skip && i === 5) {
         const size = lines.length - 10;
-        text += `<span class="gap">${h(L('review.unchangedGap', { count: size }))}</span>`;
-        a += size;
-        b += size;
+        entries.push({ type: 'gap', size });
+        oa += size;
+        ob += size;
         i += size - 1;
         continue;
       }
-      if (++count > 2800) return text + `<span class="gap">${h(L('review.truncatedDiff'))}</span>`;
-      const old = c.added || !sidePresence.hasOld ? null : a++,
-        current = c.removed || !sidePresence.hasCurrent ? null : b++;
+      const old = c.added || !sidePresence.hasOld ? null : oa++;
+      const current = c.removed || !sidePresence.hasCurrent ? null : ob++;
+      const rawLine = lines[i];
+      const oldRevoked = old !== null && revokedOldLines?.has(old);
+      const curRevoked = current !== null && revokedCurLines?.has(current);
+      // Fail-closed: never emit revoked lines or internal sentinel strings into DOM.
+      if (typeof rawLine === 'string' && rawLine.startsWith(REVOKED_LINE_SENTINEL)) continue;
+      if (c.removed && oldRevoked) continue;
+      if (c.added && curRevoked) continue;
+      if (!c.added && !c.removed && oldRevoked && curRevoked) continue;
+
       const highlighted =
-        citation &&
-        ((citation.side === 'old' && old !== null && citation.line === old) ||
-          (citation.side === 'current' && current !== null && citation.line === current));
-      const oldSide = c.removed || (highlighted && citation.side === 'old');
-      const lineNo = oldSide ? old : current;
-      const location = path + ':' + lineNo + (oldSide ? ' (trước PR)' : '');
-      const displayLocation = formatLocationLabel(location, currentLang);
-      text += `<button class="line ${highlighted ? 'cited ' : ''}${c.added ? 'ins' : c.removed ? 'del' : ''}" data-action="line" data-loc="${h(location)}" title="${h(L('review.addNoteAt', { location: displayLocation }))}"><i>${old ?? ''}</i><i>${current ?? ''}</i><em>${c.added ? '+' : c.removed ? '−' : ' '}</em><code>${h(lines[i]) || ' '}</code></button>`;
+        citeStart !== null &&
+        ((citation.side === 'old' && old !== null && old >= citeStart && old <= citeEnd) ||
+          (citation.side === 'current' &&
+            current !== null &&
+            current >= citeStart &&
+            current <= citeEnd));
+      const oldDisplay = oldRevoked ? null : old;
+      const curDisplay = curRevoked ? null : current;
+      const oldSide = c.removed || (highlighted && citation.side === 'old') || (curDisplay === null && oldDisplay !== null);
+      const lineNo = oldSide ? oldDisplay : curDisplay;
+      if (highlighted) {
+        if (firstCitedIdx < 0) firstCitedIdx = entries.length;
+        lastCitedIdx = entries.length;
+      }
+      entries.push({
+        type: 'line',
+        old: oldDisplay,
+        current: curDisplay,
+        oldSide,
+        lineNo,
+        added: c.added && !oldRevoked,
+        removed: c.removed && !curRevoked,
+        highlighted,
+        text: rawLine,
+      });
     }
+  }
+
+  const renderEntry = (en) => {
+    if (en.type === 'gap') {
+      return `<span class="gap">${h(L('review.unchangedGap', { count: en.size }))}</span>`;
+    }
+    const lineNo = en.lineNo;
+    const oldSide = en.oldSide;
+    const location = path + ':' + lineNo + (oldSide ? ' (trước PR)' : '');
+    const displayLocation = formatLocationLabel(location, currentLang);
+    return `<button class="line ${en.highlighted ? 'cited ' : ''}${en.added ? 'ins' : en.removed ? 'del' : ''}" data-action="line" data-loc="${h(location)}" title="${h(L('review.addNoteAt', { location: displayLocation }))}"><i>${en.old ?? ''}</i><i>${en.current ?? ''}</i><em>${en.added ? '+' : en.removed ? '−' : ' '}</em><code>${h(en.text) || ' '}</code></button>`;
+  };
+
+  // Preserve citation target even when >2,800 diff lines appear before the cited range.
+  if (lastCitedIdx >= 0 && lastCitedIdx >= MAX_LINES - 1) {
+    let text = '';
+    const headEnd = Math.min(HEAD_PREVIEW, entries.length);
+    const winStart = Math.max(headEnd, firstCitedIdx - CITE_PAD);
+    const winEnd = Math.min(entries.length, lastCitedIdx + 1 + CITE_PAD);
+    for (let i = 0; i < headEnd; i++) text += renderEntry(entries[i]);
+    if (winStart > headEnd) {
+      let omittedCount = 0;
+      for (let i = headEnd; i < winStart; i++) {
+        omittedCount += entries[i].type === 'gap' ? entries[i].size : 1;
+      }
+      text += `<span class="gap">${h(L('review.omittedDiffGap', { count: omittedCount }))}</span>`;
+    }
+    for (let i = winStart; i < winEnd; i++) text += renderEntry(entries[i]);
+    if (winEnd < entries.length) {
+      text += `<span class="gap">${h(L('review.truncatedDiff'))}</span>`;
+    }
+    return text;
+  }
+
+  let text = '';
+  let count = 0;
+  for (const en of entries) {
+    if (en.type === 'gap') {
+      text += renderEntry(en);
+      continue;
+    }
+    if (++count > MAX_LINES) return text + `<span class="gap">${h(L('review.truncatedDiff'))}</span>`;
+    text += renderEntry(en);
   }
   return text;
 }
@@ -2027,21 +2197,84 @@ function diff(n) {
   if (idx.isNodeExcluded(n)) return redactedBox();
   const a = n.old,
     b = n.current;
-  if (n.kind === 'module') return `<p>${h(L('ins.moduleHint'))}</p>`;
-  return `<div class="codebox">${sourceLines(idx.maskCode(a?.code, n.path), idx.maskCode(b?.code, n.path), a?.line, b?.line, n.path, false, panel.citation, { hasOld: Boolean(a), hasCurrent: Boolean(b) })}</div>`;
+  if (n.kind === 'module') {
+    const fileIdx = model.files.findIndex((f) => f.path === n.path);
+    const f = fileIdx >= 0 ? model.files[fileIdx] : null;
+    if (f && panel.citation?.line > 0) {
+      const sanOld = idx.sanitizeSideCode(idx.maskCode(f.old, f.path), f.path, 'old', 1, n.id);
+      const sanCur = idx.sanitizeSideCode(idx.maskCode(f.current, f.path), f.path, 'current', 1, n.id);
+      if (!sanOld.hasSide && !sanCur.hasSide) return redactedBox();
+      return `<div class="codebox">${sourceLines(sanOld.code, sanCur.code, 1, 1, f.path, false, panel.citation, { hasOld: sanOld.hasSide, hasCurrent: sanCur.hasSide }, { revokedOldLines: sanOld.revokedLines, revokedCurLines: sanCur.revokedLines })}</div>`;
+    }
+    return `<p>${h(L('ins.moduleHint'))}</p>${fileIdx >= 0 ? btn('file', h(L('ins.fullFileDiff')), 'FileDiff', 'link tiny', at(fileIdx)) : ''}`;
+  }
+  const sanOld = idx.sanitizeSideCode(idx.maskCode(a?.code, n.path), n.path, 'old', a?.line || 1, n.id);
+  const sanCur = idx.sanitizeSideCode(idx.maskCode(b?.code, n.path), n.path, 'current', b?.line || 1, n.id);
+  if (!sanOld.hasSide && !sanCur.hasSide) return redactedBox();
+  return `<div class="codebox">${sourceLines(sanOld.code, sanCur.code, a?.line || 1, b?.line || 1, n.path, false, panel.citation, { hasOld: sanOld.hasSide, hasCurrent: sanCur.hasSide }, { revokedOldLines: sanOld.revokedLines, revokedCurLines: sanCur.revokedLines })}</div>`;
+}
+function isRangeRevoked(idx, filePath, side, startLine, endLine, nodeId) {
+  const s = Number.isSafeInteger(startLine) && startLine > 0 ? startLine : 1;
+  const e = Number.isSafeInteger(endLine) && endLine >= s ? endLine : s;
+  for (let ln = s; ln <= e; ln++) {
+    if (idx.isLineRevoked(filePath, side, ln, nodeId)) return true;
+  }
+  return false;
+}
+function isGuardRevoked(idx, filePath, side, entry, nodeId, san) {
+  if (!entry?.guard) return false;
+  if (Array.isArray(entry.guardSpans) && entry.guardSpans.length > 0) {
+    return entry.guardSpans.some(
+      (sp) => Array.isArray(sp) && sp.length >= 2 && isRangeRevoked(idx, filePath, side, sp[0], sp[1], nodeId),
+    );
+  }
+  // Legacy models without guardSpans fail closed whenever any line on the side is revoked.
+  return Boolean(san?.anyRevoked);
+}
+function isEntryRevoked(idx, filePath, side, entry, nodeId, san, textValue = '') {
+  if (!san?.hasSide) return true;
+  if (Number.isSafeInteger(entry?.endLine) && entry.endLine >= entry.line) {
+    return isRangeRevoked(idx, filePath, side, entry.line, entry.endLine, nodeId);
+  }
+  if (idx.isLineRevoked(filePath, side, entry.line, nodeId)) return true;
+  if (!san.anyRevoked) return false;
+  // Legacy models without endLine: allow only if the entire text can be verified on the single permitted line.
+  const normSingle = String(textValue || '').replace(/\s+/g, ' ').trim();
+  if (!normSingle) return true;
+  const lineStart = Number.isSafeInteger(san.startLine) && san.startLine > 0 ? san.startLine : 1;
+  const rawLines = String(san.code || '').replace(/\r\n/g, '\n').split('\n');
+  const lineIdx = Array.isArray(san.lineNumbers)
+    ? san.lineNumbers.indexOf(entry.line)
+    : entry.line - lineStart;
+  const singleLine = lineIdx >= 0 ? rawLines[lineIdx] : undefined;
+  if (typeof singleLine !== 'string' || singleLine.startsWith(REVOKED_LINE_SENTINEL)) return true;
+  return !singleLine.replace(/\s+/g, ' ').includes(normSingle);
 }
 function logic(n) {
   const idx = flowIndex();
   if (idx.isNodeExcluded(n)) return redactedBox();
-  return (
-    ['old', 'current']
-      .filter((side) => n[side])
-      .map((side) => {
-        const v = n[side];
-        return `<h4>${h(L(side === 'old' ? 'common.beforePr' : 'common.afterPr'))}</h4><div class="steps">${v.steps.map((s) => `<div><i>${ico(s.kind === 'branch' ? 'Split' : s.kind === 'return' ? 'Undo2' : 'CodeXml', 14)}</i><div><small>${h(L('ins.line', { line: s.line }))}${s.guard ? ' · ' + h(idx.maskLine(s.guard, n.path)) : ''}</small><code>${h(idx.maskLine(s.text, n.path))}</code></div></div>`).join('') || `<p>${h(L('ins.noSteps'))}</p>`}</div>`;
-      })
-      .join('') + `<p>${h(L('ins.stepsHint'))}</p>`
-  );
+  const blocks = ['old', 'current']
+    .map((side) => {
+      const v = n[side];
+      if (!v) return null;
+      const startLine = Number.isSafeInteger(v.line) && v.line > 0 ? v.line : 1;
+      const san = idx.sanitizeSideCode(v.code, n.path, side, startLine, n.id, {
+        statementSpans: v.statementSpans,
+        isModule: n.kind === 'module',
+      });
+      if (!san.hasSide) return null;
+      san.startLine = startLine;
+      const safeSteps = (v.steps || []).filter(
+        (s) => !isEntryRevoked(idx, n.path, side, s, n.id, san, s.text),
+      );
+      return `<h4>${h(L(side === 'old' ? 'common.beforePr' : 'common.afterPr'))}</h4><div class="steps">${safeSteps.map((s) => {
+        const showGuard = s.guard && !isGuardRevoked(idx, n.path, side, s, n.id, san);
+        return `<div><i>${ico(s.kind === 'branch' ? 'Split' : s.kind === 'return' ? 'Undo2' : 'CodeXml', 14)}</i><div><small>${h(L('ins.line', { line: s.line }))}${showGuard ? ' · ' + h(idx.maskLine(s.guard, n.path)) : ''}</small><code>${h(idx.maskLine(s.text, n.path))}</code></div></div>`;
+      }).join('') || `<p>${h(L('ins.noSteps'))}</p>`}</div>`;
+    })
+    .filter(Boolean);
+  if (blocks.length === 0) return redactedBox();
+  return blocks.join('') + `<p>${h(L('ins.stepsHint'))}</p>`;
 }
 function pathView(p) {
   const idx = flowIndex();
@@ -2056,37 +2289,101 @@ function connections(n) {
   const idx = flowIndex();
   if (idx.isNodeExcluded(n)) return redactedBox();
   const edges = model.edges.filter((e) => e.from === n.id || e.to === n.id);
-  return (
-    edges
-      .map((e) => {
-        const outgoing = e.from === n.id,
-          target = outgoing ? e.to : e.from,
-          targetNode = byId(target),
-          fromNode = byId(e.from),
-          targetExcluded = idx.isNodeExcluded(targetNode || target);
-        const label = L(
-          e.kind === 'ref' ? (outgoing ? 'ins.refOut' : 'ins.refIn') : outgoing ? 'ins.callOut' : 'ins.callIn',
-        );
-        return `<div class="connection"><small>${h(label)} · ${h(stateText(e.state))}</small>
-      ${btn('related', h(safeNodeName(targetNode, idx)), 'Route', 'link', at(indexOf(target)))}
-      ${['old', 'current']
-        .filter((side) => e[side] && (side === 'current' || e.state !== 'same'))
-        .map((side) =>
-          e[side]
-            .map((s) => {
-              const sideName = L(side === 'old' ? 'common.before' : 'common.after');
-              if (targetExcluded) {
-                return `<code>${h(sideName)} · ${h(L('common.maskedLink'))}</code>`;
-              }
-              const guard = s.guard ? L('ins.if', { guard: idx.maskLine(s.guard, fromNode?.path) }) : '';
-              return `<code>${h(sideName)} L${h(s.line)} · ${h(guard)}${h(idx.maskLine(s.invocation, fromNode?.path))}</code>`;
+  const rendered = edges
+    .map((e) => {
+      const outgoing = e.from === n.id,
+        target = outgoing ? e.to : e.from,
+        targetNode = byId(target),
+        fromNode = byId(e.from),
+        fromExcluded = Boolean(fromNode && idx.isNodeExcluded(fromNode)),
+        targetExcluded = idx.isNodeExcluded(targetNode || target);
+      if (fromExcluded) return '';
+      const renderSideRows = (side) => {
+        if (!Array.isArray(e[side]) || e[side].length === 0) return '';
+        const fromSideObj = fromNode?.[side];
+        const fromStart = Number.isSafeInteger(fromSideObj?.line) && fromSideObj.line > 0 ? fromSideObj.line : 1;
+        const fromSan = fromSideObj
+          ? idx.sanitizeSideCode(fromSideObj.code, fromNode.path, side, fromStart, fromNode.id, {
+              statementSpans: fromSideObj.statementSpans,
+              isModule: fromNode.kind === 'module',
             })
-            .join(''),
-        )
-        .join('')}</div>`;
-      })
-      .join('') || `<p>${h(L('ins.noLinks'))}</p>`
-  );
+          : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '', lineNumbers: [] };
+        fromSan.startLine = fromStart;
+        const targetSideObj = targetNode?.[side];
+        const targetStart = Number.isSafeInteger(targetSideObj?.line) && targetSideObj.line > 0 ? targetSideObj.line : 1;
+        const targetEnd =
+          typeof targetSideObj?.code === 'string' && targetSideObj.code.length > 0
+            ? targetStart + targetSideObj.code.replace(/\r\n/g, '\n').split('\n').length - 1
+            : targetStart;
+        const targetSideRevoked = Boolean(
+          targetExcluded ||
+            (targetNode &&
+              (!targetSideObj ||
+                idx.isSideFullyRevoked(targetNode.path, side, {
+                  startLine: targetStart,
+                  endLine: targetEnd,
+                  nodeId: targetNode.id,
+                  statementSpans: targetNode.kind === 'module' ? targetSideObj.statementSpans : null,
+                }))),
+        );
+        // Never emit masked rows or keep a target card alive for a revoked target side.
+        if (!fromSan.hasSide || targetSideRevoked) return '';
+        const viaEntries = model?.contextMeta?.edgeSiteViaPaths?.[side];
+        const viaMatch = Array.isArray(viaEntries)
+          ? viaEntries.find(
+              (entry) =>
+                entry &&
+                entry.from === e.from &&
+                entry.to === e.to &&
+                (e.kind ? entry.kind === e.kind : entry.kind !== 'ref'),
+            )
+          : null;
+        const viaSites = Array.isArray(viaMatch?.sites) ? viaMatch.sites : null;
+        return e[side]
+          .filter((s, siteIdx) => {
+            if (!s || s.viaRevoked === true || s.invocation === '[REDACTED]') return false;
+            if (viaSites && viaSites.length > 0) {
+              const vs =
+                viaSites.find((v) => v && v.siteIndex === siteIdx) ||
+                (Number.isSafeInteger(s.line) && s.line > 0
+                  ? viaSites.find((v) => v && v.line === s.line)
+                  : null) ||
+                viaSites[siteIdx] ||
+                null;
+              if (vs?.viaRevoked === true) return false;
+              if (Array.isArray(vs?.viaPaths) && vs.viaPaths.some((vp) => idx.isLineRevoked(vp, side, 0))) {
+                return false;
+              }
+            }
+            return !isEntryRevoked(idx, fromNode?.path || '', side, s, fromNode?.id || null, fromSan, s.invocation);
+          })
+          .map((s) => {
+            const sideName = L(side === 'old' ? 'common.before' : 'common.after');
+            const showGuard =
+              s.guard && !isGuardRevoked(idx, fromNode?.path || '', side, s, fromNode?.id || null, fromSan);
+            const guard = showGuard ? L('ins.if', { guard: idx.maskLine(s.guard, fromNode?.path) }) : '';
+            return `<code>${h(sideName)} L${h(s.line)} · ${h(guard)}${h(idx.maskLine(s.invocation, fromNode?.path))}</code>`;
+          })
+          .join('');
+      };
+      let sideRows = '';
+      if (e.state !== 'same') {
+        sideRows = ['old', 'current'].map(renderSideRows).join('');
+      } else {
+        sideRows = renderSideRows('current') || renderSideRows('old');
+      }
+      // Omit the entire connection card when no call site remains permitted.
+      if (!sideRows) return '';
+      const label = L(
+        e.kind === 'ref' ? (outgoing ? 'ins.refOut' : 'ins.refIn') : outgoing ? 'ins.callOut' : 'ins.callIn',
+      );
+      return `<div class="connection"><small>${h(label)} · ${h(stateText(e.state))}</small>
+      ${btn('related', h(safeNodeName(targetNode, idx)), 'Route', 'link', at(indexOf(target)))}
+      ${sideRows}</div>`;
+    })
+    .filter(Boolean)
+    .join('');
+  return rendered || `<p>${h(L('ins.noLinks'))}</p>`;
 }
 function inspector() {
   const idx = flowIndex();
@@ -2132,7 +2429,41 @@ function inspector() {
       'view',
     )}
     ${panel.view === 'diff' ? diff(n) : panel.view === 'logic' ? logic(n) : connections(n)}
-    ${!nodeExcluded && current?.unresolved ? `<p>${h(L('ins.unresolved', { count: current.unresolved, examples: current.examples.map((e) => idx.maskLine(e.name, n.path) + ' L' + e.line).join(', ') }))}</p>` : ''}
+    ${(() => {
+      if (nodeExcluded) return '';
+      const curStart = Number.isSafeInteger(n.current?.line) && n.current.line > 0 ? n.current.line : 1;
+      const oldStart = Number.isSafeInteger(n.old?.line) && n.old.line > 0 ? n.old.line : 1;
+      const sanCur = n.current
+        ? idx.sanitizeSideCode(n.current.code, n.path, 'current', curStart, n.id, {
+            statementSpans: n.current.statementSpans,
+            isModule: n.kind === 'module',
+          })
+        : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '', lineNumbers: [] };
+      sanCur.startLine = curStart;
+      const sanOld = n.old
+        ? idx.sanitizeSideCode(n.old.code, n.path, 'old', oldStart, n.id, {
+            statementSpans: n.old.statementSpans,
+            isModule: n.kind === 'module',
+          })
+        : { hasSide: false, anyRevoked: true, revokedLines: new Set(), code: '', lineNumbers: [] };
+      sanOld.startLine = oldStart;
+      const activeSide = sanCur.hasSide ? 'current' : sanOld.hasSide ? 'old' : null;
+      if (!activeSide) return '';
+      const activeData = activeSide === 'current' ? n.current : n.old;
+      const san = activeSide === 'current' ? sanCur : sanOld;
+      if (!activeData?.unresolved) return '';
+      const rawExamples = Array.isArray(activeData.examples) ? activeData.examples : [];
+      const safeExamples = rawExamples.filter(
+        (e) => !isEntryRevoked(idx, n.path, activeSide, e, n.id, san, e.name),
+      );
+      if (safeExamples.length === 0) return '';
+      // Report exact unresolved total when no revocation affected the side; never leak revoked counts.
+      const displayCount =
+        !san.anyRevoked && safeExamples.length === rawExamples.length
+          ? activeData.unresolved
+          : safeExamples.length;
+      return `<p>${h(L('ins.unresolved', { count: displayCount, examples: safeExamples.map((e) => idx.maskLine(e.name, n.path) + ' L' + e.line).join(', ') }))}</p>`;
+    })()}
     ${
       !r
         ? `<h4>${h(L('ins.related'))}</h4>${
@@ -2174,6 +2505,7 @@ function close() {
   dialog.close();
   terminateWorker();
   if (startFlow.getState().view === 'review') startFlow.invalidatePendingLoad();
+  restoreFlowGroupsReturnAnchor();
 }
 dialog.oncancel = () => close();
 const editTask = () =>
@@ -2758,22 +3090,110 @@ function search(link = false) {
   $('#query').oninput = update;
   update();
 }
+function renderFlowGroupsSection() {
+  const fgEl = $('#flow-groups');
+  if (fgEl && latestFlowGroups) {
+    fgEl.innerHTML = renderFlowGroups(latestFlowGroups, {
+      tab: flowGroupsTab,
+      expanded: flowGroupsExpanded,
+      collapsed: flowGroupsCollapsed,
+      lang: currentLang,
+    });
+  }
+}
+function restoreFlowGroupsReturnAnchor() {
+  if (!fgReturnAnchor) return;
+  const anchor = fgReturnAnchor;
+  fgReturnAnchor = null;
+  flowGroupsTab = anchor.tab;
+  flowGroupsExpanded = anchor.expanded;
+  flowGroupsCollapsed = anchor.collapsed;
+  renderFlowGroupsSection();
+  const wx = clampScrollPosition(
+    anchor.scrollX,
+    document.documentElement.scrollWidth,
+    window.innerWidth,
+  );
+  const wy = clampScrollPosition(
+    anchor.scrollY,
+    document.documentElement.scrollHeight,
+    window.innerHeight,
+  );
+  window.scrollTo({ left: wx, top: wy, behavior: 'instant' });
+  const triggerEl = anchor.triggerKey
+    ? document.querySelector(`[data-fg-trigger="${CSS.escape(anchor.triggerKey)}"]`)
+    : null;
+  if (triggerEl && !dialog.open) {
+    triggerEl.focus({ preventScroll: true });
+  }
+}
+function findFlowGroupsItemById(fgId) {
+  if (!latestFlowGroups || !fgId) return null;
+  for (const fl of latestFlowGroups.flows || []) {
+    for (const m of fl.members || []) {
+      if (m.id === fgId || m.unitId === fgId) return m;
+    }
+  }
+  for (const sh of latestFlowGroups.sharedChanges || []) {
+    if (sh.id === fgId) return sh;
+  }
+  for (const ua of latestFlowGroups.unassigned || []) {
+    if (ua.id === fgId) return ua;
+  }
+  return null;
+}
+function openFlowGroupsSideSwitch(item, activeSide) {
+  if (!item || (!item.curTarget && !item.oldTarget)) return '';
+  if (!(item.curTarget && item.oldTarget)) return '';
+  return `<div class="fg-side-switch">
+    <button type="button" class="btn ${activeSide === 'current' ? 'primary' : 'outline'} tiny" data-action="fg-switch-side" data-id="${h(item.id)}" data-side="current">${h(L('fg.action.openCurrentSide', { span: item.curSpanText || item.spanText }))}</button>
+    <button type="button" class="btn ${activeSide === 'old' ? 'primary' : 'outline'} tiny" data-action="fg-switch-side" data-id="${h(item.id)}" data-side="old">${h(L('fg.action.openOldSide', { span: item.oldSpanText || item.spanText }))}</button>
+  </div>`;
+}
 function showFile(i, citation) {
   const idx = flowIndex();
   const f = model.files[i],
     viewed = review.viewed.includes(f.path);
-  const excluded = idx.isPathExcluded(f.path);
+  const pathExcluded = idx.isPathExcluded(f.path);
+  const citeRevoked = Boolean(
+    citation &&
+      Number.isSafeInteger(citation.line) &&
+      citation.line > 0 &&
+      idx.isLineRevoked(f.path, citation.side || 'current', citation.line, citation.nodeId || null),
+  );
+  const sanOld = pathExcluded
+    ? { code: '', hasSide: false, anyRevoked: true, revokedLines: new Set() }
+    : idx.sanitizeSideCode(idx.maskCode(f.old, f.path), f.path, 'old', 1);
+  const sanCur = pathExcluded
+    ? { code: '', hasSide: false, anyRevoked: true, revokedLines: new Set() }
+    : idx.sanitizeSideCode(idx.maskCode(f.current, f.path), f.path, 'current', 1);
+  const excluded = pathExcluded || citeRevoked || (!sanOld.hasSide && !sanCur.hasSide);
+  const anyRevoked = sanOld.anyRevoked || sanCur.anyRevoked;
   const code = excluded
     ? ''
-    : sourceLines(idx.maskCode(f.old, f.path), idx.maskCode(f.current, f.path), 1, 1, f.path, true, citation, {
-        hasOld: Boolean(f.old),
-        hasCurrent: Boolean(f.current),
-      });
+    : sourceLines(
+        sanOld.code,
+        sanCur.code,
+        1,
+        1,
+        f.path,
+        true,
+        citation,
+        {
+          hasOld: sanOld.hasSide,
+          hasCurrent: sanCur.hasSide,
+        },
+        {
+          revokedOldLines: sanOld.revokedLines,
+          revokedCurLines: sanCur.revokedLines,
+        },
+      );
+  const sideSwitchHtml = !excluded && !anyRevoked && citation?.fgSideSwitch ? citation.fgSideSwitch : '';
   modal(
-    h(excluded ? L('common.maskedPath') : f.path),
+    h(pathExcluded ? L('common.maskedPath') : f.path),
     excluded
       ? redactedBox()
-      : `${citation?.oldSnapshot ? renderOldSnapshotBanner(citation.oldHeadSha, citation.newHeadSha, currentLang) : ''}<div class="row">${colorCount(f)}<small>${h(L('modal.clickLineToNote'))}</small></div>
+      : `${citation?.oldSnapshot ? renderOldSnapshotBanner(citation.oldHeadSha, citation.newHeadSha, currentLang) : ''}${sideSwitchHtml}<div class="row">${anyRevoked ? '' : colorCount(f)}<small>${h(L('modal.clickLineToNote'))}</small></div>
     ${citationHeader(citation)}<div class="codebox full">${code}</div>`,
     (i > 0 ? btn('file', h(L('modal.prevFile')), '', 'outline', at(i - 1)) : '') +
       (i < model.files.length - 1 ? btn('file', h(L('modal.nextFile')), '', 'outline', at(i + 1)) : '') +
@@ -2782,7 +3202,7 @@ function showFile(i, citation) {
         : btn('viewed', h(L(viewed ? 'modal.unmarkViewed' : 'modal.markViewed')), viewed ? 'Undo2' : 'Check', 'primary', at(i))),
     true,
   );
-  if (!excluded && citation) document.querySelector('#dialog .line.cited')?.scrollIntoView({ block: 'nearest' });
+  if (!excluded && citation) document.querySelector('#dialog .line.cited')?.scrollIntoView({ block: 'center' });
 }
 function note(location = L('modal.generalNote'), i = -1, prefillText = '') {
   const idx = flowIndex();
@@ -2830,6 +3250,8 @@ function refreshAdvice() {
       lang: currentLang,
     });
   }
+  latestFlowGroups = buildFlowGroups(model, rows, review, result, latestOverview, { lang: currentLang });
+  renderFlowGroupsSection();
   if (!$('#export-advice')) {
     const prevOffset = $('#cases .ev-grid')?.scrollTop;
     $('#cases').innerHTML = dashboard(result, model, review, showAllCases, foldCases, currentLang);
@@ -3041,6 +3463,12 @@ function inspect(data) {
   }
 }
 function closeInspector() {
+  if (fgReturnAnchor) {
+    panel = null;
+    refresh();
+    restoreFlowGroupsReturnAnchor();
+    return;
+  }
   const anchor = returnAnchor;
   returnAnchor = null;
   panel = null;
@@ -3414,6 +3842,141 @@ document.addEventListener('click', async (e) => {
     case 'advice':
       showAdvice();
       break;
+    case 'fg-tab': {
+      flowGroupsTab = ['priority', 'risk', 'shared', 'unassigned'].includes(val) ? val : 'priority';
+      flowGroupsExpanded = false;
+      renderFlowGroupsSection();
+      break;
+    }
+    case 'fg-expand': {
+      flowGroupsExpanded = !flowGroupsExpanded;
+      renderFlowGroupsSection();
+      break;
+    }
+    case 'fg-collapse': {
+      flowGroupsCollapsed = !flowGroupsCollapsed;
+      renderFlowGroupsSection();
+      break;
+    }
+    case 'fg-scope': {
+      const scopeBar = $('#gh-scope-bar') || $('#lg-scope-bar') || $('#ghpriv-scope-bar');
+      if (scopeBar) scopeBar.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      break;
+    }
+    case 'fg-ci-scope': {
+      const ciId = b.dataset.fgCiId || '';
+      if (meta?.github?.ci) {
+        if (panel !== null || tab !== 'checks') {
+          panel = null;
+          tab = 'checks';
+          side();
+        }
+        const ciCard = $('#side #gh-ci-card') || $('#side .gh-ci-card');
+        if (ciCard) {
+          for (const prev of document.querySelectorAll('#side .is-selected-ci')) {
+            prev.classList.remove('is-selected-ci');
+          }
+          const details = ciCard.querySelector('details[data-detail-id="ci-list"]');
+          if (details) details.open = true;
+          const targetEl =
+            (ciId ? ciCard.querySelector(`[data-ci-id="${CSS.escape(ciId)}"]`) : null) || ciCard;
+          targetEl.classList.add('is-selected-ci');
+          targetEl.setAttribute('tabindex', '-1');
+          targetEl.scrollIntoView({ behavior: 'instant', block: 'center' });
+          targetEl.focus({ preventScroll: true });
+        }
+        break;
+      }
+      overviewFilter = 'blockers';
+      const ovEl = $('#risk-overview');
+      if (ovEl && latestOverview) {
+        ovEl.innerHTML = renderRiskOverview(latestOverview, { filter: overviewFilter, lang: currentLang });
+        ovEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      break;
+    }
+    case 'fg-switch-side': {
+      const item = findFlowGroupsItemById(b.dataset.id);
+      if (!item) break;
+      const reqSide = b.dataset.side === 'old' ? 'old' : 'current';
+      const tg = reqSide === 'old' ? item.oldTarget : item.curTarget;
+      if (!tg || tg.type !== 'file' || !model.files[tg.fileIndex]) break;
+      if (flowIndex().isLineRevoked(tg.path, tg.side, tg.line, tg.nodeId || null)) break;
+      const rangeStr = tg.endLine && tg.endLine > tg.line ? `${tg.line}-${tg.endLine}` : `${tg.line}`;
+      const oldMeta = tg.oldSnapshot
+        ? { oldSnapshot: true, oldHeadSha: tg.oldHeadSha || '', newHeadSha: tg.newHeadSha || '' }
+        : {};
+      const citeObj = {
+        evidence: true,
+        title: item.title || item.symbol || tg.path,
+        location: `${tg.path}:${rangeStr}${tg.side === 'old' ? ' (trước PR)' : ''}`,
+        quote: item.reason || '',
+        file: tg.path,
+        path: tg.path,
+        line: tg.line,
+        endLine: tg.endLine || tg.line,
+        side: tg.side,
+        fgSideSwitch: openFlowGroupsSideSwitch(item, tg.side),
+        ...oldMeta,
+      };
+      showFile(tg.fileIndex, citeObj);
+      break;
+    }
+    case 'fg-go': {
+      const item = findFlowGroupsItemById(b.dataset.id);
+      if (!item) break;
+      const reqSide = b.dataset.side === 'old' ? 'old' : b.dataset.side === 'current' ? 'current' : '';
+      const tg =
+        reqSide === 'old' && item.oldTarget
+          ? item.oldTarget
+          : reqSide === 'current' && item.curTarget
+            ? item.curTarget
+            : item.target || item.curTarget || item.oldTarget;
+      if (!tg || (tg.type !== 'node' && tg.type !== 'file')) break;
+      const fgIdx = flowIndex();
+      if (
+        fgIdx.isPathExcluded(tg.path) ||
+        (tg.line > 0 && fgIdx.isLineRevoked(tg.path, tg.side || 'current', tg.line, tg.nodeId || null))
+      ) {
+        break;
+      }
+      fgReturnAnchor = {
+        tab: flowGroupsTab,
+        expanded: flowGroupsExpanded,
+        collapsed: flowGroupsCollapsed,
+        scrollX: window.scrollX || 0,
+        scrollY: window.scrollY || 0,
+        triggerKey: b.dataset.fgTrigger || '',
+      };
+      const rangeStr = tg.endLine && tg.endLine > tg.line ? `${tg.line}-${tg.endLine}` : `${tg.line}`;
+      const oldMeta = tg.oldSnapshot
+        ? { oldSnapshot: true, oldHeadSha: tg.oldHeadSha || '', newHeadSha: tg.newHeadSha || '' }
+        : {};
+      const citeObj =
+        tg.line > 0
+          ? {
+              evidence: true,
+              title: item.title || item.symbol || tg.path,
+              location: `${tg.path}:${rangeStr}${tg.side === 'old' ? ' (trước PR)' : ''}`,
+              quote: item.membershipNote || item.reason || '',
+              file: tg.path,
+              path: tg.path,
+              line: tg.line,
+              endLine: tg.endLine || tg.line,
+              side: tg.side || 'current',
+              fgSideSwitch: tg.type === 'file' ? openFlowGroupsSideSwitch(item, tg.side || 'current') : '',
+              ...oldMeta,
+            }
+          : null;
+      if (tg.type === 'node' && nodes.has(tg.nodeId)) {
+        inspect({ node: tg.nodeId, citation: citeObj, view: 'diff', ...oldMeta });
+      } else if (tg.type === 'file' && Number.isInteger(tg.fileIndex) && model.files[tg.fileIndex]) {
+        showFile(tg.fileIndex, citeObj || (tg.oldSnapshot ? oldMeta : null));
+      } else {
+        fgReturnAnchor = null;
+      }
+      break;
+    }
     case 'bsum-tab': {
       summaryTab = ['behavior', 'flows', 'questions'].includes(val) ? val : 'behavior';
       summaryExpanded = false;

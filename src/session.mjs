@@ -337,11 +337,13 @@ function sanitizeContextMeta(contextMeta, effectiveScope, redactedNodeIds, revok
               const rawVia = Array.isArray(site.viaPaths) ? site.viaPaths : [];
               const filteredVia = rawVia.filter((vp) => !isPathInRevokedScope(vp, effectiveScope));
               const removedVia = filteredVia.length !== rawVia.length;
+              const viaRevoked = Boolean(site.viaRevoked || removedVia);
               if (removedVia) changed = true;
               return {
                 ...site,
                 viaPaths: filteredVia,
-                resolved: removedVia ? false : Boolean(site.resolved),
+                resolved: viaRevoked ? false : Boolean(site.resolved),
+                ...(viaRevoked ? { viaRevoked: true } : {}),
               };
             })
           : [];
@@ -1441,6 +1443,75 @@ function redactLinesInCode(code, startLine, spanStart, spanEnd) {
   return lines.join('\n');
 }
 
+function spanOverlaps(startLine, endLine, rs) {
+  return startLine <= rs.endLine && endLine >= rs.startLine;
+}
+
+function anySpanOverlaps(startLine, endLine, spans) {
+  return spans.some((rs) => spanOverlaps(startLine, endLine, rs));
+}
+
+function redactModuleCodeBySpans(code, statementSpans, spans) {
+  if (typeof code !== 'string') return { code: '', statementSpans: [], touched: spans.length > 0 };
+  const lines = code.replace(/\r\n/g, '\n').split('\n');
+  const survivingLines = [];
+  const survivingSpans = [];
+  let cursor = 0;
+  let touched = false;
+  for (const st of statementSpans) {
+    const s = Number.isSafeInteger(st?.line) && st.line > 0 ? st.line : 0;
+    const e = Number.isSafeInteger(st?.endLine) && st.endLine >= s ? st.endLine : s;
+    const spanLen = s > 0 ? e - s + 1 : 0;
+    if (spanLen <= 0 || cursor + spanLen > lines.length) {
+      // Unaligned statement metadata cannot be safely verified line-by-line; fail closed.
+      return { code: '', statementSpans: [], touched: true };
+    }
+    let curRunStart = null;
+    for (let offset = 0; offset < spanLen; offset++) {
+      const realLn = s + offset;
+      if (anySpanOverlaps(realLn, realLn, spans)) {
+        // Drop both the code line and its coordinate so survivingLines and survivingSpans stay 1-to-1 aligned.
+        touched = true;
+        if (curRunStart !== null) {
+          survivingSpans.push({ line: curRunStart, endLine: realLn - 1 });
+          curRunStart = null;
+        }
+      } else {
+        survivingLines.push(lines[cursor + offset]);
+        if (curRunStart === null) curRunStart = realLn;
+      }
+    }
+    if (curRunStart !== null) {
+      survivingSpans.push({ line: curRunStart, endLine: e });
+    }
+    cursor += spanLen;
+  }
+  // Trailing unmapped lines (if any) cannot be verified against coordinates; drop when redaction is active.
+  if (cursor < lines.length && spans.length > 0) {
+    touched = true;
+  }
+  return { code: survivingLines.join('\n'), statementSpans: survivingSpans, touched };
+}
+
+function getSafeSingleLineText(rawCode, startLine, targetLine, statementSpans = null) {
+  if (typeof rawCode !== 'string' || !Number.isSafeInteger(targetLine) || targetLine < 1) return null;
+  const lines = rawCode.replace(/\r\n/g, '\n').split('\n');
+  if (Array.isArray(statementSpans) && statementSpans.length > 0) {
+    let cursor = 0;
+    for (const st of statementSpans) {
+      const s = Number.isSafeInteger(st?.line) && st.line > 0 ? st.line : 0;
+      const e = Number.isSafeInteger(st?.endLine) && st.endLine >= s ? st.endLine : s;
+      const len = s > 0 ? e - s + 1 : 0;
+      if (len <= 0 || cursor + len > lines.length) return null;
+      if (targetLine >= s && targetLine <= e) return lines[cursor + (targetLine - s)] ?? null;
+      cursor += len;
+    }
+    return null;
+  }
+  const idx = targetLine - startLine;
+  return idx >= 0 && idx < lines.length ? lines[idx] : null;
+}
+
 export function describeExportPayload(model, review, advice, withNotes = false, opts = {}) {
   const effectiveScope = collectEffectiveRevokedScope(review, opts.revokedScope);
   const hasRevoked =
@@ -1503,8 +1574,47 @@ function sanitizeModelCore(
   effectiveScope,
   redactOpts,
   redactions,
-  { includeSpans = false, priorTokens = null } = {},
+  { includeSpans = false, priorTokens = null, contextMeta = null } = {},
 ) {
+  // Capture original per-side line spans and name indexes before nodes[] are mutated.
+  const origNodeSideSpans = new Map();
+  const origNodesByPathName = new Map();
+  const origNodesByName = new Map();
+  if (Array.isArray(target.nodes)) {
+    for (const node of target.nodes) {
+      if (!node || typeof node.id !== 'string' || !node.id) continue;
+      const entry = { old: [], current: [] };
+      for (const side of ['old', 'current']) {
+        const v = node[side];
+        if (!v) continue;
+        if (node.kind === 'module' && Array.isArray(v.statementSpans) && v.statementSpans.length > 0) {
+          for (const sp of v.statementSpans) {
+            if (sp && Number.isSafeInteger(sp.line) && sp.line > 0) {
+              const endLine = Number.isSafeInteger(sp.endLine) && sp.endLine >= sp.line ? sp.endLine : sp.line;
+              entry[side].push({ startLine: sp.line, endLine });
+            }
+          }
+        } else if (Number.isSafeInteger(v.line) && v.line > 0) {
+          const lineCount =
+            typeof v.code === 'string' && v.code.length > 0
+              ? v.code.replace(/\r\n/g, '\n').split('\n').length
+              : 1;
+          entry[side].push({ startLine: v.line, endLine: v.line + Math.max(lineCount - 1, 0) });
+        }
+      }
+      origNodeSideSpans.set(node.id, entry);
+      const normNodePath = normalizeRelativePath(node.path || '');
+      if (typeof node.name === 'string' && node.name && node.name !== '[REDACTED]') {
+        if (normNodePath) {
+          const pnKey = `${normNodePath}\0${node.name}`;
+          if (!origNodesByPathName.has(pnKey)) origNodesByPathName.set(pnKey, []);
+          origNodesByPathName.get(pnKey).push({ id: node.id, path: normNodePath, spans: entry });
+        }
+        if (!origNodesByName.has(node.name)) origNodesByName.set(node.name, []);
+        origNodesByName.get(node.name).push({ id: node.id, path: normNodePath, spans: entry });
+      }
+    }
+  }
   // 1. Redact revoked files and spans in files[]. Check excluded scope BEFORE recognizing prior tokens.
   for (const file of target.files || []) {
     if (!file || typeof file.path !== 'string') continue;
@@ -1594,27 +1704,101 @@ function sanitizeModelCore(
         v.code = '';
         v.steps = [];
         if (Array.isArray(v.examples)) v.examples = [];
+        if (Array.isArray(v.statementSpans)) v.statementSpans = [];
+        if (v.unresolved !== undefined) v.unresolved = 0;
         redactions.push({ kind: 'node', path: anonPath, nodeId: effectiveNodeId, side, reason: 'revoked_scope' });
       } else {
         if (includeSpans) {
           const startLine = Number.isSafeInteger(v.line) ? v.line : 1;
           const codeLines = typeof v.code === 'string' ? v.code.replace(/\r\n/g, '\n').split('\n') : [];
           const endLine = startLine + Math.max(codeLines.length - 1, 0);
+          // Match by path/nodeId/side WITHOUT pre-filtering on startLine + codeLines.length - 1
+          // (module nodes concatenate non-contiguous statements so their real lines can exceed that range).
           const matchingSpans = effectiveScope.revokedSpans.filter((rs) => {
             if (rs.path && rs.path !== normalizeRelativePath(node.path)) return false;
             if (rs.nodeId && rs.nodeId !== effectiveNodeId && !redactedNodeIds.has(rs.nodeId)) return false;
             if (rs.side && rs.side !== side) return false;
-            return rs.startLine <= endLine && rs.endLine >= startLine;
+            return true;
           });
           if (matchingSpans.length > 0) {
-            for (const rs of matchingSpans) {
-              v.code = redactLinesInCode(v.code, startLine, rs.startLine, rs.endLine);
-              if (Array.isArray(v.steps)) {
-                v.steps = v.steps.filter((st) => st.line < rs.startLine || st.line > rs.endLine);
+            let anyRedactedOnSide = false;
+            const isModule = node.kind === 'module';
+            const origStatementSpans = Array.isArray(v.statementSpans) ? v.statementSpans : null;
+            if (isModule) {
+              if (origStatementSpans && origStatementSpans.length > 0) {
+                const modRed = redactModuleCodeBySpans(v.code, origStatementSpans, matchingSpans);
+                v.code = modRed.code;
+                v.statementSpans = modRed.statementSpans;
+                if (modRed.statementSpans.length > 0) {
+                  v.line = modRed.statementSpans[0].line;
+                }
+                anyRedactedOnSide = modRed.touched;
+              } else {
+                // Legacy module node without statementSpans cannot prove which lines belong to matchingSpans: fail closed.
+                v.code = '';
+                v.steps = [];
+                if (Array.isArray(v.examples)) v.examples = [];
+                if (v.unresolved !== undefined) v.unresolved = 0;
+                anyRedactedOnSide = true;
               }
-              if (Array.isArray(v.examples)) {
-                v.examples = v.examples.filter((ex) => ex.line < rs.startLine || ex.line > rs.endLine);
+            } else {
+              for (const rs of matchingSpans) {
+                if (spanOverlaps(startLine, endLine, rs)) {
+                  v.code = redactLinesInCode(v.code, startLine, rs.startLine, rs.endLine);
+                  anyRedactedOnSide = true;
+                }
               }
+            }
+            const activeSpans = isModule ? v.statementSpans : null;
+
+            if (Array.isArray(v.steps)) {
+              v.steps = v.steps
+                .filter((st) => {
+                  if (!st || !Number.isSafeInteger(st.line)) return false;
+                  const hasEnd = Number.isSafeInteger(st.endLine) && st.endLine >= st.line;
+                  if (hasEnd) return !anySpanOverlaps(st.line, st.endLine, matchingSpans);
+                  if (anySpanOverlaps(st.line, st.line, matchingSpans)) return false;
+                  if (!anyRedactedOnSide) return true;
+                  // Legacy step without endLine: allow only if full normalized text verifies on the surviving single line.
+                  const normText = String(st.text || '').replace(/\s+/g, ' ').trim();
+                  if (!normText) return false;
+                  const single = getSafeSingleLineText(v.code, startLine, st.line, activeSpans);
+                  return typeof single === 'string' && single.replace(/\s+/g, ' ').includes(normText);
+                })
+                .map((st) => {
+                  if (!st.guard) return st;
+                  const hasGuardSpans = Array.isArray(st.guardSpans) && st.guardSpans.length > 0;
+                  if (hasGuardSpans) {
+                    const guardHit = st.guardSpans.some(
+                      (sp) => Array.isArray(sp) && sp.length >= 2 && anySpanOverlaps(sp[0], sp[1], matchingSpans),
+                    );
+                    if (guardHit) return { ...st, guard: '', guardSpans: [] };
+                    return st;
+                  }
+                  if (anyRedactedOnSide) return { ...st, guard: '' };
+                  return st;
+                });
+            }
+
+            if (Array.isArray(v.examples)) {
+              const prevCount = v.examples.length;
+              v.examples = v.examples.filter((ex) => {
+                if (!ex || !Number.isSafeInteger(ex.line)) return false;
+                const hasEnd = Number.isSafeInteger(ex.endLine) && ex.endLine >= ex.line;
+                if (hasEnd) return !anySpanOverlaps(ex.line, ex.endLine, matchingSpans);
+                if (anySpanOverlaps(ex.line, ex.line, matchingSpans)) return false;
+                if (!anyRedactedOnSide) return true;
+                // Legacy example without endLine: allow only if full name verifies on the surviving single line.
+                const normName = String(ex.name || '').replace(/\s+/g, ' ').trim();
+                if (!normName) return false;
+                const single = getSafeSingleLineText(v.code, startLine, ex.line, activeSpans);
+                return typeof single === 'string' && single.replace(/\s+/g, ' ').includes(normName);
+              });
+              if (v.unresolved !== undefined && (anyRedactedOnSide || v.examples.length < prevCount)) {
+                v.unresolved = v.examples.length;
+              }
+            } else if (v.unresolved !== undefined && anyRedactedOnSide) {
+              v.unresolved = 0;
             }
           }
         }
@@ -1656,20 +1840,106 @@ function sanitizeModelCore(
       (toNode && isPathInRevokedScope(toNode.path, effectiveScope));
     for (const side of ['old', 'current']) {
       if (!Array.isArray(edge[side])) continue;
-      for (const site of edge[side]) {
+      const fromSideSpans =
+        includeSpans && fromNode
+          ? effectiveScope.revokedSpans.filter((rs) => {
+              if (rs.path && rs.path !== normalizeRelativePath(fromNode.path)) return false;
+              if (rs.nodeId && rs.nodeId !== fromNode.id && !redactedNodeIds.has(rs.nodeId)) return false;
+              if (rs.side && rs.side !== side) return false;
+              return true;
+            })
+          : [];
+      const viaSource = contextMeta || target.contextMeta;
+      const viaList = viaSource?.edgeSiteViaPaths?.[side];
+      const viaMatch = Array.isArray(viaList)
+        ? viaList.find(
+            (ve) =>
+              ve &&
+              ve.from === edge.from &&
+              ve.to === edge.to &&
+              (edge.kind ? ve.kind === edge.kind : ve.kind !== 'ref'),
+          )
+        : null;
+      const viaSites = Array.isArray(viaMatch?.sites) ? viaMatch.sites : null;
+      for (let siteIdx = 0; siteIdx < edge[side].length; siteIdx++) {
+        const site = edge[side][siteIdx];
         if (!site || typeof site !== 'object') continue;
-        const siteRevoked =
+        const siteStart = Number.isSafeInteger(site.line) && site.line > 0 ? site.line : 0;
+        const hasSiteEnd = Number.isSafeInteger(site.endLine) && site.endLine >= siteStart && siteStart > 0;
+        const siteEnd = hasSiteEnd ? site.endLine : siteStart;
+        const vs = viaSites
+          ? viaSites.find((v) => v && v.siteIndex === siteIdx) ||
+            (siteStart > 0 ? viaSites.find((v) => v && v.line === siteStart) : null) ||
+            viaSites[siteIdx] ||
+            null
+          : null;
+        // Persist boolean blocked marker when any intermediate viaPath is excluded so both
+        // sanitizeReportForOutput() and portable() -> importSession() stay fail-closed without storing excluded paths.
+        const siteViaRevoked = Boolean(
+          site.viaRevoked ||
+            vs?.viaRevoked ||
+            (Array.isArray(vs?.viaPaths) && vs.viaPaths.some((vp) => isPathInRevokedScope(vp, effectiveScope))),
+        );
+        let siteRevoked =
           edgeRevoked ||
+          siteViaRevoked ||
           (includeSpans &&
             fromNode &&
             isSpanInRevokedScope(
-              { path: fromNode.path, nodeId: fromNode.id, side, line: site.line },
+              {
+                path: fromNode.path,
+                nodeId: fromNode.id,
+                side,
+                line: siteStart || null,
+                ...(siteStart > 0 ? { span: { startLine: siteStart, endLine: siteEnd } } : {}),
+              },
               effectiveScope,
             ));
+        // Legacy call sites without endLine: when revocation touches the caller side, fail closed
+        // unless the full invocation (and expr) can be verified on the single surviving line.
+        if (!siteRevoked && includeSpans && fromNode && fromSideSpans.length > 0 && !hasSiteEnd) {
+          const fromSide = fromNode[side];
+          const normInvocation = String(site.invocation || '').replace(/\s+/g, ' ').trim();
+          const normExpr = String(site.expr || '').replace(/\s+/g, ' ').trim();
+          if (!fromSide || !siteStart || !normInvocation) {
+            siteRevoked = true;
+          } else {
+            const fromStart = Number.isSafeInteger(fromSide.line) && fromSide.line > 0 ? fromSide.line : 1;
+            const singleLine = getSafeSingleLineText(
+              fromSide.code,
+              fromStart,
+              siteStart,
+              fromNode.kind === 'module' ? fromSide.statementSpans : null,
+            );
+            const normSingle = typeof singleLine === 'string' ? singleLine.replace(/\s+/g, ' ') : '';
+            if (
+              !normSingle ||
+              !normSingle.includes(normInvocation) ||
+              (normExpr && !normSingle.includes(normExpr))
+            ) {
+              siteRevoked = true;
+            }
+          }
+        }
         if (siteRevoked) {
+          if (siteViaRevoked) site.viaRevoked = true;
           site.invocation = '[REDACTED]';
           site.guard = '';
+          if (Array.isArray(site.guardSpans)) site.guardSpans = [];
           site.expr = '';
+        } else if (site.guard && includeSpans && fromSideSpans.length > 0) {
+          const hasGuardSpans = Array.isArray(site.guardSpans) && site.guardSpans.length > 0;
+          if (hasGuardSpans) {
+            const guardHit = site.guardSpans.some(
+              (sp) => Array.isArray(sp) && sp.length >= 2 && anySpanOverlaps(sp[0], sp[1], fromSideSpans),
+            );
+            if (guardHit) {
+              site.guard = '';
+              site.guardSpans = [];
+            }
+          } else {
+            site.guard = '';
+          }
         }
       }
     }
@@ -1713,28 +1983,153 @@ function sanitizeModelCore(
       }
     }
     if (Array.isArray(target.metadata.checks)) {
+      const isNodeIdRevoked = (nid) => {
+        if (typeof nid !== 'string' || !nid) return false;
+        if (
+          redactedNodeIds.has(nid) ||
+          revokedNodeNewIds.has(nid) ||
+          isPathInRevokedScope(inferPathFromNodeId(nid), effectiveScope)
+        ) {
+          return true;
+        }
+        // Short symbol with no path/ID: if every matching node belongs to an excluded/revoked file, redact identifiers too.
+        if (!nid.includes('::') && !nid.includes('#')) {
+          const byName = origNodesByName.get(nid) || [];
+          if (
+            byName.length > 0 &&
+            byName.every(
+              (m) =>
+                isPathInRevokedScope(m.path, effectiveScope) ||
+                redactedNodeIds.has(m.id) ||
+                revokedNodeNewIds.has(m.id),
+            )
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
       for (const ch of target.metadata.checks) {
         if (!ch || typeof ch !== 'object') continue;
-        const symbolRevoked =
-          ch.symbol &&
-          (redactedNodeIds.has(ch.symbol) ||
-            revokedNodeNewIds.has(ch.symbol) ||
-            isPathInRevokedScope(inferPathFromNodeId(ch.symbol), effectiveScope));
-        if ((ch.path && isPathInRevokedScope(ch.path, effectiveScope)) || symbolRevoked) {
+        const pathRevoked = Boolean(ch.path && isPathInRevokedScope(ch.path, effectiveScope));
+        const symbolRevoked = isNodeIdRevoked(ch.symbol);
+        const entryNodeRevoked = isNodeIdRevoked(ch.entryNodeId);
+        const nodeIdRevoked = isNodeIdRevoked(ch.nodeId);
+        if (pathRevoked || symbolRevoked || entryNodeRevoked || nodeIdRevoked) {
           const anonPath = ch.path ? redactPathToken(ch.path) : undefined;
           if (anonPath) ch.path = anonPath;
           if (ch.symbol !== undefined) ch.symbol = '[REDACTED]';
+          if (ch.entryNodeId !== undefined) ch.entryNodeId = '[REDACTED]';
+          if (ch.nodeId !== undefined) ch.nodeId = '[REDACTED]';
           ch.name = '[REDACTED]';
           ch.detail = 'Đã lược nội dung do thu hồi phạm vi.';
           ch.suggestion = '';
           redactions.push({ kind: 'check', ...(anonPath ? { path: anonPath } : {}), reason: 'revoked_scope' });
-        } else if (ch.path && isSpanInRevokedScope({ path: ch.path, line: ch.line }, effectiveScope)) {
-          ch.detail = 'Đã lược nội dung do thu hồi phạm vi.';
-          ch.suggestion = '';
-          redactions.push({ kind: 'check', path: ch.path, reason: 'revoked_scope' });
         } else {
-          if (typeof ch.detail === 'string') ch.detail = redactSecrets(ch.detail, redactOpts);
-          if (typeof ch.suggestion === 'string') ch.suggestion = redactSecrets(ch.suggestion, redactOpts);
+          const effectivePath = normalizeRelativePath(
+            ch.path ||
+              inferPathFromNodeId(ch.entryNodeId) ||
+              inferPathFromNodeId(ch.nodeId) ||
+              inferPathFromNodeId(ch.symbol) ||
+              '',
+          );
+          const chSide =
+            ch.side === 'old' || ch.snapshot === 'old'
+              ? 'old'
+              : ch.side === 'current' || ch.snapshot === 'current'
+                ? 'current'
+                : null;
+          const sidesToCheck = chSide ? [chSide] : ['old', 'current'];
+          const checkNodeIds = [ch.entryNodeId, ch.nodeId, ch.symbol].filter(
+            (id) => typeof id === 'string' && id.length > 0,
+          );
+          const resolvedCandidates = [];
+          for (const nid of checkNodeIds) {
+            if (origNodeSideSpans.has(nid)) {
+              resolvedCandidates.push({
+                id: nid,
+                path: inferPathFromNodeId(nid) || effectivePath,
+                spans: origNodeSideSpans.get(nid),
+              });
+            } else if (effectivePath && origNodesByPathName.has(`${effectivePath}\0${nid}`)) {
+              for (const m of origNodesByPathName.get(`${effectivePath}\0${nid}`)) {
+                resolvedCandidates.push(m);
+              }
+            } else if (!effectivePath && origNodesByName.has(nid)) {
+              for (const m of origNodesByName.get(nid)) {
+                resolvedCandidates.push(m);
+              }
+            } else {
+              resolvedCandidates.push({
+                id: effectivePath && !nid.includes('::') ? `${effectivePath}::${nid}` : nid,
+                path: effectivePath || inferPathFromNodeId(nid),
+                spans: null,
+              });
+            }
+          }
+          let spanRevoked = false;
+          if (Number.isSafeInteger(ch.line) && ch.line > 0) {
+            if (effectivePath && isSpanInRevokedScope({ path: effectivePath, side: chSide, line: ch.line }, effectiveScope)) {
+              spanRevoked = true;
+            } else {
+              for (const cand of resolvedCandidates) {
+                if (
+                  isSpanInRevokedScope(
+                    { path: cand.path || effectivePath, nodeId: cand.id, side: chSide, line: ch.line },
+                    effectiveScope,
+                  )
+                ) {
+                  spanRevoked = true;
+                  break;
+                }
+              }
+            }
+          } else {
+            for (const cand of resolvedCandidates) {
+              const candPath = cand.path || effectivePath;
+              if (isSpanInRevokedScope({ path: candPath, nodeId: cand.id, side: chSide }, effectiveScope)) {
+                spanRevoked = true;
+                break;
+              }
+              if (cand.spans) {
+                for (const sd of sidesToCheck) {
+                  if (
+                    cand.spans[sd].some((sp) =>
+                      isSpanInRevokedScope({ path: candPath, nodeId: cand.id, side: sd, span: sp }, effectiveScope),
+                    )
+                  ) {
+                    spanRevoked = true;
+                    break;
+                  }
+                }
+              }
+              if (spanRevoked) break;
+            }
+            // Fail closed when the check lacks line/resolvable spans on a file+side that has revoked spans.
+            if (!spanRevoked && effectivePath) {
+              const hasFileSideRevSpan = effectiveScope.revokedSpans.some(
+                (rs) =>
+                  (!rs.path || rs.path === effectivePath) &&
+                  (!rs.side || !chSide || rs.side === chSide),
+              );
+              if (hasFileSideRevSpan) {
+                const provenSafe =
+                  resolvedCandidates.length > 0 &&
+                  resolvedCandidates.every(
+                    (c) => c.spans && sidesToCheck.some((sd) => c.spans[sd].length > 0),
+                  );
+                if (!provenSafe) spanRevoked = true;
+              }
+            }
+          }
+          if (spanRevoked) {
+            ch.detail = 'Đã lược nội dung do thu hồi phạm vi.';
+            ch.suggestion = '';
+            redactions.push({ kind: 'check', ...(effectivePath ? { path: effectivePath } : {}), reason: 'revoked_scope' });
+          } else {
+            if (typeof ch.detail === 'string') ch.detail = redactSecrets(ch.detail, redactOpts);
+            if (typeof ch.suggestion === 'string') ch.suggestion = redactSecrets(ch.suggestion, redactOpts);
+          }
         }
       }
     }
@@ -1987,7 +2382,7 @@ export function portable(model, review = {}, advice = { items: [], cases: [] }, 
     effectiveScope,
     redactOpts,
     redactions,
-    { includeSpans: true, priorTokens },
+    { includeSpans: true, priorTokens, contextMeta: model.contextMeta || null },
   );
 
   // DF-605: persist non-verified localGit freshness status in both metadata and session decisions.
@@ -2391,7 +2786,7 @@ export function sanitizeReportForOutput(model, opts = {}) {
     effectiveScope,
     redactOpts,
     redactions,
-    { includeSpans: false, priorTokens },
+    { includeSpans: true, priorTokens },
   );
 
   if (isPlainObject(clean.contextMeta)) {
