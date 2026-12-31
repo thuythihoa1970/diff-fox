@@ -1285,7 +1285,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     if (!c || c.status === 'passed') continue;
     const failed = c.status === 'failed';
     const cPath = c.path || (typeof c.nodeId === 'string' && c.nodeId.includes('::') ? c.nodeId.split('::')[0] : '');
-    const cSide = c.side === 'old' ? 'old' : 'current';
+    const cSide = c.side === 'old' || c.snapshot === 'old' ? 'old' : 'current';
     const checkSource = {
       kind: cPath ? 'code' : 'ci_check',
       path: cPath,
@@ -1479,31 +1479,48 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
         if (!candidateName) continue;
         const candidates = permittedNodeByName.get(candidateName) || [];
         if (candidates.length === 0) continue;
+        const allByName = allModelNodeByName.get(candidateName) || [];
+        const rawRowIds = Array.isArray(c.row?.ids) ? c.row.ids.filter(Boolean) : [];
+        const rowHasExcludedOrRedacted = rawRowIds.some((id) => isRedactedToken(id) || !permittedNodesById.has(id));
+        const canUseRowDisambig =
+          rawRowIds.length > 0 &&
+          !rowHasExcludedOrRedacted &&
+          (Boolean(c.row?.manual) || !hasRedactedOrExcludedNodes);
         if (scPath) {
           // Verify both path and line span inside the SAME snapshot `scSide`.
           const byEntryDirect = candidates.filter((nid) =>
             nodeMatchesTargetInSnap(permittedNodesById.get(nid), scSide, scPath, scLine),
           );
-          if (byEntryDirect.length === 1) {
+          const allDirectInPath = allByName.filter((n) => normalizeRelativePath(n.path || '') === scPath);
+          if (byEntryDirect.length === 1 && allDirectInPath.length === 1) {
             resolvedEntryId = byEntryDirect[0];
             break;
           }
           if (byEntryDirect.length > 1) {
-            const byRow = rowIds.length ? byEntryDirect.filter((nid) => rowIds.includes(nid)) : [];
+            const byRow = canUseRowDisambig ? byEntryDirect.filter((nid) => rowIds.includes(nid)) : [];
             resolvedEntryId = byRow.length === 1 ? byRow[0] : null;
             break;
           }
-          // Otherwise only allow if the entry reaches (scPath, scLine) over permitted edges in the SAME snapshot.
+          // Otherwise only allow if the entry reaches (scPath, scLine) over permitted edges in the SAME snapshot
+          // and NO exclusion/redaction could have collapsed multiple callers onto one survivor.
           const byReach = candidates.filter((nid) => canReachLocationInSnap(nid, scSide, scPath, scLine));
-          resolvedEntryId = byReach.length === 1 ? byReach[0] : null;
+          if (!hasRedactedOrExcludedNodes && byReach.length === 1) {
+            resolvedEntryId = byReach[0];
+            break;
+          }
+          if (canUseRowDisambig) {
+            const byRowReach = byReach.filter((nid) => rowIds.includes(nid));
+            resolvedEntryId = byRowReach.length === 1 ? byRowReach[0] : null;
+            break;
+          }
+          resolvedEntryId = null;
           break;
         }
-        const allByName = allModelNodeByName.get(candidateName) || [];
         if (allByName.length <= 1 && !hasRedactedOrExcludedNodes && candidates.length === 1) {
           resolvedEntryId = candidates[0];
           break;
         }
-        const byRow = rowIds.length
+        const byRow = canUseRowDisambig
           ? candidates.filter((nid) => rowIds.includes(nid))
           : [];
         if (byRow.length === 1) {
@@ -1699,7 +1716,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     if (removedAny && effectiveChainIds.length === 1) {
       const onlyId = effectiveChainIds[0];
       const hasRemainingProdCaller = (inDegreeProd[snapshot].get(onlyId) || 0) > 0;
-      const hasChangedDownstream = (adj[snapshot].get(onlyId) || []).some((cid) => astUnitsById.has(cid));
+      const hasChangedDownstream = canReachChangedAst(snapshot, [onlyId]);
       const hasDirectProof =
         directEntryProofBySnap[snapshot].has(onlyId) ||
         (flowSignalsByEntryId.get(onlyId) || []).some((s) => !s.side || s.side === snapshot) ||

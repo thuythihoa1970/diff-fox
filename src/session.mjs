@@ -1576,11 +1576,11 @@ function sanitizeModelCore(
   redactions,
   { includeSpans = false, priorTokens = null, contextMeta = null } = {},
 ) {
-  // Capture original per-side line spans before nodes[] are mutated, for checks lacking explicit line numbers or full node IDs.
+  // Capture original per-side line spans and name indexes before nodes[] are mutated.
   const origNodeSideSpans = new Map();
   const origNodesByPathName = new Map();
   const origNodesByName = new Map();
-  if (includeSpans && Array.isArray(target.nodes)) {
+  if (Array.isArray(target.nodes)) {
     for (const node of target.nodes) {
       if (!node || typeof node.id !== 'string' || !node.id) continue;
       const entry = { old: [], current: [] };
@@ -1983,12 +1983,32 @@ function sanitizeModelCore(
       }
     }
     if (Array.isArray(target.metadata.checks)) {
-      const isNodeIdRevoked = (nid) =>
-        typeof nid === 'string' &&
-        nid.length > 0 &&
-        (redactedNodeIds.has(nid) ||
+      const isNodeIdRevoked = (nid) => {
+        if (typeof nid !== 'string' || !nid) return false;
+        if (
+          redactedNodeIds.has(nid) ||
           revokedNodeNewIds.has(nid) ||
-          isPathInRevokedScope(inferPathFromNodeId(nid), effectiveScope));
+          isPathInRevokedScope(inferPathFromNodeId(nid), effectiveScope)
+        ) {
+          return true;
+        }
+        // Short symbol with no path/ID: if every matching node belongs to an excluded/revoked file, redact identifiers too.
+        if (!nid.includes('::') && !nid.includes('#')) {
+          const byName = origNodesByName.get(nid) || [];
+          if (
+            byName.length > 0 &&
+            byName.every(
+              (m) =>
+                isPathInRevokedScope(m.path, effectiveScope) ||
+                redactedNodeIds.has(m.id) ||
+                revokedNodeNewIds.has(m.id),
+            )
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
       for (const ch of target.metadata.checks) {
         if (!ch || typeof ch !== 'object') continue;
         const pathRevoked = Boolean(ch.path && isPathInRevokedScope(ch.path, effectiveScope));

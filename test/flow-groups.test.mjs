@@ -3692,3 +3692,351 @@ test('PR #56 Round 9 #5 (AC2): Source B walks through unchanged B (A->B->C, X->C
     assert.equal(fgNoB.counts.shared, 0, `[${lang}] Shared=0 when B is excluded`);
   }
 });
+
+test('PR #56 Round 10 #1 (AC6): unique short symbol in excluded file redacts symbol and name across portable(), sanitizeReportForOutput(), and importSession()', () => {
+  const base = new Map([
+    ['src/secret-r10.ts', 'export function canarySecretFnR10(x: number) { return x + 1; }\n'],
+    ['src/public-r10.ts', 'export function publicOkFn(x: number) { return x + 2; }\n'],
+  ]);
+  const head = new Map([
+    ['src/secret-r10.ts', 'export function canarySecretFnR10(x: number) { return x + 10; }\n'],
+    ['src/public-r10.ts', 'export function publicOkFn(x: number) { return x + 20; }\n'],
+  ]);
+  const m = analyze(base, head, {
+    repo: 'acme/r10-short-exclude',
+    pr: '1001',
+    base: 'main',
+    head: 'feat/r10-short',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  m.metadata.checks = [
+    {
+      name: 'canaryCheckNameR10',
+      symbol: 'canarySecretFnR10',
+      status: 'failed',
+      detail: 'secret failure detail',
+      suggestion: 'secret fix',
+    },
+    {
+      name: 'publicCheckR10',
+      symbol: 'publicOkFn',
+      status: 'passed',
+      detail: 'public check passed',
+      suggestion: '',
+    },
+  ];
+  const rev = {
+    results: {},
+    findings: {},
+    revokedScope: { excludedPaths: ['src/secret-r10.ts'], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
+  };
+  const canaryRe = /canarySecretFnR10|canaryCheckNameR10|secret-r10\.ts/;
+  const assertChecks = (checks, label) => {
+    assert.equal(checks.length, 2, `[${label}] check count preserved`);
+    assert.equal(checks[0].symbol, '[REDACTED]', `[${label}] excluded short symbol redacted`);
+    assert.equal(checks[0].name, '[REDACTED]', `[${label}] excluded check name redacted`);
+    assert.equal(checks[0].status, 'failed', `[${label}] neutral failed status preserved`);
+    assert.equal(checks[0].suggestion, '', `[${label}] suggestion cleared`);
+    assert.equal(checks[1].name, 'publicCheckR10', `[${label}] permitted check name intact`);
+    assert.equal(checks[1].symbol, 'publicOkFn', `[${label}] permitted check symbol intact`);
+    assert.equal(checks[1].status, 'passed', `[${label}] permitted check status intact`);
+    assert.equal(checks[1].detail, 'public check passed', `[${label}] permitted check detail intact`);
+  };
+
+  const exp = portable(m, rev, { items: [], cases: [] }, true);
+  assert.doesNotMatch(JSON.stringify(exp), canaryRe, 'portable() must leak 0 canary');
+  assertChecks(exp.metadata.checks, 'portable');
+
+  const san = sanitizeReportForOutput(m, { revokedScope: rev.revokedScope });
+  assert.doesNotMatch(JSON.stringify(san), canaryRe, 'sanitizeReportForOutput() must leak 0 canary');
+  assertChecks(san.metadata.checks, 'sanitizeReportForOutput');
+
+  const reimp = importSession(exp);
+  assert.doesNotMatch(JSON.stringify(reimp.model), canaryRe, 'importSession() must leak 0 canary');
+  assertChecks(reimp.model.metadata.checks, 'importSession');
+});
+
+test('PR #56 Round 10 #2 (AC1/AC3): ambiguous failing scenario at shared C (byReach and auto-generated row.ids) never narrows onto B after excluding A (EN/VI)', () => {
+  const base = new Map([
+    ['src/flow-a.ts', "import { sharedC } from './shared-c';\nexport function processOrder(x: number) { return sharedC(x); }\n"],
+    ['src/flow-b.ts', "import { sharedC } from './shared-c';\nexport function processOrder(x: number) { return sharedC(x); }\n"],
+    ['src/shared-c.ts', 'export function sharedC(x: number) { return x + 1; }\n'],
+  ]);
+  const head = new Map([
+    ['src/flow-a.ts', "import { sharedC } from './shared-c';\nexport function processOrder(x: number) { return sharedC(x); }\n"],
+    ['src/flow-b.ts', "import { sharedC } from './shared-c';\nexport function processOrder(x: number) { return sharedC(x); }\n"],
+    ['src/shared-c.ts', 'export function sharedC(x: number) { return x + 2; }\n'],
+  ]);
+  const makeModel = (scenarioOverrides = {}) => {
+    const m = analyze(base, head, {
+      repo: 'acme/r10-byreach',
+      pr: '1002',
+      base: 'main',
+      head: 'feat/r10-byreach',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      task: '- REQ-01: Keep processOrder stable [processOrder]',
+    });
+    m.evidence = {
+      repository: m.metadata.repo,
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      scenarios: [
+        {
+          id: 'processOrder',
+          requirementId: 'REQ-01',
+          testId: 'processOrder',
+          path: 'src/shared-c.ts',
+          line: 1,
+          input: { x: 1 },
+          testRevision: 'r1',
+          environment: 'Node',
+          base: { runId: 'b1', observed: '2', status: 'passed' },
+          head: { runId: 'h1', observed: '3', status: 'failed' },
+          mode: 'preserve',
+          expected: '2',
+          ...scenarioOverrides,
+        },
+      ],
+    };
+    return m;
+  };
+  const mAmb = makeModel();
+  const rowsAmb = checklist(mAmb, mAmb.metadata.task);
+  assert.equal(rowsAmb[0].ids.length, 2, 'precondition: auto-generated checklist row links both A and B');
+  const ambSc = mAmb.evidence.scenarios[0];
+  const ambProofs = {
+    [proofKey(rowsAmb[0], ambSc)]: recordProof(mAmb, rowsAmb[0], ambSc, {
+      mode: 'preserve',
+      author: 'Reviewer',
+      reference: 'ci-ambig',
+      expected: '2',
+    }),
+  };
+  assert.equal(assess(mAmb, rowsAmb, { results: {}, findings: {}, proofs: ambProofs }).cases[0].state, 'fail', 'precondition: scenario truly evaluates to fail');
+  const revNoA = {
+    results: {},
+    findings: {},
+    proofs: ambProofs,
+    revokedScope: { excludedPaths: ['src/flow-a.ts'], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
+  };
+  const sanAmb = sanitizeReportForOutput(mAmb, { revokedScope: revNoA.revokedScope });
+  const sanAmbRows = checklist(sanAmb, sanAmb.metadata.task);
+  assert.equal(sanAmb.evidence?.scenarios?.length, 1, 'precondition: sanitized report retains scenario evidence');
+  assert.equal(sanAmbRows[0].ids.length, 1, 'precondition: sanitized checklist narrows to [B]');
+  const sanAmbProofs = {
+    [proofKey(sanAmbRows[0], sanAmb.evidence.scenarios[0])]: recordProof(sanAmb, sanAmbRows[0], sanAmb.evidence.scenarios[0], {
+      mode: 'preserve',
+      author: 'Reviewer',
+      reference: 'ci-ambig-san',
+      expected: '2',
+    }),
+  };
+  assert.equal(
+    assess(sanAmb, sanAmbRows, { results: {}, findings: {}, proofs: sanAmbProofs }).cases[0].state,
+    'fail',
+    'precondition: sanitized ambiguous scenario truly evaluates to fail',
+  );
+  const expAmb = portable(mAmb, revNoA, { items: [], cases: [] }, true);
+  const impAmb = importSession(expAmb).model;
+
+  for (const [label, modelObj, rev, rows] of [
+    ['before-excl', mAmb, { results: {}, findings: {}, proofs: ambProofs }, rowsAmb],
+    ['after-excl-A', mAmb, revNoA, rowsAmb],
+    ['sanitized', sanAmb, { results: {}, findings: {}, proofs: sanAmbProofs }, sanAmbRows],
+    ['reimported', impAmb, { results: {}, findings: {}, proofs: sanAmbProofs }, checklist(impAmb, impAmb.metadata.task)],
+  ]) {
+    for (const lang of ['en', 'vi']) {
+      const fg = buildFlowGroups(modelObj, rows, rev, null, null, { lang });
+      const flB = fg.flows.find((f) => f.entryNodeId === 'src/flow-b.ts::processOrder');
+      assert.ok(flB, `[${label}/${lang}] flow B exists`);
+      assert.equal(flB.blockerCount, 0, `[${label}/${lang}] ambiguous byReach/row must NOT add blocker to B`);
+      assert.notEqual(flB.priorityRank, 0, `[${label}/${lang}] B must NOT become P0`);
+      assert.notEqual(flB.signalEpistemic, 'evidenced', `[${label}/${lang}] B must NOT become evidenced`);
+    }
+  }
+
+  // Control: explicit entryNodeId targeting B DOES assign P0/blocker/evidenced to B (raw AND sanitized)
+  const mCtrl = makeModel({ entryNodeId: 'src/flow-b.ts::processOrder', path: 'src/flow-b.ts', line: 2 });
+  const rowsCtrl = checklist(mCtrl, mCtrl.metadata.task);
+  const ctrlSc = mCtrl.evidence.scenarios[0];
+  const ctrlProofs = {
+    [proofKey(rowsCtrl[0], ctrlSc)]: recordProof(mCtrl, rowsCtrl[0], ctrlSc, {
+      mode: 'preserve',
+      author: 'Reviewer',
+      reference: 'ci-b',
+      expected: '2',
+    }),
+  };
+  const revCtrlNoA = { ...revNoA, proofs: ctrlProofs };
+  const sanCtrl = sanitizeReportForOutput(mCtrl, { revokedScope: revNoA.revokedScope });
+  const sanCtrlRows = checklist(sanCtrl, sanCtrl.metadata.task);
+  const sanCtrlProofs = {
+    [proofKey(sanCtrlRows[0], sanCtrl.evidence.scenarios[0])]: recordProof(sanCtrl, sanCtrlRows[0], sanCtrl.evidence.scenarios[0], {
+      mode: 'preserve',
+      author: 'Reviewer',
+      reference: 'ci-b-san',
+      expected: '2',
+    }),
+  };
+  for (const [label, modelObj, rev, rows] of [
+    ['ctrl-raw', mCtrl, revCtrlNoA, rowsCtrl],
+    ['ctrl-sanitized', sanCtrl, { results: {}, findings: {}, proofs: sanCtrlProofs }, sanCtrlRows],
+  ]) {
+    for (const lang of ['en', 'vi']) {
+      const fg = buildFlowGroups(modelObj, rows, rev, null, null, { lang });
+      const flB = fg.flows.find((f) => f.entryNodeId === 'src/flow-b.ts::processOrder');
+      assert.equal(flB?.blockerCount, 1, `[${label}/${lang}] explicit B scenario adds 1 blocker`);
+      assert.equal(flB?.priorityRank, 0, `[${label}/${lang}] explicit B scenario is P0`);
+      assert.equal(flB?.signalEpistemic, 'evidenced', `[${label}/${lang}] explicit B scenario is evidenced`);
+    }
+  }
+});
+
+test('PR #56 Round 10 #3 (AC2): excluding direct tail D keeps transitive A->B->C alongside X->C (Unique=1, Shared=1, Unassigned=0); excluding B too drops A with no shortcut (EN/VI)', () => {
+  const base = new Map([
+    ['src/a.ts', "import { midB } from './b';\nimport { leafD } from './d';\nexport function entryA(x: number) { return midB(x) + leafD(x); }\n"],
+    ['src/b.ts', "import { leafC } from './c';\nexport function midB(x: number) { return leafC(x); }\n"],
+    ['src/x.ts', "import { leafC } from './c';\nexport function entryX(x: number) { return leafC(x); }\n"],
+    ['src/c.ts', 'export function leafC(x: number) { return x + 1; }\n'],
+    ['src/d.ts', 'export function leafD(x: number) { return x + 10; }\n'],
+  ]);
+  const head = new Map(base);
+  head.set('src/c.ts', 'export function leafC(x: number) { return x + 2; }\n');
+  head.set('src/d.ts', 'export function leafD(x: number) { return x + 20; }\n');
+  const m = analyze(base, head, {
+    repo: 'acme/r10-transitive-tail',
+    pr: '1003',
+    base: 'main',
+    head: 'feat/r10-tail',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  // Ensure A's representative impact path is [A, D] (the branch that gets excluded).
+  for (const imp of m.impacts) {
+    if (imp.id === 'src/a.ts::entryA') {
+      imp.old = ['src/a.ts::entryA', 'src/d.ts::leafD'];
+      imp.current = ['src/a.ts::entryA', 'src/d.ts::leafD'];
+    }
+  }
+
+  const revNoD = {
+    results: {},
+    findings: {},
+    revokedScope: { excludedPaths: ['src/d.ts'], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
+  };
+  const impNoD = importSession(portable(m, revNoD, { items: [], cases: [] }, true)).model;
+  for (const [label, modelObj, rev] of [
+    ['noD-raw', m, revNoD],
+    ['noD-imp', impNoD, { results: {}, findings: {} }],
+  ]) {
+    for (const lang of ['en', 'vi']) {
+      const fg = buildFlowGroups(modelObj, checklist(modelObj, '', {}), rev, null, null, { lang });
+      assertCountInvariants(fg, `r10-tail-${label}-${lang}`);
+      assert.equal(fg.counts.unique, 1, `[${label}/${lang}] Unique=1 (C)`);
+      assert.equal(fg.counts.shared, 1, `[${label}/${lang}] Shared=1 (C)`);
+      assert.equal(fg.counts.unassigned, 0, `[${label}/${lang}] Unassigned=0`);
+      const flA = fg.flows.find((f) => f.entryNodeId === 'src/a.ts::entryA');
+      const flX = fg.flows.find((f) => f.entryNodeId === 'src/x.ts::entryX');
+      assert.ok(flA && flX, `[${label}/${lang}] both A->B->C and X->C must remain`);
+      assert.deepEqual(flA.members.map((u) => u.unitId), ['src/c.ts::leafC']);
+      assert.deepEqual(flX.members.map((u) => u.unitId), ['src/c.ts::leafC']);
+    }
+  }
+
+  // Exclude both D and B -> no fake shortcut A->C; only X->C remains with Shared=0
+  const revNoDB = {
+    results: {},
+    findings: {},
+    revokedScope: { excludedPaths: ['src/d.ts', 'src/b.ts'], revokedPaths: [], revokedSnippetIds: [], revokedSpans: [] },
+  };
+  for (const lang of ['en', 'vi']) {
+    const fgNoDB = buildFlowGroups(m, checklist(m, '', {}), revNoDB, null, null, { lang });
+    assertCountInvariants(fgNoDB, `r10-tail-noDB-${lang}`);
+    assert.equal(fgNoDB.flows.find((f) => f.entryNodeId === 'src/a.ts::entryA'), undefined, `[${lang}] no fake shortcut A->C when B is also excluded`);
+    assert.equal(fgNoDB.counts.flows, 1);
+    assert.equal(fgNoDB.counts.unique, 1);
+    assert.equal(fgNoDB.counts.shared, 0);
+    assert.equal(fgNoDB.counts.unassigned, 0);
+  }
+});
+
+test('PR #56 Round 10 #4 (AC1/AC3): check snapshot="old" without side never leaks P0 onto current-only addedFn and keeps blocker on old-only removedFn', () => {
+  const makeModel = (checks) => ({
+    schema: 1,
+    metadata: {
+      title: 'r10-snapshot-old',
+      repo: 'acme/r10-snap',
+      base: 'main',
+      head: 'feat',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      task: '',
+      checks,
+    },
+    stats: { baseFiles: 1, headFiles: 1, total: 1, diagnostics: [] },
+    files: [
+      { path: 'src/svc.ts', added: 1, removed: 1, old: 'export function removedFn() { return 1; }\n', current: 'export function addedFn() { return 2; }\n', test: false, source: true },
+    ],
+    nodes: [
+      {
+        id: 'src/svc.ts::addedFn',
+        name: 'addedFn',
+        path: 'src/svc.ts',
+        kind: 'function',
+        state: 'added',
+        test: false,
+        old: null,
+        current: { line: 1, code: 'export function addedFn() { return 2; }', steps: [], examples: [] },
+      },
+      {
+        id: 'src/svc.ts::removedFn',
+        name: 'removedFn',
+        path: 'src/svc.ts',
+        kind: 'function',
+        state: 'removed',
+        test: false,
+        old: { line: 1, code: 'export function removedFn() { return 1; }', steps: [], examples: [] },
+        current: null,
+      },
+    ],
+    edges: [
+      { from: 'src/svc.ts::addedFn', to: 'src/svc.ts::addedFn', kind: 'call', state: 'added', old: null, current: [{ line: 1, endLine: 1, expr: 'addedFn', invocation: 'addedFn()', awaited: false }] },
+      { from: 'src/svc.ts::removedFn', to: 'src/svc.ts::removedFn', kind: 'call', state: 'removed', old: [{ line: 1, endLine: 1, expr: 'removedFn', invocation: 'removedFn()', awaited: false }], current: null },
+    ],
+    impacts: [
+      { id: 'src/svc.ts::addedFn', test: false, old: [], current: ['src/svc.ts::addedFn'] },
+      { id: 'src/svc.ts::removedFn', test: false, old: ['src/svc.ts::removedFn'], current: [] },
+    ],
+  });
+
+  const m = makeModel([
+    { name: 'snap-old-on-added', status: 'failed', entryNodeId: 'src/svc.ts::addedFn', snapshot: 'old' },
+    { name: 'snap-old-on-removed', status: 'failed', entryNodeId: 'src/svc.ts::removedFn', snapshot: 'old' },
+  ]);
+  for (const lang of ['en', 'vi']) {
+    const fg = buildFlowGroups(m, [], { results: {}, findings: {} }, null, null, { lang });
+    const flAdd = fg.flows.find((f) => f.entryNodeId === 'src/svc.ts::addedFn');
+    const flRem = fg.flows.find((f) => f.entryNodeId === 'src/svc.ts::removedFn');
+    assert.ok(flAdd && flRem);
+    assert.equal(flAdd.blockerCount, 0, `[${lang}] snapshot=old check must NOT add blocker to current-only addedFn`);
+    assert.notEqual(flAdd.priorityRank, 0, `[${lang}] snapshot=old check must NOT make addedFn P0`);
+    assert.notEqual(flAdd.signalEpistemic, 'evidenced', `[${lang}] snapshot=old check must NOT mark addedFn evidenced`);
+    assert.equal(flRem.blockerCount, 1, `[${lang}] snapshot=old check keeps blocker on old-only removedFn`);
+    assert.equal(flRem.priorityRank, 0, `[${lang}] snapshot=old check keeps P0 on old-only removedFn`);
+    assert.equal(flRem.signalEpistemic, 'evidenced', `[${lang}] snapshot=old check keeps evidenced on old-only removedFn`);
+  }
+
+  // Control: snapshot='current' on old-only removedFn -> 0 blocker, not P0, not evidenced
+  const mCurWrong = makeModel([
+    { name: 'snap-cur-on-removed', status: 'failed', entryNodeId: 'src/svc.ts::removedFn', snapshot: 'current' },
+  ]);
+  for (const lang of ['en', 'vi']) {
+    const fgCur = buildFlowGroups(mCurWrong, [], { results: {}, findings: {} }, null, null, { lang });
+    const flRem = fgCur.flows.find((f) => f.entryNodeId === 'src/svc.ts::removedFn');
+    assert.equal(flRem?.blockerCount, 0, `[${lang}] snapshot=current check must NOT add blocker to old-only removedFn`);
+    assert.notEqual(flRem?.priorityRank, 0);
+    assert.notEqual(flRem?.signalEpistemic, 'evidenced');
+  }
+});
