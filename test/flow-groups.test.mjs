@@ -2725,3 +2725,306 @@ test('PR #56 Round 6 #3 (AC1/AC3): flow-scoped checks on wrong side (entryNodeId
     assert.equal(fl.signalEpistemic, 'evidenced', `${nid} right-side flow check must be evidenced`);
   }
 });
+
+test('PR #56 Round 7 #1 (AC6): excluded check entryNodeId/nodeId are redacted in portable(), sanitizeReportForOutput(), and importSession()', () => {
+  const CANARY_PATH = 'src/secret-canary-r7.ts';
+  const CANARY_SYM = 'canarySecretEntryR7';
+  const CANARY_NODE_SYM = 'canarySecretNodeR7';
+  const base = new Map([
+    [CANARY_PATH, `export function ${CANARY_SYM}() { return 1; }\nexport function ${CANARY_NODE_SYM}() { return 2; }\n`],
+    ['src/public-ok.ts', 'export function publicOk() { return 3; }\n'],
+  ]);
+  const head = new Map([
+    [CANARY_PATH, `export function ${CANARY_SYM}() { return 10; }\nexport function ${CANARY_NODE_SYM}() { return 20; }\n`],
+    ['src/public-ok.ts', 'export function publicOk() { return 30; }\n'],
+  ]);
+  const m = analyze(base, head, {
+    repo: 'acme/r7-check-ids',
+    pr: '971',
+    base: 'main',
+    head: 'feat/r7-checks',
+    baseSha: MERGE_BASE_SHA,
+    headSha: HEAD_SHA,
+  });
+  m.metadata.checks = [
+    {
+      name: 'check-entry-no-path',
+      status: 'failed',
+      entryNodeId: `${CANARY_PATH}::${CANARY_SYM}`,
+      detail: `failed at ${CANARY_PATH}`,
+      suggestion: 'fix it',
+    },
+    {
+      name: 'check-node-no-path',
+      status: 'failed',
+      nodeId: `${CANARY_PATH}::${CANARY_NODE_SYM}`,
+      detail: `failed at ${CANARY_PATH}`,
+      suggestion: 'fix it',
+    },
+    {
+      name: 'check-entry-with-path',
+      status: 'failed',
+      path: CANARY_PATH,
+      entryNodeId: `${CANARY_PATH}::${CANARY_SYM}`,
+      detail: `failed at ${CANARY_PATH}`,
+      suggestion: 'fix it',
+    },
+    {
+      name: 'check-node-with-path',
+      status: 'failed',
+      path: CANARY_PATH,
+      nodeId: `${CANARY_PATH}::${CANARY_NODE_SYM}`,
+      detail: `failed at ${CANARY_PATH}`,
+      suggestion: 'fix it',
+    },
+    {
+      name: 'public-ok-check',
+      status: 'passed',
+      path: 'src/public-ok.ts',
+      nodeId: 'src/public-ok.ts::publicOk',
+      entryNodeId: 'src/public-ok.ts::publicOk',
+      detail: 'public check passed',
+      suggestion: '',
+    },
+  ];
+  const rev = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: [CANARY_PATH],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [],
+    },
+  };
+
+  const assertChecksRedacted = (checks, label) => {
+    assert.equal(checks.length, 5, `[${label}] check count preserved`);
+    for (let i = 0; i < 4; i++) {
+      const ch = checks[i];
+      assert.equal(ch.status, 'failed', `[${label}] check ${i} preserves neutral failed status`);
+      assert.equal(ch.name, '[REDACTED]', `[${label}] check ${i} name redacted`);
+      if (ch.entryNodeId !== undefined) {
+        assert.equal(ch.entryNodeId, '[REDACTED]', `[${label}] check ${i} entryNodeId redacted`);
+      }
+      if (ch.nodeId !== undefined) {
+        assert.equal(ch.nodeId, '[REDACTED]', `[${label}] check ${i} nodeId redacted`);
+      }
+      assert.equal(ch.suggestion, '', `[${label}] check ${i} suggestion cleared`);
+    }
+    const pub = checks[4];
+    assert.equal(pub.name, 'public-ok-check', `[${label}] permitted check name intact`);
+    assert.equal(pub.status, 'passed', `[${label}] permitted check status intact`);
+    assert.equal(pub.path, 'src/public-ok.ts', `[${label}] permitted check path intact`);
+    assert.equal(pub.nodeId, 'src/public-ok.ts::publicOk', `[${label}] permitted check nodeId intact`);
+    assert.equal(pub.entryNodeId, 'src/public-ok.ts::publicOk', `[${label}] permitted check entryNodeId intact`);
+    assert.equal(pub.detail, 'public check passed', `[${label}] permitted check detail intact`);
+  };
+
+  const canaryRe = /secret-canary-r7|canarySecretEntryR7|canarySecretNodeR7/;
+
+  // 1a. portable()
+  const exported = portable(m, rev, { items: [], cases: [] }, true);
+  assert.doesNotMatch(JSON.stringify(exported), canaryRe, 'portable() must leak 0 canary');
+  assertChecksRedacted(exported.metadata.checks, 'portable');
+
+  // 1b. sanitizeReportForOutput() (HTML embed)
+  const sanitized = sanitizeReportForOutput(m, { revokedScope: { excludedPaths: [CANARY_PATH] } });
+  assert.doesNotMatch(JSON.stringify(sanitized), canaryRe, 'sanitizeReportForOutput() must leak 0 canary');
+  assertChecksRedacted(sanitized.metadata.checks, 'sanitizeReportForOutput');
+
+  // 1c. importSession()
+  const reimp = importSession(exported);
+  assert.doesNotMatch(JSON.stringify(reimp.model), canaryRe, 'importSession() must leak 0 canary');
+  assertChecksRedacted(reimp.model.metadata.checks, 'importSession');
+});
+
+test('PR #56 Round 7 #2 (AC5/AC6): viaRevoked and [REDACTED] persist on excluded barrel sites while direct permitted site survives', () => {
+  const m = {
+    schema: 1,
+    metadata: { title: 'r7-via-mixed', repo: 'acme/r7-via', base: 'main', head: 'feat', baseSha: MERGE_BASE_SHA, headSha: HEAD_SHA, task: '' },
+    stats: { baseFiles: 2, headFiles: 2, total: 2, diagnostics: [] },
+    files: [
+      {
+        path: 'src/mod.ts',
+        added: 0,
+        removed: 0,
+        hunks: [],
+        old: 'viaBarrel();\n\n\n\n\n\ndirectCall();\n',
+        current: 'viaBarrel();\n\n\n\n\n\ndirectCall();\n',
+        test: false,
+        source: true,
+      },
+      {
+        path: 'src/target.ts',
+        added: 1,
+        removed: 1,
+        old: 'export function targetFn() { return 1; }\n',
+        current: 'export function targetFn() { return 2; }\n',
+        test: false,
+        source: true,
+      },
+    ],
+    nodes: [
+      {
+        id: 'src/mod.ts::<module>',
+        name: '<module>',
+        path: 'src/mod.ts',
+        kind: 'module',
+        state: 'same',
+        rewired: true,
+        test: false,
+        old: { line: 1, code: 'viaBarrel();\ndirectCall();', statementSpans: [{ line: 1, endLine: 1 }, { line: 7, endLine: 7 }], steps: [], examples: [] },
+        current: { line: 1, code: 'viaBarrel();\ndirectCall();', statementSpans: [{ line: 1, endLine: 1 }, { line: 7, endLine: 7 }], steps: [], examples: [] },
+      },
+      {
+        id: 'src/target.ts::targetFn',
+        name: 'targetFn',
+        path: 'src/target.ts',
+        kind: 'function',
+        state: 'modified',
+        test: false,
+        old: { line: 1, code: 'export function targetFn() { return 1; }', steps: [], examples: [] },
+        current: { line: 1, code: 'export function targetFn() { return 2; }', steps: [], examples: [] },
+      },
+    ],
+    edges: [
+      {
+        from: 'src/mod.ts::<module>',
+        to: 'src/target.ts::targetFn',
+        kind: 'call',
+        state: 'added',
+        old: null,
+        current: [
+          { line: 1, endLine: 1, expr: 'viaBarrel', invocation: 'viaBarrel()', awaited: false },
+          { line: 7, endLine: 7, expr: 'directCall', invocation: 'directCall()', awaited: false },
+        ],
+      },
+    ],
+    contextMeta: {
+      edgeSiteViaPaths: {
+        current: [
+          {
+            from: 'src/mod.ts::<module>',
+            to: 'src/target.ts::targetFn',
+            kind: 'call',
+            sites: [
+              { siteIndex: 0, line: 1, viaPaths: ['src/excluded-barrel.ts'], resolved: true },
+              { siteIndex: 1, line: 7, viaPaths: [], resolved: true },
+            ],
+          },
+        ],
+      },
+    },
+    impacts: [],
+  };
+  const rev = {
+    results: {},
+    findings: {},
+    revokedScope: {
+      excludedPaths: ['src/excluded-barrel.ts'],
+      revokedPaths: [],
+      revokedSnippetIds: [],
+      revokedSpans: [],
+    },
+  };
+
+  const assertMixedEdge = (modelObj, label) => {
+    const edge = modelObj.edges.find((e) => e.from === 'src/mod.ts::<module>' && e.to === 'src/target.ts::targetFn');
+    assert.ok(edge, `[${label}] edge must exist`);
+    assert.equal(edge.current.length, 2, `[${label}] both site slots retained`);
+    assert.equal(edge.current[0].viaRevoked, true, `[${label}] excluded barrel site marked viaRevoked`);
+    assert.equal(edge.current[0].invocation, '[REDACTED]', `[${label}] excluded barrel invocation redacted`);
+    assert.notEqual(edge.current[1].viaRevoked, true, `[${label}] direct permitted site must stay permitted`);
+    assert.equal(edge.current[1].invocation, 'directCall()', `[${label}] direct permitted invocation intact`);
+    assert.doesNotMatch(JSON.stringify(modelObj), /excluded-barrel\.ts/, `[${label}] excluded barrel path stripped`);
+  };
+
+  const san = sanitizeReportForOutput(m, { revokedScope: { excludedPaths: ['src/excluded-barrel.ts'] } });
+  assertMixedEdge(san, 'sanitizeReportForOutput');
+
+  const exported = portable(m, rev, { items: [], cases: [] }, true);
+  assertMixedEdge(exported, 'portable');
+
+  const reimp = importSession(exported);
+  assertMixedEdge(reimp.model, 'importSession');
+});
+
+test('PR #56 Round 7 #3 (AC1/AC3): revoking entry A/B never transfers flow-A flowId or P0 blocker to orphan shared node C', () => {
+  const base = new Map([
+    ['src/caller-a.ts', "import { sharedC } from './shared-c';\nexport function callerA(x: number) { return sharedC(x); }\n"],
+    ['src/caller-b.ts', "import { sharedC } from './shared-c';\nexport function callerB(x: number) { return sharedC(x); }\n"],
+    ['src/shared-c.ts', 'export function sharedC(x: number) { return x + 1; }\n'],
+  ]);
+  const head = new Map([
+    ['src/caller-a.ts', "import { sharedC } from './shared-c';\nexport function callerA(x: number) { return sharedC(x); }\n"],
+    ['src/caller-b.ts', "import { sharedC } from './shared-c';\nexport function callerB(x: number) { return sharedC(x); }\n"],
+    ['src/shared-c.ts', 'export function sharedC(x: number) { return x + 2; }\n'],
+  ]);
+  const makeModel = (extraChecks = []) => {
+    const m = analyze(base, head, {
+      repo: 'acme/r7-flowid-orphan',
+      pr: '973',
+      base: 'main',
+      head: 'feat/r7-flowid',
+      baseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+    });
+    for (const imp of m.impacts) {
+      const entry = imp.current?.[0] || imp.old?.[0];
+      if (entry === 'src/caller-a.ts::callerA') imp.flowId = 'flow-A';
+      if (entry === 'src/caller-b.ts::callerB') imp.flowId = 'flow-B';
+    }
+    m.metadata.checks = [
+      { name: 'test-flow-a-fail', status: 'failed', flowId: 'flow-A', signalScope: 'flow' },
+      ...extraChecks,
+    ];
+    return m;
+  };
+
+  // Unrevoked: ONLY A gets P0 / blockerCount=1 / evidenced; B gets 0 blocker
+  const mBase = makeModel();
+  const fgAll = buildFlowGroups(mBase, checklist(mBase, '', {}), { results: {}, findings: {} }, null, null, { lang: 'en' });
+  const flowA = fgAll.flows.find((f) => f.entryNodeId === 'src/caller-a.ts::callerA');
+  const flowB = fgAll.flows.find((f) => f.entryNodeId === 'src/caller-b.ts::callerB');
+  assert.equal(flowA?.priorityRank, 0);
+  assert.equal(flowA?.blockerCount, 1);
+  assert.equal(flowA?.signalEpistemic, 'evidenced');
+  assert.equal(flowB?.blockerCount, 0);
+  assert.notEqual(flowB?.priorityRank, 0);
+
+  // Exclude A and B: C must appear ONCE in Unassigned, counts.flows === 0, 0 P0 / blocker / evidenced from flow-A
+  const fgNoAB = buildFlowGroups(
+    mBase,
+    checklist(mBase, '', {}),
+    { results: {}, findings: {}, revokedScope: { excludedPaths: ['src/caller-a.ts', 'src/caller-b.ts'] } },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assertCountInvariants(fgNoAB, 'r7-no-AB');
+  assert.equal(fgNoAB.counts.flows, 0, 'revoking A and B must NOT promote orphan C via flow-A flowId');
+  assert.equal(fgNoAB.counts.unassigned, 1);
+  assert.equal(fgNoAB.unassigned[0].id, 'unassigned::src/shared-c.ts::sharedC');
+  assert.equal(fgNoAB.flows.filter((f) => f.priorityRank === 0 || f.blockerCount > 0 || f.signalEpistemic === 'evidenced').length, 0);
+
+  // Control: exclude A and B when C has its OWN valid direct evidence -> C keeps its own P0 / blockerCount=1 / evidenced
+  const mCtrl = makeModel([
+    { name: 'test-shared-c-own-fail', status: 'failed', entryNodeId: 'src/shared-c.ts::sharedC', side: 'current' },
+  ]);
+  const fgCtrl = buildFlowGroups(
+    mCtrl,
+    checklist(mCtrl, '', {}),
+    { results: {}, findings: {}, revokedScope: { excludedPaths: ['src/caller-a.ts', 'src/caller-b.ts'] } },
+    null,
+    null,
+    { lang: 'en' },
+  );
+  assertCountInvariants(fgCtrl, 'r7-ctrl-own-evidence');
+  assert.equal(fgCtrl.counts.flows, 1, 'C with its own valid direct evidence keeps its own flow');
+  assert.equal(fgCtrl.flows[0].entryNodeId, 'src/shared-c.ts::sharedC');
+  assert.equal(fgCtrl.flows[0].priorityRank, 0);
+  assert.equal(fgCtrl.flows[0].blockerCount, 1);
+  assert.equal(fgCtrl.flows[0].signalEpistemic, 'evidenced');
+  assert.equal(fgCtrl.flows[0].flowId === 'flow-A', false, 'C must NOT inherit flow-A id');
+});

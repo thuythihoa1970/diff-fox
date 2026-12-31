@@ -1944,28 +1944,42 @@ function sanitizeModelCore(
       }
     }
     if (Array.isArray(target.metadata.checks)) {
+      const isNodeIdRevoked = (nid) =>
+        typeof nid === 'string' &&
+        nid.length > 0 &&
+        (redactedNodeIds.has(nid) ||
+          revokedNodeNewIds.has(nid) ||
+          isPathInRevokedScope(inferPathFromNodeId(nid), effectiveScope));
       for (const ch of target.metadata.checks) {
         if (!ch || typeof ch !== 'object') continue;
-        const symbolRevoked =
-          ch.symbol &&
-          (redactedNodeIds.has(ch.symbol) ||
-            revokedNodeNewIds.has(ch.symbol) ||
-            isPathInRevokedScope(inferPathFromNodeId(ch.symbol), effectiveScope));
-        if ((ch.path && isPathInRevokedScope(ch.path, effectiveScope)) || symbolRevoked) {
+        const pathRevoked = Boolean(ch.path && isPathInRevokedScope(ch.path, effectiveScope));
+        const symbolRevoked = isNodeIdRevoked(ch.symbol);
+        const entryNodeRevoked = isNodeIdRevoked(ch.entryNodeId);
+        const nodeIdRevoked = isNodeIdRevoked(ch.nodeId);
+        if (pathRevoked || symbolRevoked || entryNodeRevoked || nodeIdRevoked) {
           const anonPath = ch.path ? redactPathToken(ch.path) : undefined;
           if (anonPath) ch.path = anonPath;
           if (ch.symbol !== undefined) ch.symbol = '[REDACTED]';
+          if (ch.entryNodeId !== undefined) ch.entryNodeId = '[REDACTED]';
+          if (ch.nodeId !== undefined) ch.nodeId = '[REDACTED]';
           ch.name = '[REDACTED]';
           ch.detail = 'Đã lược nội dung do thu hồi phạm vi.';
           ch.suggestion = '';
           redactions.push({ kind: 'check', ...(anonPath ? { path: anonPath } : {}), reason: 'revoked_scope' });
-        } else if (ch.path && isSpanInRevokedScope({ path: ch.path, line: ch.line }, effectiveScope)) {
-          ch.detail = 'Đã lược nội dung do thu hồi phạm vi.';
-          ch.suggestion = '';
-          redactions.push({ kind: 'check', path: ch.path, reason: 'revoked_scope' });
         } else {
-          if (typeof ch.detail === 'string') ch.detail = redactSecrets(ch.detail, redactOpts);
-          if (typeof ch.suggestion === 'string') ch.suggestion = redactSecrets(ch.suggestion, redactOpts);
+          const effectivePath =
+            ch.path ||
+            inferPathFromNodeId(ch.entryNodeId) ||
+            inferPathFromNodeId(ch.nodeId) ||
+            inferPathFromNodeId(ch.symbol);
+          if (effectivePath && isSpanInRevokedScope({ path: effectivePath, line: ch.line }, effectiveScope)) {
+            ch.detail = 'Đã lược nội dung do thu hồi phạm vi.';
+            ch.suggestion = '';
+            redactions.push({ kind: 'check', path: effectivePath, reason: 'revoked_scope' });
+          } else {
+            if (typeof ch.detail === 'string') ch.detail = redactSecrets(ch.detail, redactOpts);
+            if (typeof ch.suggestion === 'string') ch.suggestion = redactSecrets(ch.suggestion, redactOpts);
+          }
         }
       }
     }

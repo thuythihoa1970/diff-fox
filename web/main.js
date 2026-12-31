@@ -2316,10 +2316,35 @@ function connections(n) {
         );
         // Never emit masked rows or keep a target card alive for a revoked target side.
         if (!fromSan.hasSide || targetSideRevoked) return '';
+        const viaEntries = model?.contextMeta?.edgeSiteViaPaths?.[side];
+        const viaMatch = Array.isArray(viaEntries)
+          ? viaEntries.find(
+              (entry) =>
+                entry &&
+                entry.from === e.from &&
+                entry.to === e.to &&
+                (e.kind ? entry.kind === e.kind : entry.kind !== 'ref'),
+            )
+          : null;
+        const viaSites = Array.isArray(viaMatch?.sites) ? viaMatch.sites : null;
         return e[side]
-          .filter(
-            (s) => !isEntryRevoked(idx, fromNode?.path || '', side, s, fromNode?.id || null, fromSan, s.invocation),
-          )
+          .filter((s, siteIdx) => {
+            if (!s || s.viaRevoked === true || s.invocation === '[REDACTED]') return false;
+            if (viaSites && viaSites.length > 0) {
+              const vs =
+                viaSites.find((v) => v && v.siteIndex === siteIdx) ||
+                (Number.isSafeInteger(s.line) && s.line > 0
+                  ? viaSites.find((v) => v && v.line === s.line)
+                  : null) ||
+                viaSites[siteIdx] ||
+                null;
+              if (vs?.viaRevoked === true) return false;
+              if (Array.isArray(vs?.viaPaths) && vs.viaPaths.some((vp) => idx.isLineRevoked(vp, side, 0))) {
+                return false;
+              }
+            }
+            return !isEntryRevoked(idx, fromNode?.path || '', side, s, fromNode?.id || null, fromSan, s.invocation);
+          })
           .map((s) => {
             const sideName = L(side === 'old' ? 'common.before' : 'common.after');
             const showGuard =

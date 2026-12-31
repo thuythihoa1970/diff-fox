@@ -1590,6 +1590,8 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     segments.push(curSeg);
 
     const removedAny = permittedChainIds.length < rawIds.length;
+    const entryRemoved = rawIds[0] !== permittedChainIds[0];
+    const effectiveFlowId = entryRemoved ? null : imp.flowId || null;
     const chainInterrupted = segments.length > 1;
     const directEdgeControl = Boolean(removedAny && !chainInterrupted && permittedChainIds.length >= 2);
     const entryId = permittedChainIds[0];
@@ -1611,8 +1613,8 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
         directEntryProofBySnap[snapshot].has(onlyId) ||
         (flowSignalsByEntryId.get(onlyId) || []).some((s) => !s.side || s.side === snapshot) ||
         Boolean(
-          imp.flowId &&
-            (flowSignalsByFlowId.get(imp.flowId) || []).some((s) => !s.side || s.side === snapshot),
+          effectiveFlowId &&
+            (flowSignalsByFlowId.get(effectiveFlowId) || []).some((s) => !s.side || s.side === snapshot),
         );
       if (hasRemainingProdCaller || (!hasChangedDownstream && !hasDirectProof)) {
         continue;
@@ -1620,7 +1622,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     }
 
     const specKey =
-      imp.flowId ||
+      effectiveFlowId ||
       `flow:${sha256Hex16(`${snapshot}:${permittedChainIds.join('|')}`)}`;
     if (seenFlowSpecKeys.has(specKey)) continue;
     seenFlowSpecKeys.add(specKey);
@@ -1689,7 +1691,7 @@ export function buildFlowGroups(model, rows = [], review = {}, advice = null, ov
     if (memberHopMap.size === 0) continue;
 
     rawFlowSpecs.push({
-      explicitFlowId: imp.flowId || null,
+      explicitFlowId: effectiveFlowId,
       snapshot,
       entryId,
       permittedChainIds,
